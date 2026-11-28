@@ -1,0 +1,35 @@
+{
+  "manifest_version": 2,
+  "id": "mcp-tool-sample",
+  "name": "MCP 工具插件样例",
+  "version": "0.1.0",
+  "author": {
+    "name": "球小策插件开发者",
+    "account_id": null
+  },
+  "description": "L2 工具插件样例：一个 stdio FastMCP 服务，含两个示例工具，返回统一的 MCP 契约结构。",
+  "license": {
+    "type": "free",
+    "spdx": "MIT",
+    "price": null
+  },
+  "studio": {
+    "min": "0.2.0",
+    "max": null
+  },
+  "components": {
+    "mcp": {
+      "kind": "tool",
+      "runtime": "python",
+      "entry": "mcp/server.py",
+      "requirements": "mcp/requirements.txt",
+      "datasource_spec": null
+    }
+  },
+  "permissions": {
+    "network_hosts": [],
+    "filesystem": "plugin_dir",
+    "secrets": ["API_KEY"],
+    "notes": "示例工具只读插件自身目录并用一个可选密钥演示配置状态；声明了 API_KEY 但不会把它打印出来。"
+  }
+}

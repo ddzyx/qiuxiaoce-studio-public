@@ -1,0 +1,38 @@
+{
+  "manifest_version": 2,
+  "id": "qxc-fixture-datasource",
+  "name": "夹具数据源插件",
+  "version": "1.0.0",
+  "author": {
+    "name": "qxc-tests",
+    "account_id": null
+  },
+  "description": "插件体系回归用的 L2 数据源夹具：只实现 ds_capabilities，验证数据源插件不进引擎 patch。",
+  "license": {
+    "type": "free",
+    "spdx": "MIT",
+    "price": null
+  },
+  "studio": {
+    "min": "0.2.0",
+    "max": null
+  },
+  "components": {
+    "mcp": {
+      "kind": "datasource",
+      "runtime": "python",
+      "entry": "mcp/server.py",
+      "requirements": null,
+      "datasource_spec": "qxc.datasource.v1"
+    },
+    "prompts": [
+      "prompts/qxc-fixture-ds-prompt.json"
+    ]
+  },
+  "permissions": {
+    "network_hosts": [],
+    "filesystem": "plugin_dir",
+    "secrets": [],
+    "notes": "本地夹具数据源，不联网；由数据源门面调用，不直接注册给引擎。"
+  }
+}

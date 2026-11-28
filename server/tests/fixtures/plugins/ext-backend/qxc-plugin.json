@@ -1,0 +1,21 @@
+{
+  "manifest_version": 2,
+  "id": "qxc-fixture-ext",
+  "name": "夹具扩展插件",
+  "version": "1.0.0",
+  "author": {"name": "qxc-tests", "account_id": null},
+  "description": "插件体系回归用的 L3 夹具：带后端 register 与前端插槽声明，后端加载由宿主实现（另有同事负责）。",
+  "license": {"type": "free", "spdx": "MIT", "price": null},
+  "studio": {"min": "0.2.0", "max": null},
+  "components": {
+    "backend": {"entry": "backend/plugin.py", "register": "register"},
+    "frontend": {"entry": "frontend/dist/index.js", "slots": ["sidebar"]}
+  },
+  "settings_schema": "settings.schema.json",
+  "permissions": {
+    "network_hosts": [],
+    "filesystem": "plugin_dir",
+    "secrets": ["EXT_TOKEN"],
+    "notes": "L3 扩展等同在本机执行代码：后端在 Studio 进程内、前端在页面内。"
+  }
+}

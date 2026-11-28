@@ -1,0 +1,47 @@
+#!/bin/sh
+# 球小策 Studio：只检查暂存区真实内容，不自动安装 hook、不改工作树。
+set -eu
+root=$(git rev-parse --show-toplevel)
+if [ -x "$root/server/.venv/bin/python" ]; then
+    python="$root/server/.venv/bin/python"
+elif [ -x "$root/server/.venv/Scripts/python.exe" ]; then
+    python="$root/server/.venv/Scripts/python.exe"
+elif [ -x "$root/server/.venv/Scripts/python" ]; then
+    python="$root/server/.venv/Scripts/python"
+elif command -v python3 >/dev/null 2>&1; then
+    python=python3
+else
+    printf '%s\n' '安全审计无法运行：未找到仓库虚拟环境 Python 或 python3。' >&2
+    exit 2
+fi
+# 即使 git add -f 也不允许把本机私人文件重新加入；允许删除旧跟踪项。
+"$python" - "$root" <<'PY'
+import subprocess
+import sys
+from pathlib import PurePosixPath
+
+root = sys.argv[1]
+paths = subprocess.check_output([
+    "git", "-C", root, "diff", "--cached", "--name-only",
+    "--diff-filter=ACMRT", "-z",
+]).decode("utf-8").split("\0")
+blocked = []
+for path in paths:
+    if not path:
+        continue
+    parts = PurePosixPath(path).parts
+    private = parts[0] in (".zcode", ".dsh", ".agents", "local", "data", "docs") or path == "CODEBUDDY.md"
+    name = parts[-1]
+    credential = (name == ".env" or name.startswith(".env.")) and name != ".env.example"
+    if private or credential:
+        blocked.append(path)
+if blocked:
+    for path in blocked:
+        print("拒绝提交私人开发文件或凭据文件：" + path, file=sys.stderr)
+    sys.exit(1)
+PY
+"$python" "$root/scripts/security_audit.py" --staged
+# 新克隆没有 .zcode/ 也能通过；存在时扫描，但从不将本地文件加入 Git。
+if [ -e "$root/.zcode" ] || [ -L "$root/.zcode" ]; then
+    "$python" "$root/scripts/security_audit.py" --tree "$root/.zcode"
+fi

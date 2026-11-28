@@ -1,0 +1,25 @@
+{
+  "manifest_version": 2,
+  "id": "official-local-import",
+  "name": "本地数据导入",
+  "version": "0.1.0",
+  "author": {"name": "球小策 Studio", "account_id": null},
+  "description": "官方数据源插件（随发行版预装、可卸载）：把用户自己的 CSV / XLSX / JSON / SQLite 导入为本地数据源，按标准表结构提供赛程、球队、伤停、阵容与指数查询。",
+  "license": {"type": "free", "spdx": "MIT", "price": null},
+  "studio": {"min": "0.2.0", "max": null},
+  "components": {
+    "mcp": {
+      "kind": "datasource",
+      "runtime": "python",
+      "entry": "mcp/server.py",
+      "requirements": "mcp/requirements.txt",
+      "datasource_spec": "qxc.datasource.v1"
+    }
+  },
+  "permissions": {
+    "network_hosts": [],
+    "filesystem": "plugin_dir",
+    "secrets": [],
+    "notes": "只读插件私有数据目录里的 data.db（用户导入的数据），不联网、不写文件；导入过程由 Studio 的「数据导入」页完成。"
+  }
+}

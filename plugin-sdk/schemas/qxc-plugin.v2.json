@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qiuxiaoce.com/plugin-sdk/schemas/qxc-plugin.v2.json",
+  "title": "球小策 Studio 插件清单 qxc-plugin.json（manifest v2）",
+  "description": "插件包必须包含顶层 qxc-plugin.json。manifest_version 必须为 2：v1（store-manifest 的 skill/mcp/agent_pack/prompt_pack）已废弃，不做兼容读取。插件等级由组件推导（有 backend/frontend 为 L3、有 mcp 为 L2，其余 L1），不写在该文件里。包内出现真实密钥一律拒装，密钥只能由用户按 permissions.secrets 声明的短名填写。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["manifest_version", "id", "name", "version", "description", "license", "components"],
+  "properties": {
+    "manifest_version": {
+      "const": 2,
+      "description": "清单版本，必须是 2。"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "description": "插件唯一 id，小写 kebab。同时是安装目录名、密钥前缀与 MCP serverName 的来源；装后不可更改。"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100,
+      "description": "展示名（可中文）。"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$",
+      "description": "语义化版本 x.y.z；更新必须升版本。"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500,
+      "description": "一句话说明插件做什么（面向用户，不打广告）。"
+    },
+    "author": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "account_id": {"type": ["string", "null"]}
+      },
+      "description": "作者信息；account_id 为商店账号标识，本地开发可留 null。"
+    },
+    "license": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {"enum": ["free", "paid"], "description": "付费插件本期只识别、不可安装（返回 PLUGIN_LICENSE_PAID）。"},
+        "spdx": {"type": ["string", "null"], "description": "许可证标识，如 MIT。"},
+        "price": {"type": ["number", "string", "null"], "description": "展示用价格，仅 paid 有意义。"}
+      }
+    },
+    "studio": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "min": {"type": ["string", "null"], "pattern": "^\\d+\\.\\d+\\.\\d+$"},
+        "max": {"type": ["string", "null"], "pattern": "^\\d+\\.\\d+\\.\\d+$"}
+      },
+      "description": "兼容的 Studio 版本区间；当前版本不在区间内直接拒装。"
+    },
+    "components": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "skills": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Skill 目录（包内相对路径，如 skills/xg-explain）。目录内必须有 SKILL.md，且 frontmatter 的 name 等于目录名并满足 kebab 契约，否则引擎静默跳过。"
+        },
+        "agents": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "子 Agent 角色档案（Markdown 文件）。挂载时汇总成宿主 Skill 的角色索引。"
+        },
+        "prompts": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "快捷指令 JSON（{name, content}），导入「我的 Prompt」，来源标记 plugin:<id>。"
+        },
+        "rules": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Markdown 规则文件，追加进引擎 system prompt（与内置规则同级）。"
+        },
+        "dicts": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "数据字典 Markdown，镜像到工作区 plugin-dicts/<id>/ 供引擎 read。"
+        },
+        "report_prompts": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "赛前/赛后等报告模板 Markdown 文件路径或目录（目录内仅识别 .md），与内置/用户报告模板合并。"
+        },
+        "mcp": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "entry"],
+          "properties": {
+            "kind": {"enum": ["tool", "datasource"], "description": "tool 注册给引擎（stdio patch）；datasource 由数据源门面调用，不注册给引擎。"},
+            "runtime": {"enum": ["python"], "default": "python"},
+            "entry": {"type": "string", "description": "MCP 服务入口脚本（包内相对路径），stdout 只能跑 JSON-RPC，日志写 stderr。"},
+            "requirements": {"type": ["string", "null"], "description": "依赖清单（包内相对路径）；每行必须钉死版本 package==x.y.z，装进插件自己的 .venv。"},
+            "datasource_spec": {"enum": ["qxc.datasource.v1", null], "description": "kind=datasource 时必须为 qxc.datasource.v1（工具集与返回结构见 plugin-sdk/schemas/datasource.v1.json）。"}
+          }
+        },
+        "backend": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["entry"],
+          "properties": {
+            "entry": {"type": "string", "description": "后端扩展入口（包内相对路径），实现 register(ctx) -> APIRouter。"},
+            "register": {"type": "string", "default": "register", "description": "register 函数名。"}
+          }
+        },
+        "frontend": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["entry"],
+          "properties": {
+            "entry": {"type": "string", "description": "构建好的 ES Module（包内相对路径），vue 由宿主提供（构建时 external）。"},
+            "slots": {
+              "type": "array",
+              "items": {"type": "string"},
+              "description": "申请占用的界面插槽：sidebar / session.panel / report.actions / settings.section / today.card。"
+            }
+          }
+        }
+      }
+    },
+    "settings_schema": {
+      "type": ["string", "null"],
+      "description": "非机密设置的 JSON Schema（包内相对路径）。设置接口按它的 properties 与 type 校验。"
+    },
+    "permissions": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "network_hosts": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "插件会访问的域名（安装时展示给用户；首期不做系统级网络隔离，如实声明）。"
+        },
+        "filesystem": {
+          "enum": ["plugin_dir", null],
+          "description": "文件访问范围，本期只允许插件私有目录 plugin_dir。"
+        },
+        "secrets": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{0,63}$"},
+          "description": "需要的密钥短名（如 API_KEY）。实际键名为 QXC_PLUGIN_<ID大写下划线>_<短名>，落 B 类凭据文件，只注入给声明它的插件。"
+        },
+        "notes": {
+          "type": "string",
+          "description": "面向用户的权限说明（一句话讲清插件会碰什么）。"
+        }
+      }
+    },
+    "content_hash": {
+      "type": ["string", "null"],
+      "description": "可选：包内容摘要。安装时的完整性以包体 sha256 与 qxc-plugin.sig 签名为准，本字段仅作发布侧记录。"
+    },
+    "signature": {
+      "type": ["string", "null"],
+      "description": "可选：清单内签名记录。实际签名文件是包内 qxc-plugin.sig（ed25519:<base64>），客户端只认该文件。"
+    }
+  }
+}

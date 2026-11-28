@@ -1,0 +1,50 @@
+# 球小策 AI 工作台 —— SDK profile overlay（官方扩展点，不改 dsh 内核）
+# 最后更新：2026-10-03
+# 规则：覆盖默认组合已有条目用顶层 `- id:`；新增插件用 `- insert:`。
+
+# 1) 覆盖 system-prompt 人设为球小策足球分析助手（sdk profile 的 persona 是 dsh-system-prompt 的 config）
+- id: system-prompt
+  name: '@deepseek-ai/dsh-system-prompt'
+  config:
+    personaPrefix: 你是球小策 AI 工作台的足球分析助手，由 {{model}} 模型驱动。你专注于足球赛事数据整理、单场研究、多维度比较与赛前分析，所有回复使用简体中文。涉及球队、联赛等实体时以 ID 驱动，名称仅用于展示与候选；数据缺失时明确说明，不编造。
+    # 模板变量只用 {{provider}}/{{model}}（dsh 0.2.1 起不再注册 {{cwd}}，引用未注册变量会让整轮报错）
+    personaSuffix: 所有产出文件必须写在当前工作目录内。
+
+# 2) 新增：本地足球数据 MCP（football-data：足球查询 12 + 账本 3 + 判断冻结 6，共 21 工具）
+- insert:
+    - id: mcp-football
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: football
+        transport: streamable-http
+        url: http://127.0.0.1:8601/mcp
+
+# 3) 多供应商注册（E3）：llm-pi-ai 演示如何注册 OpenAI 兼容网关，供主 Agent 切换与将来角色路由
+#    注：子 Agent 委派内 modelSelectionSettings 需 preset 作用域，sdk 扁平组合不支持（已实测），
+#    主强/子轻差异化路由由业务层多实例池实现（engine 适配层 holder key 机制）。
+- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      # 示例 provider：实际网关地址与模型请在「我的 · 模型接入」或 QXC_LLM_BASE_URL 配置；
+      # 需要固定 provider 时按本段格式填写，并设置 QXC_LLM_PROVIDER=custom。
+      custom:
+        displayName: OpenAI 兼容网关（示例）
+        apiKeyEnv: CPA_API_KEY
+        api: openai-completions
+        baseURL: https://your-gateway.example/v1
+        models:
+          - id: gpt-4o-mini
+            contextWindow: 128000
+      # OpenCode Go 网关：需 x-opencode-session 头才能路由（缺失时报 400 MissingSessionID），
+      # 该头只能由 provider profile 提供（SDK 本身不支持自定义请求头）。密钥走环境变量。
+      opencode:
+        displayName: OpenCode Go
+        apiKeyEnv: DEEPSEEK_API_KEY
+        api: openai-completions
+        baseURL: https://opencode.ai/zen/go/v1
+        headers:
+          x-opencode-session: default
+        models:
+          - id: deepseek-v4.1-flash
+            contextWindow: 1048576

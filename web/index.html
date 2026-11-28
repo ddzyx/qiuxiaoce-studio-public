@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/png" sizes="32x32" href="%BASE_URL%favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="%BASE_URL%favicon-192.png" />
+    <link rel="apple-touch-icon" href="%BASE_URL%apple-touch-icon.png" />
+    <meta name="theme-color" content="#064e3b" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!--
+      L3 插件共享 Vue：插件前端产物里写 `import { ref } from 'vue'`，由这张 import map
+      解析到宿主的 Vue 出口（构建产物固定为 assets/vue-host.js，与主应用是同一份 Vue 实例）。
+      注意 1：import map 必须出现在任何 module script 之前，否则浏览器会忽略它。
+      注意 2：地址用 %BASE_URL% 前缀而不是写死 /assets/...，子路径部署（公网演示实例 /demo/）
+      下插件才会去 /demo/assets/vue-host.js 取同一份 Vue；写死根路径会在子路径部署里 404。
+    -->
+    <script type="importmap">
+      {
+        "imports": {
+          "vue": "%BASE_URL%assets/vue-host.js"
+        }
+      }
+    </script>
+    <title>球小策 Studio</title>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

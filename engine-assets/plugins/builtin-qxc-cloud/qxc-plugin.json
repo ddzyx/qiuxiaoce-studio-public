@@ -1,0 +1,25 @@
+{
+  "manifest_version": 2,
+  "id": "builtin-qxc-cloud",
+  "name": "球小策云端数据源",
+  "version": "0.1.0",
+  "author": {"name": "球小策 Studio", "account_id": null},
+  "description": "L2 数据源插件（随发行版预装）：调球小策开放平台，含当前赛季与单场全景包，按账号点数计费。",
+  "license": {"type": "free", "spdx": "MIT", "price": null},
+  "studio": {"min": "0.2.0", "max": null},
+  "components": {
+    "mcp": {
+      "kind": "datasource",
+      "runtime": "python",
+      "entry": "mcp/server.py",
+      "requirements": "mcp/requirements.txt",
+      "datasource_spec": "qxc.datasource.v1"
+    }
+  },
+  "permissions": {
+    "network_hosts": ["www.qiuxiaoce.com"],
+    "filesystem": "plugin_dir",
+    "secrets": [],
+    "notes": "访问 www.qiuxiaoce.com 开放平台接口（按账号点数计费）；数据密钥读「系统设置 → 数据源与账号」登录后领取的运行期凭据，不单独保存在插件目录。"
+  }
+}

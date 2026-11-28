@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "mode": {"type": "string", "description": "夹具设置项：任意字符串，用于验证设置接口按 schema 校验。"}
+  }
+}

@@ -1,0 +1,582 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://qiuxiaoce.com/plugin-sdk/schemas/datasource.v1.json",
+  "title": "qxc.datasource.v1 数据源插件标准接口",
+  "description": "球小策 Studio 数据源插件（L2，manifest v2 中 components.mcp.kind=datasource、datasource_spec=qxc.datasource.v1）必须实现的标准工具集与返回结构。所有工具名、参数名、返回字段固定，不许自造；不可提供的可选工具在 ds_capabilities 里如实声明不支持，不做空实现。实体 ID 一律是带源前缀的字符串（如 sample:T01），名称只用于展示与检索候选。",
+  "spec_version": "qxc.datasource.v1",
+  "required_tools": [
+    "ds_capabilities",
+    "search_teams",
+    "get_team",
+    "search_leagues",
+    "list_fixtures",
+    "get_fixture",
+    "get_team_recent_fixtures",
+    "get_h2h"
+  ],
+  "optional_tools": [
+    "get_team_injuries",
+    "get_team_squad",
+    "get_fixture_odds",
+    "get_odds_movements",
+    "get_match_pack",
+    "get_standings"
+  ],
+  "conventions": {
+    "transport": "stdio（由 football-data 门面以子进程方式拉起，日志只能写 stderr，stdout 只跑 JSON-RPC）",
+    "entity_id": "字符串 <源前缀>:<源内ID>，前缀与 manifest id 无关，由插件自定并保持稳定；跨源映射由 Studio 手工确认，插件不做映射",
+    "entity_id_pattern": "^[a-z0-9][a-z0-9_-]*:[A-Za-z0-9._:-]+$",
+    "empty_result": "查不到就是 coverage.status=empty 并写清真实原因，不是错误；error 只用于参数非法、id 不存在、数据源不可读等故障",
+    "time": "时间一律字符串：日期 YYYY-MM-DD，时刻 RFC 3339（带时区偏移）",
+    "missing_policy": "数据缺失时如实说明「暂无」，禁止凭训练知识补全比分、伤停、阵容、指数",
+    "keyword_empty": "search_teams / search_leagues 的 keyword 传空串表示「列出前 limit 条」，供契约自测与首次探索使用",
+    "param_naming": "工具参数名必须是合法 Python 标识符（Python 插件用函数签名注册工具），不能用 from / class / import 这类保留字；日期区间统一用 from_date / to_date",
+    "no_side_effect": "全部工具只读，不得写文件、不得发写请求；插件私有数据在 <插件目录>/data/ 下",
+    "match_pack": "可选工具 get_match_pack 的 data 就是标准数据包本身（pack_meta.spec=qxc.matchpack.v1，不再套一层 pack 键）：字段集合以主项目数据包为准，拿不到的字段保留键名、值为 null 并列进 pack_meta.missing（不用 0 或空串冒充），实体 ID 一律带本源前缀，赛前字段只含开球时刻之前的数据，本场比分只能放在 postmatch。不实现该工具是允许的：门面会用基础工具兜底组装同一套字段"
+  },
+  "envelope": {
+    "success": {
+      "type": "object",
+      "description": "成功外壳：data 用各工具自己的 data 结构；coverage 非 full 时 reason 必须写真实原因；ai_note 三段式。",
+      "required": ["data", "source", "coverage", "ai_note"],
+      "properties": {
+        "data": {},
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "来源标签，与 ds_capabilities 的 source_name 一致，门面据此打来源标记"
+        },
+        "coverage": { "$ref": "#/$defs/coverage" },
+        "ai_note": { "$ref": "#/$defs/ai_note" }
+      },
+      "not": { "required": ["error"] }
+    },
+    "error": {
+      "type": "object",
+      "description": "失败外壳：data 必须为 null；error.type 是稳定机器码，error.fix 是可直接执行的处置。",
+      "required": ["data", "source", "error", "ai_note"],
+      "properties": {
+        "data": { "type": "null" },
+        "source": { "type": "string", "minLength": 1 },
+        "error": { "$ref": "#/$defs/error" },
+        "ai_note": { "$ref": "#/$defs/ai_note" }
+      }
+    }
+  },
+  "tools": {
+    "ds_capabilities": {
+      "group": "required",
+      "summary": "声明本数据源实现了哪些工具、覆盖哪些联赛与时间范围、是否实时、是否计费。门面与 Studio 设置页据此决定路由与展示，调用其他工具前先看它。",
+      "params": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": true
+      },
+      "success": {
+        "allOf": [
+          { "$ref": "#/$defs/envelope_success" },
+          {
+            "properties": {
+              "data": { "$ref": "#/$defs/data/ds_capabilities" }
+            }
+          }
+        ]
+      }
+    },
+    "search_teams": {
+      "group": "required",
+      "summary": "按名称关键词检索球队，返回 canonical team_id 供后续精确查询。keyword 为空串表示列出前 limit 条。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "keyword": { "type": "string", "default": "", "description": "名称关键词（中文或原文），空串表示列出前 limit 条" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
+        },
+        "additionalProperties": false
+      },
+      "success": {
+        "allOf": [
+          { "$ref": "#/$defs/envelope_success" },
+          {
+            "properties": {
+              "data": { "$ref": "#/$defs/data/search_teams" }
+            }
+          }
+        ]
+      }
+    },
+    "get_team": {
+      "group": "required",
+      "summary": "按 canonical team_id 取球队详情。team_id 不存在返回失败外壳 ENTITY_NOT_FOUND，不要返回空对象。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "team_id": { "$ref": "#/$defs/entity_id", "description": "search_teams 返回的带前缀 ID" }
+        },
+        "required": ["team_id"],
+        "additionalProperties": false
+      },
+      "success": {
+        "allOf": [
+          { "$ref": "#/$defs/envelope_success" },
+          {
+            "properties": {
+              "data": { "$ref": "#/$defs/data/get_team" }
+            }
+          }
+        ]
+      }
+    },
+    "search_leagues": {
+      "group": "required",
+      "summary": "按名称关键词检索联赛/赛事，返回 canonical league_id。keyword 为空串表示列出前 limit 条。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "keyword": { "type": "string", "default": "" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
+        },
+        "additionalProperties": false
+      },
+      "success": {
+        "allOf": [
+          { "$ref": "#/$defs/envelope_success" },
+          {
+            "properties": {
+              "data": { "$ref": "#/$defs/data/search_leagues" }
+            }
+          }
+        ]
+      }
+    },
+    "list_fixtures": {
+      "group": "required",
+      "summary": "按日期或联赛列赛程。date 为空时返回本数据源覆盖范围内最近一个比赛日的赛程（原因写进 ai_note）。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "date": { "type": ["string", "null"], "format": "date", "description": "YYYY-MM-DD；为空取最近比赛日" },
+          "league_id": { "type": ["string", "null"], "description": "带前缀的联赛 ID" },
+          "from_date": { "type": ["string", "null"], "format": "date", "description": "起始日期（含），与 date 互斥；字段名不用 from（Python 保留字，工具参数名必须是合法标识符）" },
+          "to_date": { "type": ["string", "null"], "format": "date", "description": "结束日期（含）" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+        },
+        "additionalProperties": false
+      },
+      "success": {
+        "allOf": [
+          { "$ref": "#/$defs/envelope_success" },
+          {
+            "properties": {
+              "data": { "$ref": "#/$defs/data/list_fixtures" }
+            }
+          }
+        ]
+      }
+    },
+    "get_fixture": {
+      "group": "required",
+      "summary": "按 fixture_id 取单场比赛详情（含比分与状态）。不存在返回 ENTITY_NOT_FOUND。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "fixture_id": { "$ref": "#/$defs/entity_id", "description": "list_fixtures / get_team_recent_fixtures 返回的带前缀 ID" }
+        },
+        "required": ["fixture_id"],
+        "additionalProperties": false
+      },
+      "success": {
+        "allOf": [
+          { "$ref": "#/$defs/envelope_success" },
+          {
+            "properties": {
+              "data": { "$ref": "#/$defs/data/get_fixture" }
+            }
+          }
+        ]
+      }
+    },
+    "get_team_recent_fixtures": {
+      "group": "required",
+      "summary": "取某队最近若干场比赛（按时间倒序，含主客场与结果），近况、趋势类分析的基础数据。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "team_id": { "$ref": "#/$defs/entity_id" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 },
+          "before": { "type": ["string", "null"], "format": "date", "description": "只要该日期之前（不含）的比赛" }
+        },
+        "required": ["team_id"],
+        "additionalProperties": false
+      },
+      "success": {
+        "allOf": [
+          { "$ref": "#/$defs/envelope_success" },
+          {
+            "properties": {
+              "data": { "$ref": "#/$defs/data/get_team_recent_fixtures" }
+            }
+          }
+        ]
+      }
+    },
+    "get_h2h": {
+      "group": "required",
+      "summary": "取两支球队的历史交锋（汇总 + 逐场）。顺序不影响结果，只用于标注谁是 team_a。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "team_a_id": { "$ref": "#/$defs/entity_id" },
+          "team_b_id": { "$ref": "#/$defs/entity_id" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 10 }
+        },
+        "required": ["team_a_id", "team_b_id"],
+        "additionalProperties": false
+      },
+      "success": {
+        "allOf": [
+          { "$ref": "#/$defs/envelope_success" },
+          {
+            "properties": {
+              "data": { "$ref": "#/$defs/data/get_h2h" }
+            }
+          }
+        ]
+      }
+    },
+    "get_team_injuries": {
+      "group": "optional",
+      "summary": "某队伤停快照。没有快照时 coverage=empty 并写清原因，绝不返回「无伤停」；不实现就不要出现在 ds_capabilities.tools 里。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "team_id": { "$ref": "#/$defs/entity_id" }
+        },
+        "required": ["team_id"],
+        "additionalProperties": false
+      }
+    },
+    "get_team_squad": {
+      "group": "optional",
+      "summary": "某队名单/阵容。球员不存在是 empty 而不是 error。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "team_id": { "$ref": "#/$defs/entity_id" }
+        },
+        "required": ["team_id"],
+        "additionalProperties": false
+      }
+    },
+    "get_fixture_odds": {
+      "group": "optional",
+      "summary": "单场比赛的市场参考值（指数快照）。返回字段用行业合规口径（home/away/draw 三项指数），不得给投注建议。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "fixture_id": { "$ref": "#/$defs/entity_id" }
+        },
+        "required": ["fixture_id"],
+        "additionalProperties": false
+      }
+    },
+    "get_odds_movements": {
+      "group": "optional",
+      "summary": "单场比赛的指数变动轨迹（时间序列）。没有变动数据时 coverage=empty，不要用 0 表示无变动。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "fixture_id": { "$ref": "#/$defs/entity_id" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }
+        },
+        "required": ["fixture_id"],
+        "additionalProperties": false
+      }
+    },
+    "get_match_pack": {
+      "group": "optional",
+      "summary": "单场标准数据包（赛程 + 近况 + 交锋 + 统计 + 伤停 + 阵容 + 指数一次取回），供报告直出与少跑几轮的研究。返回的 data 就是标准数据包本身（qxc.matchpack.v1，含 pack_meta），字段说明见 ai-docs 的《参考--标准数据包字段说明》。不实现它会自动由门面用基础工具兜底组装，因此可以不实现。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "fixture_id": { "$ref": "#/$defs/entity_id" }
+        },
+        "required": ["fixture_id"],
+        "additionalProperties": false
+      },
+      "success": {
+        "allOf": [
+          { "$ref": "#/$defs/envelope_success" },
+          {
+            "properties": {
+              "data": { "$ref": "#/$defs/data/get_match_pack" }
+            }
+          }
+        ]
+      }
+    },
+    "get_standings": {
+      "group": "optional",
+      "summary": "联赛积分榜（按赛季）。没有该赛季榜单时 coverage=empty，不要凭记忆补排名。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "league_id": { "$ref": "#/$defs/entity_id" },
+          "season": { "type": ["string", "null"], "description": "如 2026，为空取 ds_capabilities 声明的默认赛季" }
+        },
+        "required": ["league_id"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "$defs": {
+    "envelope_success": { "$ref": "#/envelope/success" },
+    "entity_id": {
+      "type": "string",
+      "minLength": 3,
+      "pattern": "^[a-z0-9][a-z0-9_-]*:[A-Za-z0-9._:-]+$",
+      "description": "带源前缀的实体 ID，如 sample:T01、qxc:12345、local:88。整数 ID 不再接受。"
+    },
+    "coverage": {
+      "type": "object",
+      "description": "覆盖度。empty 不是故障，而是该数据源确实没有这条记录。",
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "enum": ["full", "partial", "empty"] },
+        "reason": {
+          "type": "string",
+          "description": "status 非 full 时必须写真实原因（如「本数据源只覆盖 2026 赛季」「关键词未命中」「未收录该联赛」）；full 时写空串"
+        }
+      },
+      "additionalProperties": false
+    },
+    "error": {
+      "type": "object",
+      "required": ["type", "fix"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]{2,63}$",
+          "description": "稳定错误码，调用方据此分支，禁止自由文本。建议码：ENTITY_NOT_FOUND、INVALID_ARGUMENT、INVALID_DATE、DATASOURCE_UNAVAILABLE、DATASOURCE_DATA_BROKEN、CAPABILITY_UNSUPPORTED"
+        },
+        "fix": {
+          "type": "string",
+          "minLength": 4,
+          "description": "可直接执行的处置（改调哪个工具、去哪改配置、确认哪个文件），禁写「请稍后再试」「联系客服」"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ai_note": {
+      "type": "string",
+      "minLength": 10,
+      "description": "三段式说明，行首固定三段：给什么：<关键字段名> / 何时会缺：<真实原因> / 缺了改用：<替代工具或如实说明暂无>；可追加「本次：」一行写本次结论。"
+    },
+    "team_ref": {
+      "type": "object",
+      "required": ["team_id", "name"],
+      "properties": {
+        "team_id": { "$ref": "#/$defs/entity_id" },
+        "name": { "type": "string" },
+        "name_zh": { "type": ["string", "null"] },
+        "country": { "type": ["string", "null"] }
+      },
+      "additionalProperties": true
+    },
+    "league_ref": {
+      "type": "object",
+      "required": ["league_id", "name"],
+      "properties": {
+        "league_id": { "$ref": "#/$defs/entity_id" },
+        "name": { "type": "string" },
+        "season": { "type": ["string", "null"] },
+        "country": { "type": ["string", "null"] }
+      },
+      "additionalProperties": true
+    },
+    "fixture_summary": {
+      "type": "object",
+      "required": ["fixture_id", "kickoff_ts", "home_team_id", "away_team_id", "status"],
+      "properties": {
+        "fixture_id": { "$ref": "#/$defs/entity_id" },
+        "league_id": { "$ref": "#/$defs/entity_id" },
+        "league_name": { "type": ["string", "null"] },
+        "season": { "type": ["string", "null"] },
+        "date": { "type": "string", "format": "date" },
+        "kickoff_ts": { "type": "string", "description": "RFC 3339，带时区偏移" },
+        "home_team_id": { "$ref": "#/$defs/entity_id" },
+        "home_team_name": { "type": ["string", "null"] },
+        "away_team_id": { "$ref": "#/$defs/entity_id" },
+        "away_team_name": { "type": ["string", "null"] },
+        "status": {
+          "enum": ["scheduled", "live", "finished", "postponed", "cancelled"],
+          "description": "未开赛 scheduled；已完赛 finished 才允许有比分"
+        },
+        "home_goals": { "type": ["integer", "null"] },
+        "away_goals": { "type": ["integer", "null"] },
+        "score_text": { "type": ["string", "null"], "description": "如 2-1；未开赛为 null，不要写 0-0" }
+      },
+      "additionalProperties": true
+    },
+    "data": {
+      "ds_capabilities": {
+        "type": "object",
+        "required": ["spec_version", "tools", "leagues", "time_range", "realtime", "metered"],
+        "properties": {
+          "spec_version": { "const": "qxc.datasource.v1" },
+          "source_name": { "type": "string", "description": "与各工具返回里的 source 字段一致" },
+          "entity_prefix": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]*$",
+            "description": "本数据源的实体 ID 前缀（对外 ID 形如 local:88）。门面据此把带前缀的入参路由回本源；未声明时门面退回使用 source_name"
+          },
+          "tools": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "已实现且可调用的工具名；必须包含全部必选工具"
+          },
+          "unsupported_tools": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "明确不支持的可选工具（门面不会调用它们）"
+          },
+          "leagues": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/league_ref" },
+            "description": "覆盖的联赛/赛事；空数组表示不按联赛划分"
+          },
+          "time_range": {
+            "type": "object",
+            "required": ["from", "to"],
+            "properties": {
+              "from": { "type": ["string", "null"], "format": "date" },
+              "to": { "type": ["string", "null"], "format": "date" }
+            },
+            "additionalProperties": false
+          },
+          "realtime": { "type": "boolean", "description": "是否含实时/当轮数据" },
+          "metered": { "type": "boolean", "description": "是否按次计费（计费源首次启用要用户确认）" },
+          "timezone": { "type": ["string", "null"] },
+          "notes": { "type": ["string", "null"], "description": "一句话补充（覆盖范围、已知缺口）" }
+        },
+        "additionalProperties": true
+      },
+      "search_teams": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/team_ref" }
+      },
+      "get_team": {
+        "type": "object",
+        "required": ["team_id", "name"],
+        "properties": {
+          "team_id": { "$ref": "#/$defs/entity_id" },
+          "name": { "type": "string" },
+          "name_zh": { "type": ["string", "null"] },
+          "country": { "type": ["string", "null"] },
+          "league_ids": { "type": "array", "items": { "$ref": "#/$defs/entity_id" } },
+          "venue_name": { "type": ["string", "null"] },
+          "founded": { "type": ["integer", "null"] },
+          "stats": {
+            "type": "object",
+            "description": "可得的汇总指标（场次、胜负、进失球等），不可得的键直接不出现，不要填 0 冒充",
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      },
+      "search_leagues": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/league_ref" }
+      },
+      "list_fixtures": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/fixture_summary" }
+      },
+      "get_fixture": {
+        "allOf": [{ "$ref": "#/$defs/fixture_summary" }]
+      },
+      "get_team_recent_fixtures": {
+        "type": "array",
+        "items": { "$ref": "#/$defs/fixture_summary" }
+      },
+      "get_h2h": {
+        "type": "object",
+        "required": ["team_a", "team_b", "summary", "fixtures"],
+        "properties": {
+          "team_a": { "$ref": "#/$defs/team_ref" },
+          "team_b": { "$ref": "#/$defs/team_ref" },
+          "summary": {
+            "type": "object",
+            "required": ["played", "team_a_wins", "draws", "team_b_wins"],
+            "properties": {
+              "played": { "type": "integer", "minimum": 0 },
+              "team_a_wins": { "type": "integer", "minimum": 0 },
+              "draws": { "type": "integer", "minimum": 0 },
+              "team_b_wins": { "type": "integer", "minimum": 0 },
+              "goals_a": { "type": "integer", "minimum": 0 },
+              "goals_b": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": true
+          },
+          "fixtures": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/fixture_summary" }
+          }
+        },
+        "additionalProperties": true
+      },
+      "get_match_pack": {
+        "type": "object",
+        "required": ["pack_meta"],
+        "description": "标准数据包 qxc.matchpack.v1（data 就是包本身，不再套一层 pack）。拿不到的字段保留键名、值为 null 并列进 pack_meta.missing；实体 ID（fixture_id / league_id / home_team_id / away_team_id / 各列表里的 fixture_id、opponent_id）一律带本源前缀字符串；赛前字段只能含开球时刻之前的数据，本场比分只放在 postmatch。",
+        "properties": {
+          "title": { "type": ["string", "null"] },
+          "fixture_id": { "$ref": "#/$defs/entity_id" },
+          "league_id": { "$ref": "#/$defs/entity_id" },
+          "season_year": { "type": ["integer", "string", "null"] },
+          "kickoff": { "type": ["string", "null"], "description": "北京时间 YYYY-MM-DD HH:MM:SS" },
+          "home_team_id": { "$ref": "#/$defs/entity_id" },
+          "away_team_id": { "$ref": "#/$defs/entity_id" },
+          "home_form": { "type": ["array", "null"], "items": { "type": "object" } },
+          "away_form": { "type": ["array", "null"], "items": { "type": "object" } },
+          "h2h": { "type": ["object", "null"] },
+          "h2h_lastn_list": { "type": ["array", "null"], "items": { "type": "object" } },
+          "home_stats": { "type": ["object", "null"] },
+          "away_stats": { "type": ["object", "null"] },
+          "odds_opening_list": { "type": ["array", "null"], "items": { "type": "object" } },
+          "postmatch": {
+            "type": ["object", "null"],
+            "description": "赛后块（只供复盘，赛前提示词不得引用）：{status, home_goals, away_goals, halftime}",
+            "properties": {
+              "status": { "type": ["string", "null"] },
+              "home_goals": { "type": ["integer", "null"] },
+              "away_goals": { "type": ["integer", "null"] },
+              "halftime": { "type": ["object", "null"] }
+            },
+            "additionalProperties": true
+          },
+          "pack_meta": {
+            "type": "object",
+            "required": ["spec", "source", "fixture_id", "built_at", "is_full_pack", "missing"],
+            "properties": {
+              "spec": { "const": "qxc.matchpack.v1" },
+              "source": { "type": "string", "description": "来源标签，与 ds_capabilities.source_name 一致" },
+              "source_plugin": { "type": ["string", "null"], "description": "数据源插件 id（门面会补）" },
+              "fixture_id": { "$ref": "#/$defs/entity_id" },
+              "built_at": { "type": "string", "description": "生成时刻（RFC 3339 带偏移）" },
+              "is_full_pack": { "type": "boolean", "description": "是否为完整包（云端取接口 meta.is_full_pack）" },
+              "missing": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "值为 null 的顶层字段名；门面会按标准字段集合重算"
+              },
+              "notes": { "type": "array", "items": { "type": "string" } }
+            },
+            "additionalProperties": true
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}

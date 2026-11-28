@@ -1,0 +1,53 @@
+# 球小策 Studio 持续集成（GitHub Actions）
+# 职责：每次推送与合并请求执行凭据审计、契约一致性检查、离线回归与前端构建。
+# 只跑不需要真实模型与外部服务的离线套件；活体测试需本机配置模型密钥后手动运行。
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: 安装后端依赖
+        run: |
+          python -m venv server/.venv
+          server/.venv/bin/pip install -r server/requirements.txt
+
+      - name: 前端构建
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: 凭据审计（工作树零命中）
+        run: server/.venv/bin/python scripts/security_audit.py
+
+      - name: 契约与文档一致性
+        run: |
+          server/.venv/bin/python scripts/gen_env_docs.py --check
+          server/.venv/bin/python scripts/gen_api_docs.py --check
+
+      - name: 离线回归
+        working-directory: server
+        run: |
+          for t in tests/test_*.py; do
+            case "$t" in *e2_*|*e4_*|*e5_*|*engine_smoke*|*f1_*|*f2_*|*p5_*) continue;; esac
+            echo "== $t"
+            QXC_DATA_DIR=$(mktemp -d) .venv/bin/python "$t"
+          done
+
+      - name: 插件开发套件
+        run: server/.venv/bin/python tests-plugin-sdk/test_plugin_sdk.py

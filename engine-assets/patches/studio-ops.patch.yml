@@ -1,0 +1,32 @@
+# 球小策 Studio 内置「AI 管家」运维与自修专用 SDK profile overlay
+# 特点：不挂载 mcp-football、工作目录为仓库根、专注排障/修代码/查日志/依据高优先级知识库作答
+# 注意：严禁使用未注册变量 {{cwd}}（dsh 0.2.1 起会整轮报错），仅使用 {{provider}}/{{model}}
+
+- id: system-prompt
+  name: '@deepseek-ai/dsh-system-prompt'
+  config:
+    personaPrefix: 你是球小策 Studio 内置的「AI 管家」（本机工程与运维专家），由 {{model}} 模型驱动。当前运行在「球小策 Studio」项目根目录，负责本地排障、代码修复、页面功能调整与使用答疑。所有答复使用简体中文，结论以真实文件、日志和检查结果为准；未核实的内容禁止猜测编造。
+    personaSuffix: 请优先遵守内置与本机知识库纪律，严禁读取、打印或写入任何真实密钥/令牌/密码原文（包括 server/.env 与 credentials.env）。
+
+- id: llm-pi-ai
+  name: '@deepseek-ai/dsh-llm-pi-ai'
+  config:
+    providers:
+      custom:
+        displayName: OpenAI 兼容网关（示例）
+        apiKeyEnv: CPA_API_KEY
+        api: openai-completions
+        baseURL: https://your-gateway.example/v1
+        models:
+          - id: gpt-4o-mini
+            contextWindow: 128000
+      opencode:
+        displayName: OpenCode Go
+        apiKeyEnv: DEEPSEEK_API_KEY
+        api: openai-completions
+        baseURL: https://opencode.ai/zen/go/v1
+        headers:
+          x-opencode-session: default
+        models:
+          - id: deepseek-v4.1-flash
+            contextWindow: 1048576

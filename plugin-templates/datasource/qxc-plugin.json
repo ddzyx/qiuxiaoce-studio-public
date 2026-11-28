@@ -1,0 +1,35 @@
+{
+  "manifest_version": 2,
+  "id": "datasource-sample",
+  "name": "示例数据源插件（虚构数据）",
+  "version": "0.1.0",
+  "author": {
+    "name": "球小策插件开发者",
+    "account_id": null
+  },
+  "description": "L2 数据源插件样例：实现 qxc.datasource.v1 全部必选工具，数据来自包内一个示例 CSV（虚构球队与比赛），只读、不联网、不计费。",
+  "license": {
+    "type": "free",
+    "spdx": "MIT",
+    "price": null
+  },
+  "studio": {
+    "min": "0.2.0",
+    "max": null
+  },
+  "components": {
+    "mcp": {
+      "kind": "datasource",
+      "runtime": "python",
+      "entry": "mcp/server.py",
+      "requirements": "mcp/requirements.txt",
+      "datasource_spec": "qxc.datasource.v1"
+    }
+  },
+  "permissions": {
+    "network_hosts": [],
+    "filesystem": "plugin_dir",
+    "secrets": [],
+    "notes": "只读插件目录内的示例 CSV，不联网、不写任何文件；数据为虚构内容，仅演示接口契约。"
+  }
+}

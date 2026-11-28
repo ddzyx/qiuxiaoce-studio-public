@@ -1,0 +1,23 @@
+{
+  "manifest_version": 2,
+  "id": "qxc-fixture-asset",
+  "name": "夹具资产包",
+  "version": "1.0.0",
+  "author": {"name": "qxc-tests", "account_id": null},
+  "description": "插件体系回归用的 L1 夹具：一个技能、一个角色、一条快捷指令、一条规则、一份数据字典。",
+  "license": {"type": "free", "spdx": "MIT", "price": null},
+  "studio": {"min": "0.2.0", "max": null},
+  "components": {
+    "skills": ["skills/qxc-fixture-asset"],
+    "agents": ["agents/qxc-fixture-analyst.md"],
+    "prompts": ["prompts/qxc-fixture-prompt.json"],
+    "rules": ["rules/qxc-fixture-rule.md"],
+    "dicts": ["dicts/qxc-fixture-fields.md"]
+  },
+  "permissions": {
+    "network_hosts": [],
+    "filesystem": "plugin_dir",
+    "secrets": [],
+    "notes": "纯文本资产，不联网、不执行代码。"
+  }
+}

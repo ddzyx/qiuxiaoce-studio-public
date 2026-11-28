@@ -1,0 +1,33 @@
+#!/bin/sh
+# 球小策 Studio：阻止从私有开发仓直接向公开仓推送。
+#
+# 开发仓包含私有历史（提交信息、旧 blob），直接推到公开仓会把它们暴露出去。
+# 公开仓只允许由 .dsh/scripts/publish_public.sh 在临时克隆里推送。
+# 如确需从本仓推送，显式使用 `git -c core.hooksPath=/dev/null push ...`。
+set -u
+
+remote_name=${1:-}
+remote_url=${2:-}
+
+# 先读完 stdin，避免提前退出导致 push 端 broken pipe。
+cat >/dev/null 2>&1 || true
+
+blocked=0
+case "$remote_name" in
+  public|public-*) blocked=1 ;;
+esac
+case "$remote_url" in
+  *qiuxiaoce-studio-public*|*qiuxiaoce-studio-public.git*) blocked=1 ;;
+esac
+
+if [ "$blocked" -eq 1 ]; then
+  cat >&2 <<'EOF'
+拒绝：检测到向公开仓推送。
+开发仓含私有历史，直接推送会泄露；公开发布请走：
+  .dsh/scripts/publish_public.sh <ref> --dry-run
+  .dsh/scripts/publish_public.sh <ref> --yes
+日常开发请推 origin（私有开发仓）。
+EOF
+  exit 1
+fi
+exit 0

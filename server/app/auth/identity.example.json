@@ -1,0 +1,9 @@
+{
+  "identity_type": "local_dev",
+  "display_name": "本地开发者",
+  "role": "owner",
+  "created_at": "2026-10-03T00:00:00+08:00",
+  "wp_user_id": null,
+  "auth_status": "unlinked",
+  "_comment": "球小策工作台本地身份。identity_type: local_dev=本地身份（默认）/ wp_linked=已绑定球小策账号。wp_user_id 在授权完成后写入。本地身份下：账本/记忆/判断归属本机工作区；收费资源、云任务与跨端同步要求完成账号绑定。auth_status: unlinked / pending / linked / expired。"
+}

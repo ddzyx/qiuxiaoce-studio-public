@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "界面面板样例插件设置",
+  "description": "插件设置页按本 schema 渲染表单。只放非机密配置；密钥不进这里（密钥在用户界面单独填写，由 Studio 存进本机凭据文件）。",
+  "type": "object",
+  "properties": {
+    "greeting": {
+      "type": "string",
+      "title": "问候语",
+      "description": "面板与设置页展示的问候语，留空时后端回退为「你好」",
+      "default": "你好，球小策",
+      "maxLength": 60
+    }
+  },
+  "additionalProperties": false
+}

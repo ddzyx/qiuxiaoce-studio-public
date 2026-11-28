@@ -1,0 +1,47 @@
+{
+  "manifest_version": 2,
+  "id": "asset-pack-sample",
+  "name": "资产包样例插件",
+  "version": "0.1.0",
+  "author": {
+    "name": "球小策插件开发者",
+    "account_id": null
+  },
+  "description": "L1 资产包样例：一条 Skill、一个 Agent 角色、一组快捷 Prompt、一条规则、一份数据字典，不含任何可执行代码。",
+  "license": {
+    "type": "free",
+    "spdx": "MIT",
+    "price": null
+  },
+  "studio": {
+    "min": "0.2.0",
+    "max": null
+  },
+  "components": {
+    "skills": [
+      "skills/example-skill"
+    ],
+    "agents": [
+      "agents/analyst.md"
+    ],
+    "prompts": [
+      "prompts/speed-overview.json",
+      "prompts/gap-compare.json"
+    ],
+    "rules": [
+      "rules/wording.md"
+    ],
+    "dicts": [
+      "dicts/fields.md"
+    ],
+    "report_prompts": [
+      "report-prompts/sample-prematch.md"
+    ]
+  },
+  "permissions": {
+    "network_hosts": [],
+    "filesystem": null,
+    "secrets": [],
+    "notes": "纯文本资产：安装后挂载给引擎，不联网、不执行任何代码。"
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "name": "qxc-football-demo",
+  "version": "1.0.0",
+  "generated_at": "2026-10-05T04:38:07Z",
+  "generator": "scripts/build_data_pack.py",
+  "storage": "SQLite（只读单文件）+ 本 manifest；表名遵循 football_open_schema（无 abv2_ 前缀）",
+  "sources": [
+    {
+      "type": "abv2-rds",
+      "mode": "只读切片",
+      "note": "字段白名单导出；raw_json / weather_json / details_refresh_* / created_at / updated_at 等内部字段一律不导出"
+    },
+    {
+      "type": "qxc-creator-open-api",
+      "base": "https://www.qiuxiaoce.com/wp-json/abv2-creator/v1",
+      "auth": "匿名，无需 API Key",
+      "endpoints": [
+        "leagues",
+        "standings",
+        "standings/{league}",
+        "leagues/{id}/topscorers",
+        "leagues/{id}/topassists"
+      ],
+      "note": "每 IP 30 次/分；对外 ID 为 API-Football 体系"
+    }
+  ],
+  "scope": {
+    "leagues": {
+      "39": "英超",
+      "140": "西甲",
+      "78": "德甲",
+      "135": "意甲",
+      "61": "法甲",
+      "2": "欧冠"
+    },
+    "seasons": {
+      "2020~2024": "更早历史赛季",
+      "2025": "上赛季（25-26）"
+    },
+    "season_year_note": "season_year 为赛季「起始年」；2026 = 26-27 当前主流赛季，不收录"
+  },
+  "excluded": {
+    "current_season": [
+      "当前主流赛季（season_year = 2026，即 26-27）的一切数据（含 2027 特殊赛事标记）"
+    ],
+    "core_not_provided": [
+      "team_advanced_metrics（主项目内部算法产出的高阶指标）—— 保留空表",
+      "team_injuries（数据源仅有当前时点快照）—— 保留空表",
+      "odds_movements（历史赛季无变动日志）—— 保留空表"
+    ],
+    "field_level": [
+      "fixtures.raw_json / fixtures.weather_json（内部字段，列保留值为空）",
+      "所有 created_at / updated_at / details_refresh_* 运维字段",
+      "指数衍生市场（Exact Score / Player Shots / Corners 等）"
+    ],
+    "scope_limit": [
+      "非精选联赛 / 非收录赛季的全量历史"
+    ]
+  },
+  "tables": {
+    "teams": 3191,
+    "team_aliases": 4174,
+    "leagues": 90,
+    "league_aliases": 191,
+    "fixtures": 11011,
+    "h2h": 5774,
+    "external_id_map": 2924,
+    "team_squads": 263,
+    "team_injuries": 0,
+    "fixture_odds": 9189,
+    "odds_movements": 0,
+    "team_advanced_metrics": 0,
+    "open_standings": 132,
+    "open_player_rankings": 240
+  },
+  "size_bytes": 5632000,
+  "sha256": "8524dbffb9e85fbd8bd8e36fe95a877d87f36534b31d8c89be9fd4878578bdd2",
+  "disclaimer": "演示与调试用种子数据，非全量、非实时；ID 口径以 API-Football 为主，缺失一律为空，不代表真实赛果与市场结论。",
+  "leagues_note": "schema 无 abv2_ 前缀，字段名与原库一致"
+}

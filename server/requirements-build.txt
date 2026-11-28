@@ -1,0 +1,4 @@
+# 打包构建专用依赖（在运行态 requirements.txt 之上追加，仅构建机使用）
+-r requirements.txt
+# PyInstaller：onedir 冻结入口 entry.py（Windows 构建机 Python 3.12 实测兼容）
+pyinstaller==6.10.0

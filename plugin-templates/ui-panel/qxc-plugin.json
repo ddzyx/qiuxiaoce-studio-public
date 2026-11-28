@@ -1,0 +1,37 @@
+{
+  "manifest_version": 2,
+  "id": "ui-panel-sample",
+  "name": "界面面板样例插件",
+  "version": "0.1.0",
+  "author": {
+    "name": "球小策插件开发者",
+    "account_id": null
+  },
+  "description": "L3 扩展样例：后端提供 /api/plugins/ui-panel-sample/x/hello，前端面板注册到侧栏与设置页分区。",
+  "license": {
+    "type": "free",
+    "spdx": "MIT",
+    "price": null
+  },
+  "studio": {
+    "min": "0.2.0",
+    "max": null
+  },
+  "components": {
+    "backend": {
+      "entry": "backend/plugin.py",
+      "register": "register"
+    },
+    "frontend": {
+      "entry": "frontend/dist/index.js",
+      "slots": ["sidebar", "settings.section"]
+    }
+  },
+  "settings_schema": "settings.schema.json",
+  "permissions": {
+    "network_hosts": [],
+    "filesystem": "plugin_dir",
+    "secrets": [],
+    "notes": "后端代码在 Studio 进程内运行、前端面板在页面内运行，能力等同本地代码；本样例只读自己的设置，不联网、不写文件。"
+  }
+}

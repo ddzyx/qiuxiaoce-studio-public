@@ -1,0 +1,28 @@
+# 球小策 AI 工作台 - 后端依赖（全部钉死版本，升级须走 E6 回归演练）
+# dsh 引擎：PyPI 官方包，runtime-bin 与 sdk 必须同版本
+deepseek-harness-sdk==0.2.1rc2
+deepseek-harness-runtime-bin==0.2.1rc2
+
+# Web 框架（fastapi 0.142.2 / uvicorn 0.54.0 与 fastmcp 要求的 starlette 1.x 配套）
+fastapi==0.142.2
+uvicorn==0.54.0
+pydantic==2.12.3
+
+# 数据库（P2 启用，先声明）
+aiosqlite==0.20.0
+
+# 工具
+httpx==0.28.1
+python-dotenv==1.2.4
+# 账本采集：解压 dsh 会话日志 session.v*.jsonl.zstd（ledger/sync.py 硬依赖）
+zstandard==0.25.0
+
+# MCP 足球数据服务（mcp-football/，端口 8601）
+fastmcp==2.13.1
+
+# openpyxl：本地数据导入解析 XLSX（只用只读模式，不求值公式）。
+openpyxl==3.1.5
+
+# cryptography：发布清单 Ed25519 验签（update_service）与维护者签名脚本（scripts/release_manifest.py）。
+# 只用 Ed25519 签名原语，不引入额外传递依赖。
+cryptography==50.0.2
