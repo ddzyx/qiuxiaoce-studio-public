@@ -99,6 +99,7 @@
         </div>
         <p class="card-sub">
           开启后允许安装未签名 L2/L3 插件包，或直接挂载本地插件源码目录（含 <code>qxc-plugin.json</code>）。
+          注意：L3 界面扩展与主工作台同源运行、拥有完整工作台接口权限，请仅对受信任插件启用。
         </p>
         <div class="dev-row">
           <input
@@ -224,6 +225,9 @@
             <li><span>插槽</span><span>{{ (detail.slots || []).map(slotLabel).join('、') || '无' }}</span></li>
             <li><span>后端状态</span><span>{{ backendText(detail) }}</span></li>
           </ul>
+          <p v-if="Number(detail.level) === 3 || detail.frontend_entry" class="card-sub">
+            安全边界提示：L3 界面扩展与主工作台同源运行、拥有完整工作台接口权限，请仅对受信任插件启用。
+          </p>
           <p v-if="detail.permissions?.notes" class="card-sub">插件自述：{{ detail.permissions.notes }}</p>
         </div>
 
@@ -257,7 +261,7 @@
                 type="checkbox"
                 :checked="p.enabled"
                 :disabled="busy || app.readonly"
-                @change="toggleEnabled(p)"
+                @change="toggleEnabled(p, $event)"
               />
               <span class="switch-track" aria-hidden="true"></span>
               <span class="switch-text">{{ p.enabled ? '已启用' : '已停用' }}</span>
@@ -546,9 +550,21 @@ function switchSubTab(key) {
   }
 }
 
+/**
+ * 切换插件开发者模式；开启前显式告知未签名代码执行与 L3 同源接口权限边界。
+ */
 async function toggleDevMode() {
   if (app.readonly) return
   const next = !devMode.value
+  if (next) {
+    const confirmed = window.confirm(
+      '确定开启「插件开发者模式」吗？\n\n' +
+        '1. 开启后将允许安装和运行未经签名的本地 L2/L3 插件包；\n' +
+        '2. L3 界面扩展与主工作台同源运行，拥有完整工作台接口权限；\n' +
+        '3. 请仅对受信任插件启用开发者模式。',
+    )
+    if (!confirmed) return
+  }
   await run(async () => {
     const data = await api.put('/api/plugins/dev-mode', { enabled: next })
     devMode.value = !!data?.enabled
@@ -558,19 +574,49 @@ async function toggleDevMode() {
 
 async function linkDevDir() {
   if (app.readonly) return
+  const confirmed = window.confirm(
+    `确定挂载本地开发插件目录「${devPath.value}」吗？\n\n` +
+      '若目录内包含 L3 界面扩展，该扩展将与主工作台同源运行并拥有完整工作台接口权限，请仅挂载受信任的插件目录。',
+  )
+  if (!confirmed) return
   await run(async () => {
     await api.post('/api/plugins/dev-link', { path: devPath.value })
     await loadPlugins()
+    await reloadPlugins()
   }, `已挂载本地目录：${devPath.value}`)
 }
 
-async function toggleEnabled(p) {
-  if (app.readonly) return
+/**
+ * 切换已安装插件的启用状态；启用 L3 界面扩展前需用户显式确认同源权限说明。
+ * @param {object} p 插件列表项
+ * @param {Event} [ev] 原生复选框事件（取消确认时同步复位勾选视觉态）
+ */
+async function toggleEnabled(p, ev) {
+  if (app.readonly) {
+    if (ev?.target) ev.target.checked = !!p.enabled
+    return
+  }
+  const nextEnabled = !p.enabled
+  if (nextEnabled && (Number(p.level) === 3 || Boolean(p.frontend_entry))) {
+    const confirmed = window.confirm(
+      `确定启用 L3 界面扩展插件「${p.name || p.id}」吗？\n\n` +
+        '安全提示：L3 界面扩展与主工作台同源运行，拥有完整工作台接口权限，请仅对受信任插件启用。',
+    )
+    if (!confirmed) {
+      if (ev?.target) ev.target.checked = !!p.enabled
+      return
+    }
+  }
   await run(async () => {
-    await api.put(`/api/plugins/${encodeURIComponent(p.id)}/enabled`, { enabled: !p.enabled })
+    await api.put(`/api/plugins/${encodeURIComponent(p.id)}/enabled`, { enabled: nextEnabled })
     await loadPlugins()
+    await reloadPlugins()
     if (detail.value?.id === p.id) await openDetail(p, detailTab.value)
   }, `${p.name} 已${p.enabled ? '停用' : '启用'}`)
+  if (ev?.target) {
+    const latest = plugins.value.find((item) => item.id === p.id)
+    ev.target.checked = latest ? !!latest.enabled : !!p.enabled
+  }
 }
 
 async function openDetail(p, which = 'settings') {
@@ -768,6 +814,16 @@ async function openStoreDetail(slug) {
 
 async function installFromStore(slug, version = '') {
   if (app.readonly) return
+  const candidate = storeDetail.value?.slug === slug
+    ? storeDetail.value
+    : storeItems.value.find((it) => it.slug === slug)
+  if (Number(candidate?.level) === 3) {
+    const confirmed = window.confirm(
+      `确定安装并启用 L3 界面扩展插件「${candidate?.name || slug}」吗？\n\n` +
+        '安全提示：L3 界面扩展与主工作台同源运行，拥有完整工作台接口权限，请仅对受信任插件启用。',
+    )
+    if (!confirmed) return
+  }
   storeBusy.value = true
   storeError.value = null
   okMsg.value = ''

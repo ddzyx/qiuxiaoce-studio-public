@@ -107,19 +107,55 @@ elif ! find_python; then
 elif [ ! -f "$HELPER" ]; then
   say "提示：缺少 scripts/launcher_check.py，跳过依赖重装（请重新下载完整发行包）。"
 else
-  REQ_HASH="$("$PY" "$HELPER" req-hash --file "$REQ")" || REQ_HASH=""
-  if [ -z "$REQ_HASH" ]; then
-    say "提示：无法计算依赖指纹，跳过依赖重装。"
-  elif [ "$(cat "$HASH_FILE" 2>/dev/null || true)" = "$REQ_HASH" ]; then
+  PLAN_MODE=""
+  PLAN_REASON=""
+  PLAN_REQ_FILE="$REQ"
+  PLAN_REQ_KEY=""
+  PLAN_FALLBACK_FILE=""
+  PLAN_FALLBACK_KEY=""
+  PLAN_UP_TO_DATE="0"
+  while IFS='=' read -r k v; do
+    case "$k" in
+      MODE) PLAN_MODE="$v" ;;
+      REASON) PLAN_REASON="$v" ;;
+      REQ_FILE) PLAN_REQ_FILE="$v" ;;
+      REQ_KEY) PLAN_REQ_KEY="$v" ;;
+      FALLBACK_FILE) PLAN_FALLBACK_FILE="$v" ;;
+      FALLBACK_KEY) PLAN_FALLBACK_KEY="$v" ;;
+      UP_TO_DATE) PLAN_UP_TO_DATE="$v" ;;
+    esac
+  done < <("$PY" "$HELPER" req-plan --root "$ROOT" --hash-file "$HASH_FILE")
+
+  install_update_deps() {
+    local req_file="$1"
+    if "$VENV/bin/python" -m pip install --disable-pip-version-check -r "$req_file"; then
+      return 0
+    fi
+    say "官方源安装失败，改用国内镜像重试一次：$MIRROR"
+    "$VENV/bin/python" -m pip install --disable-pip-version-check -i "$MIRROR" -r "$req_file"
+  }
+
+  if [ -z "$PLAN_REQ_KEY" ]; then
+    say "提示：无法计算统一依赖指纹，跳过依赖重装。"
+  elif [ "$PLAN_UP_TO_DATE" = "1" ]; then
     say "后端依赖无变化（指纹一致），跳过安装。"
   else
-    say "依赖清单有变化，重装后端依赖（首次约需 2~5 分钟，dsh 引擎运行时约 90MB）…"
-    if ! "$VENV/bin/python" -m pip install --disable-pip-version-check -r "$REQ"; then
-      say "官方源安装失败，改用国内镜像重试一次：$MIRROR"
-      "$VENV/bin/python" -m pip install --disable-pip-version-check -i "$MIRROR" -r "$REQ" \
-        || die "后端依赖安装失败，请检查网络后重试。"
+    if [ "$PLAN_MODE" = "core" ]; then
+      say "轻量依赖清单有变化，重装纯 Python 轻量依赖（$PLAN_REQ_FILE）…"
+    else
+      say "依赖清单有变化，重装后端依赖（首次约需 2~5 分钟，dsh 引擎运行时约 90MB）…"
     fi
-    printf '%s\n' "$REQ_HASH" > "$HASH_FILE" || die "写入依赖指纹失败：$HASH_FILE"
+    FINAL_KEY="$PLAN_REQ_KEY"
+    if ! install_update_deps "$PLAN_REQ_FILE"; then
+      if [ -n "$PLAN_FALLBACK_FILE" ] && [ -f "$PLAN_FALLBACK_FILE" ]; then
+        say "提示：完整版 dsh 二进制在当前系统安装失败，自动降级尝试纯 Python 轻量模式…"
+        install_update_deps "$PLAN_FALLBACK_FILE" || die "后端依赖安装失败，请检查网络后重试。"
+        FINAL_KEY="$PLAN_FALLBACK_KEY"
+      else
+        die "后端依赖安装失败，请检查网络后重试。"
+      fi
+    fi
+    printf '%s\n' "$FINAL_KEY" > "$HASH_FILE" || die "写入依赖指纹失败：$HASH_FILE"
     say "后端依赖已更新。"
   fi
 fi

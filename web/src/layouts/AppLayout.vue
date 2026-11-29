@@ -4,7 +4,7 @@
   所属模块：web/src/layouts。
   职责：
   1. 渲染 V5 毛玻璃顶栏（双件套品牌标识、核心指标磨砂胶囊带、任务状态、「交给 AI」、离线指南、事件提醒与账号入口）；
-  2. 渲染左侧可折叠导航栏（5 大核心工作区 + 插件侧栏插槽）与移动端底部磨砂 TabBar；
+  2. 渲染左侧可折叠、支持拖拽自定义排序与恢复默认的导航栏（核心工作区 + 二次开发指南 + 插件侧栏插槽）与移动端底部磨砂 TabBar；
   3. 管理全局健康自检提示条、模型切换器、新手接入引导与离线指南抽屉。
 -->
 <template>
@@ -62,12 +62,16 @@
           <button
             type="button"
             class="topbar-pill"
-            title="开放平台账户可用点数：点击查看明细"
-            @click="router.push('/settings?tab=datasource')"
+            :class="{ warn: (globalMetrics.todayCreditsUsed || 0) > 0 }"
+            :title="globalMetrics.todayCreditsUsed > 0
+              ? `开放平台剩余点数与今日消耗（今日实扣 ${globalMetrics.todayCreditsUsed} 点，缓存省 ${globalMetrics.todayCreditsSaved} 点）：点击查看点数日志`
+              : '开放平台账户可用点数与今日消耗日志：点击查看明细'"
+            @click="router.push('/review?tab=ledger')"
           >
             <QxcIcon name="points-coin" size="14" class="pill-ico" />
             <span class="pill-label">点数</span>
             <b class="tabular">{{ globalMetrics.creditsText ?? '暂无' }}</b>
+            <em v-if="globalMetrics.todayCreditsUsed > 0" class="pill-today tabular">今日 -{{ globalMetrics.todayCreditsUsed }}</em>
           </button>
 
           <button
@@ -148,7 +152,7 @@
           class="docs-btn rescue-btn"
           :href="rescueUrl"
           target="_blank"
-          rel="noopener"
+          rel="noopener noreferrer"
           title="打开独立零依赖应急救援控制台（主程序崩溃时仍可快照回滚或应急 AI 修复）"
         >
           <QxcIcon name="social-open-audit" size="15" />
@@ -160,7 +164,7 @@
           class="docs-btn"
           type="button"
           title="查看离线使用指南与接入文档"
-          @click="docsOpen = true"
+          @click="openOfflineDocs('')"
         >
           <QxcIcon name="studio-book" size="15" />
           <span class="docs-btn-text">离线指南</span>
@@ -218,7 +222,10 @@
           <span>{{ auth.status === 'pending' ? '重新登录' : '登录' }}</span>
         </button>
         <div v-else class="login-btn linked" :title="`点击退出：${auth.profile.display_name}`" @click="onLogout">
-          <span v-if="auth.profile.avatar_url" class="avatar"><img :src="auth.profile.avatar_url" alt="" /></span>
+          <span v-if="safeAvatarUrl && !avatarLoadFailed" class="avatar">
+            <img :src="safeAvatarUrl" alt="" referrerpolicy="no-referrer" @error="avatarLoadFailed = true" />
+          </span>
+          <span v-else-if="avatarInitial" class="avatar avatar-initial" aria-hidden="true">{{ avatarInitial }}</span>
           <QxcIcon v-else name="nav-mine" size="15" />
           <span class="login-name">{{ auth.profile.display_name || '已登录' }}</span>
         </div>
@@ -245,7 +252,7 @@
       <div class="hb-ops">
         <button v-if="banner.action" type="button" class="hb-act" @click="goAction(banner.action, banner.key)">去处理</button>
         <button type="button" class="hb-act" @click="diagnoseBanner">AI 管家诊断</button>
-        <a class="hb-act hb-rescue" :href="rescueUrl" target="_blank" rel="noopener">应急救援台</a>
+        <a class="hb-act hb-rescue" :href="rescueUrl" target="_blank" rel="noopener noreferrer">应急救援台</a>
         <button type="button" class="hb-recheck" :disabled="checking" @click="recheck">
           {{ checking ? '检查中…' : '重新检查' }}
         </button>
@@ -257,20 +264,41 @@
     </div>
 
     <div class="body">
-      <!-- 左侧导航：5 大核心工作区（展开=图标+文字，收起=图标） -->
+      <!-- 左侧导航：核心工作区 + 二次开发指南（支持拖拽排序，展开=图标+文字，收起=图标） -->
       <aside class="sidebar" :class="{ open: sidebarOpen }">
-        <nav class="menu">
+        <nav class="menu" aria-label="主导航">
           <RouterLink
             v-for="item in menuItems"
             :key="item.to"
             :to="item.to"
+            draggable="true"
             class="menu-item"
+            :class="{
+              'is-dragging': draggingKey === item.to,
+              'drop-before': dropTargetKey === item.to && dropPosition === 'before',
+              'drop-after': dropTargetKey === item.to && dropPosition === 'after',
+            }"
             active-class="active"
-            :title="item.label"
+            :title="sidebarOpen ? `${item.label}（可拖拽排序）` : item.label"
             :aria-label="item.label"
+            @dragstart="onMenuDragStart($event, item.to)"
+            @dragover.prevent="onMenuDragOver($event, item.to)"
+            @drop.prevent="onMenuDrop($event, item.to)"
+            @dragend="onMenuDragEnd"
+            @click.capture="onMenuItemClick"
           >
             <QxcIcon :name="item.icon" size="16" mount="tinted" class="menu-ico" />
             <span class="menu-label">{{ item.label }}</span>
+            <span class="menu-drag-handle" aria-hidden="true">
+              <svg viewBox="0 0 12 12" width="12" height="12" fill="currentColor">
+                <circle cx="4" cy="2.5" r="1" />
+                <circle cx="8" cy="2.5" r="1" />
+                <circle cx="4" cy="6" r="1" />
+                <circle cx="8" cy="6" r="1" />
+                <circle cx="4" cy="9.5" r="1" />
+                <circle cx="8" cy="9.5" r="1" />
+              </svg>
+            </span>
             <span v-if="!sidebarOpen" class="menu-tip" role="tooltip">{{ item.label }}</span>
           </RouterLink>
         </nav>
@@ -291,6 +319,17 @@
             <span v-if="!sidebarOpen" class="menu-tip" role="tooltip">{{ item.title }}</span>
           </RouterLink>
         </nav>
+
+        <button
+          v-if="sidebarOpen && isCustomMenuOrder"
+          type="button"
+          class="sidebar-reset-order"
+          title="将左侧导航恢复为默认顺序"
+          @click="resetMenuOrder"
+        >
+          <QxcIcon name="ui-refresh" size="13" />
+          <span>恢复默认排序</span>
+        </button>
 
         <button
           type="button"
@@ -330,7 +369,10 @@
     </nav>
 
     <!-- 离线使用指南抽屉 -->
-    <OfflineDocsDrawer :open="docsOpen" @close="docsOpen = false" />
+    <OfflineDocsDrawer :open="docsOpen" :initial-slug="docsInitialSlug" @close="docsOpen = false" />
+
+    <!-- 工作区与项目文件预览导出抽屉 -->
+    <WorkspaceFileDrawer />
 
     <!-- 全局快捷模型切换与自定义配置弹窗 -->
     <ModelSwitcherModal @model-changed="onModelChanged" />
@@ -378,7 +420,9 @@ import { useAppStore } from '../stores/app'
 import { useAuthStore } from '../stores/auth'
 import { useChatStore } from '../stores/chat'
 import { useOpsStore } from '../stores/ops'
+import { useDevStore } from '../stores/dev'
 import { applyWallpaper } from '../utils/wallpaper'
+import { sanitizeHttpUrl } from '../utils/safeUrl'
 import { api } from '../api/client'
 import { copyErrorReport, setAiContext } from '../utils/errorReport'
 import ModelSwitcherModal from '../components/common/ModelSwitcherModal.vue'
@@ -389,6 +433,7 @@ import AiHelperModal from '../components/common/AiHelperModal.vue'
 import UpdateBanner from '../components/common/UpdateBanner.vue'
 import RemoteNoticeBar from '../components/common/RemoteNoticeBar.vue'
 import OfflineDocsDrawer from '../components/OfflineDocsDrawer.vue'
+import WorkspaceFileDrawer from '../components/common/WorkspaceFileDrawer.vue'
 import HostToastStack from '../plugin-host/HostToastStack.vue'
 import { hostState } from '../plugin-host/index'
 
@@ -396,11 +441,32 @@ const app = useAppStore()
 const auth = useAuthStore()
 const chat = useChatStore()
 const ops = useOpsStore()
+const dev = useDevStore()
 const router = useRouter()
-const rescueUrl = computed(() => ops.status?.rescue_url || 'http://127.0.0.1:8629')
+const rescueUrl = computed(() => sanitizeHttpUrl(ops.status?.rescue_url) || 'http://127.0.0.1:8629')
+const avatarLoadFailed = ref(false)
+/** 经 http/https 白名单校验的账号头像地址；非法协议回退空串走默认首字母头像 */
+const safeAvatarUrl = computed(() => sanitizeHttpUrl(auth.profile?.avatar_url || auth.account?.avatar))
+const avatarInitial = computed(() => {
+  const name = String(auth.profile?.display_name || auth.account?.nickname || '').trim()
+  return name ? Array.from(name)[0].toUpperCase() : '我'
+})
+watch(safeAvatarUrl, () => {
+  avatarLoadFailed.value = false
+})
 
 const { globalMetrics } = storeToRefs(app)
 const docsOpen = ref(false)
+const docsInitialSlug = ref('')
+
+function openOfflineDocs(slug = '') {
+  docsInitialSlug.value = String(slug || '')
+  docsOpen.value = true
+}
+
+function onOpenOfflineDocsEvent(e) {
+  openOfflineDocs(String(e?.detail?.slug || ''))
+}
 const onboardingOpen = ref(false)
 const legalOpen = ref(false)
 const legalMode = ref('consent')
@@ -543,7 +609,11 @@ async function onModelChanged(newModelId) {
   if (newModelId) {
     app.globalMetrics.engineModel = newModelId
   }
-  await app.refreshMetrics()
+  await Promise.all([
+    app.refreshMetrics(),
+    ops.refreshStatus(),
+    dev.refreshStatus(),
+  ])
   await loadChecks('quick')
 }
 
@@ -755,6 +825,17 @@ const totalUnread = computed(() => {
   return localUnread + remoteUnread
 })
 
+function onDocClick(e) {
+  const target = e.target
+  if (!target || typeof target.closest !== 'function') return
+  if (showPrivacyPopover.value && !target.closest('.privacy-wrap')) {
+    showPrivacyPopover.value = false
+  }
+  if (showNotices.value && !target.closest('.notice-wrap')) {
+    showNotices.value = false
+  }
+}
+
 onMounted(async () => {
   applyWallpaper()
   auth.loadStatus()
@@ -765,9 +846,11 @@ onMounted(async () => {
   loadChecks('quick')
   loadNotices()
   loadAiContext()
+  document.addEventListener('click', onDocClick)
   window.addEventListener('qxc:open-ai-helper', onOpenAiHelperEvent)
   window.addEventListener('qxc:open-llm-onboarding', onOpenOnboardingEvent)
   window.addEventListener('qxc:open-legal-modal', openLegalReadonly)
+  window.addEventListener('qxc:open-offline-docs', onOpenOfflineDocsEvent)
   window.addEventListener('qxc:privacy-changed', loadPrivacyStatus)
   deepTimer = setTimeout(() => loadChecks('deep'), 3000)
   timer = setInterval(() => {
@@ -780,9 +863,11 @@ onMounted(async () => {
 
 onUnmounted(() => {
   auth.dispose()
+  document.removeEventListener('click', onDocClick)
   window.removeEventListener('qxc:open-ai-helper', onOpenAiHelperEvent)
   window.removeEventListener('qxc:open-llm-onboarding', onOpenOnboardingEvent)
   window.removeEventListener('qxc:open-legal-modal', openLegalReadonly)
+  window.removeEventListener('qxc:open-offline-docs', onOpenOfflineDocsEvent)
   window.removeEventListener('qxc:privacy-changed', loadPrivacyStatus)
   clearInterval(timer)
   clearTimeout(deepTimer)
@@ -809,15 +894,138 @@ async function onLogout() {
   }
 }
 
-// 主导航：核心工作区（V2 宝石图标）
-const menuItems = [
+// 主导航默认顺序（V2 宝石图标）
+const DEFAULT_MENU_ITEMS = [
   { to: '/chat', label: '推演工作区', icon: 'studio-chat' },
   { to: '/data', label: '数据与情报', icon: 'nav-stats' },
   { to: '/review', label: '复盘与账本', icon: 'data-backtest' },
   { to: '/extensions', label: '工坊与插件', icon: 'nav-tools' },
   { to: '/ops', label: 'AI 管家', icon: 'insight-spark' },
   { to: '/settings', label: '系统设置', icon: 'studio-settings' },
+  { to: '/dev-guide', label: '二次开发', icon: 'studio-code' },
 ]
+
+const MENU_ORDER_STORAGE_KEY = 'qxc-sidebar-menu-order'
+const DEFAULT_MENU_ORDER = DEFAULT_MENU_ITEMS.map((item) => item.to)
+const MENU_ITEM_MAP = new Map(DEFAULT_MENU_ITEMS.map((item) => [item.to, item]))
+
+/** 从 localStorage 读取并合并兼容新增导航项的自定义顺序 */
+function loadMenuOrder() {
+  try {
+    const raw = localStorage.getItem(MENU_ORDER_STORAGE_KEY)
+    if (!raw) return [...DEFAULT_MENU_ORDER]
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return [...DEFAULT_MENU_ORDER]
+    const seen = new Set()
+    const valid = []
+    for (const key of parsed) {
+      if (typeof key === 'string' && MENU_ITEM_MAP.has(key) && !seen.has(key)) {
+        seen.add(key)
+        valid.push(key)
+      }
+    }
+    for (const key of DEFAULT_MENU_ORDER) {
+      if (!seen.has(key)) valid.push(key)
+    }
+    return valid
+  } catch {
+    return [...DEFAULT_MENU_ORDER]
+  }
+}
+
+/** 将最新侧栏顺序持久化到 localStorage */
+function saveMenuOrder(order) {
+  try {
+    localStorage.setItem(MENU_ORDER_STORAGE_KEY, JSON.stringify(order))
+  } catch {
+    // 忽略受限存储
+  }
+}
+
+const menuOrder = ref(loadMenuOrder())
+const menuItems = computed(() => menuOrder.value.map((key) => MENU_ITEM_MAP.get(key)).filter(Boolean))
+const isCustomMenuOrder = computed(() =>
+  menuOrder.value.some((key, idx) => key !== DEFAULT_MENU_ORDER[idx])
+)
+
+const draggingKey = ref('')
+const dropTargetKey = ref('')
+const dropPosition = ref('before')
+let justDragged = false
+let justDraggedTimer = null
+
+/** 标记拖拽开始：记录被拖菜单路径并写入 DataTransfer */
+function onMenuDragStart(e, key) {
+  draggingKey.value = key
+  dropTargetKey.value = ''
+  if (e?.dataTransfer) {
+    e.dataTransfer.effectAllowed = 'move'
+    e.dataTransfer.setData('text/plain', key)
+  }
+}
+
+/** 拖拽悬停某一项时按中线判定插入到目标前/后方 */
+function onMenuDragOver(e, key) {
+  const sourceKey = draggingKey.value
+  if (!sourceKey || sourceKey === key) {
+    dropTargetKey.value = ''
+    return
+  }
+  if (e?.dataTransfer) {
+    e.dataTransfer.dropEffect = 'move'
+  }
+  const rect = e?.currentTarget?.getBoundingClientRect?.()
+  if (rect) {
+    dropPosition.value = e.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  }
+  dropTargetKey.value = key
+}
+
+/** 放下后重排数组并持久化，同时短暂拦截点击防止误跳转 */
+function onMenuDrop(e, targetKey) {
+  const sourceKey = draggingKey.value || e?.dataTransfer?.getData('text/plain') || ''
+  const pos = dropPosition.value === 'after' ? 'after' : 'before'
+  onMenuDragEnd()
+  if (!sourceKey || !targetKey || sourceKey === targetKey || !MENU_ITEM_MAP.has(sourceKey)) {
+    return
+  }
+  const next = menuOrder.value.filter((k) => k !== sourceKey)
+  const targetIdx = next.indexOf(targetKey)
+  if (targetIdx === -1) return
+  const insertIdx = pos === 'after' ? targetIdx + 1 : targetIdx
+  next.splice(insertIdx, 0, sourceKey)
+  menuOrder.value = next
+  saveMenuOrder(next)
+  justDragged = true
+  if (justDraggedTimer) clearTimeout(justDraggedTimer)
+  justDraggedTimer = setTimeout(() => {
+    justDragged = false
+  }, 100)
+}
+
+/** 清理拖拽状态 */
+function onMenuDragEnd() {
+  draggingKey.value = ''
+  dropTargetKey.value = ''
+  dropPosition.value = 'before'
+}
+
+/** 拖拽刚松手瞬间拦截误触跳转，正常点击不受影响 */
+function onMenuItemClick(e) {
+  if (!justDragged) return
+  e.preventDefault()
+  e.stopPropagation()
+}
+
+/** 一键恢复左侧菜单默认排序并清除本地覆盖配置 */
+function resetMenuOrder() {
+  menuOrder.value = [...DEFAULT_MENU_ORDER]
+  try {
+    localStorage.removeItem(MENU_ORDER_STORAGE_KEY)
+  } catch {
+    // 忽略受限存储
+  }
+}
 
 /** 插件注册到 sidebar 插槽的面板入口 */
 const pluginSidebarEntries = computed(() => hostState.panels.sidebar || [])
@@ -874,7 +1082,6 @@ const mobileNavItems = [
 .topbar-center {
   display: flex;
   align-items: center;
-  justify-content: center;
   flex: 1;
   min-width: 0;
   margin: 0 4px;
@@ -889,6 +1096,7 @@ const mobileNavItems = [
 .topbar-track {
   display: inline-flex;
   align-items: center;
+  margin: 0 auto;
   gap: 5px;
   padding: 4px;
   border-radius: var(--r-pill);
@@ -944,6 +1152,16 @@ const mobileNavItems = [
 
 .topbar-pill.warn b {
   color: var(--gold-700);
+}
+
+.pill-today {
+  font-style: normal;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--gold-700);
+  background: rgba(217, 119, 6, 0.14);
+  padding: 1px 6px;
+  border-radius: var(--r-pill);
 }
 
 .dot-live {
@@ -1210,6 +1428,16 @@ button.login-btn:hover:not(:disabled) {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+.login-btn .avatar.avatar-initial {
+  align-items: center;
+  justify-content: center;
+  background: var(--pitch-100);
+  color: var(--pitch-800);
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
 }
 
 /* ===== 事件提醒铃与瓷白下拉浮层 ===== */
@@ -1543,11 +1771,65 @@ button.login-btn:hover:not(:disabled) {
 }
 
 .menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 13.5px;
   font-weight: 600;
   opacity: 0;
   transition: opacity var(--qxc-motion);
   pointer-events: none;
+}
+
+.menu-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  color: var(--ink-3);
+  opacity: 0;
+  cursor: grab;
+  transition: opacity var(--qxc-motion), color var(--qxc-motion);
+}
+
+.sidebar.open .menu-item:hover .menu-drag-handle,
+.sidebar.open .menu-item.is-dragging .menu-drag-handle {
+  opacity: 0.68;
+}
+
+.sidebar:not(.open) .menu-drag-handle {
+  display: none;
+}
+
+.menu-item.is-dragging {
+  opacity: 0.42;
+  background: var(--surface-tint);
+  border: 1px dashed var(--pitch-500);
+}
+
+.menu-item.drop-before::after,
+.menu-item.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 2.5px;
+  border-radius: var(--r-pill);
+  background: var(--pitch-500);
+  box-shadow: 0 0 8px rgba(16, 185, 129, 0.45);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.menu-item.drop-before::after {
+  top: -3px;
+}
+
+.menu-item.drop-after::after {
+  bottom: -3px;
 }
 
 .sidebar.open .menu-label {
@@ -1575,6 +1857,28 @@ button.login-btn:hover:not(:disabled) {
   width: 3.5px;
   border-radius: 0 3px 3px 0;
   background: linear-gradient(180deg, var(--pitch-500), var(--pitch-700));
+}
+
+.sidebar-reset-order {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  margin: 0 10px 4px;
+  border: 1px dashed var(--hairline-strong);
+  border-radius: var(--r-md);
+  background: var(--surface-tint);
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 600;
+  transition: all var(--qxc-motion);
+}
+
+.sidebar-reset-order:hover {
+  border-color: var(--pitch-500);
+  background: var(--pitch-50);
+  color: var(--pitch-700);
 }
 
 .sidebar-fold {
@@ -1644,13 +1948,51 @@ button.login-btn:hover:not(:disabled) {
   overflow: hidden;
 }
 
-/* ===== 中屏响应：优雅隐藏次要标签保持不折行 ===== */
-@media (max-width: 1260px) {
+/* ===== 中屏响应：优雅隐藏次要标签保持不折行不裁切（覆盖 1440 / 1280 常见桌面宽度） ===== */
+@media (max-width: 1460px) {
   .topbar-pill .pill-label {
     display: none;
   }
   .topbar-pill {
     padding: 0 9px;
+  }
+  .topbar-actions {
+    gap: 6px;
+  }
+}
+
+@media (max-width: 1360px) {
+  .topbar {
+    padding: 0 12px;
+    gap: 8px;
+  }
+  .brand-sub {
+    display: none;
+  }
+  .task-status.idle {
+    display: none;
+  }
+  .topbar-track {
+    padding: 3px;
+    gap: 4px;
+  }
+  .topbar-pill {
+    height: 27px;
+    padding: 0 7px;
+    font-size: 11.5px;
+    gap: 4px;
+  }
+  .topbar-pill b {
+    max-width: 108px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .docs-btn,
+  .ai-helper-btn,
+  .privacy-pill-btn {
+    padding: 0 8px;
+    font-size: 12px;
   }
 }
 

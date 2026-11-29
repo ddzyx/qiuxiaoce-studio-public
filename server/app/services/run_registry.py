@@ -6,6 +6,7 @@
 """
 import asyncio
 import threading
+import time
 from dataclasses import dataclass, field
 
 
@@ -29,6 +30,7 @@ class RunHandle:
     events: list[dict] = field(default_factory=list)
     subscribers: list[asyncio.Queue] = field(default_factory=list)
     finished: bool = False
+    started_at: int = field(default_factory=lambda: int(time.time()))
     stop_event: threading.Event = field(default_factory=threading.Event)
 
     def publish(self, event: dict) -> dict:
@@ -82,6 +84,12 @@ class RunRegistry:
         """取会话当前运行（无则 None）。"""
         with self._lock:
             return self._runs.get(session_id)
+
+    def is_running(self, session_id: int) -> bool:
+        """查询会话当前是否有未结束的运行。"""
+        with self._lock:
+            handle = self._runs.get(session_id)
+            return handle is not None and not handle.finished
 
     def end(self, session_id: int, handle: "RunHandle") -> None:
         """运行结束：仅当该会话当前登记的仍是本句柄时才摘除。

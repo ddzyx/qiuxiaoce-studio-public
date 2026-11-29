@@ -53,6 +53,13 @@ class EngineAdapter(ABC):
     async def stop(self, session_id: str) -> None:
         """中止指定会话的当前运行（无则忽略）。"""
 
+    async def inject(self, session_id: str, prompt: str) -> bool:
+        """向正在运行中的会话中途注入一条用户补充指令。
+
+        返回值：True 表示已送入进行中的引擎回合；False 表示当前无活跃运行或引擎不支持中途注入。
+        """
+        return False
+
     @abstractmethod
     async def close(self) -> None:
         """关闭适配器，释放全部引擎子进程。"""

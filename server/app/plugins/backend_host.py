@@ -2,10 +2,10 @@
 
 所属：server/app/plugins。
 
-职责（M3-L3）：
-1. **PluginContext**：L3 插件 `register(ctx)` 拿到的唯一能力入口，字段固定为
+职责：
+1. **PluginContext**：L3 插件 `register(ctx)` 接收的显式受控能力入口，字段固定为
    `plugin_id` / `settings` / `secrets` / `call_tool` / `db` / `logger` / `ok` / `QxcError`
-   / `emit_notification`，没有的其他能力一律不给（不开数据库、不读别的插件目录）。
+   / `emit_notification`（常规业务只经此访问插件私有库与已声明密钥）。
 2. **加载**：按清单 `components.backend {entry, register}` 用 importlib **按文件路径**导模块
    （模块名 `qxc_plugin_<id 下划线>`，这样才能用相对资源、也不与本体模块重名），
    调 `register(ctx)` 拿 APIRouter，再**强制以 QxcRoute 重建**每条路由后塞进一个
@@ -18,7 +18,13 @@
    （`sync_all`）跟着重建：启用的 L3 插件加载、停用与卸载的摘除。导入或 register 失败
    只影响该插件（记插件日志，列表里 `backend_status=failed` + 中文 `backend_error`），
    **绝不影响 Studio 启动**。
-5. **静态**：`/plugins/<id>/ui/<path>` 服务该插件 `frontend.dist` 目录下的文件（防路径穿越）。
+5. **静态**：`/plugins/<id>/ui/<path>` 服务该插件前端构建产物目录下的文件（防路径穿越）。
+
+安全边界说明：
+L3 后端以 Python 模块形式加载并运行于 Studio 主进程内，与宿主共享同一进程内存与权限，
+**不做运行时内存隔离承诺**（`PluginContext` 是开发契约边界而非运行时沙箱）。L3 插件的真实安全边界
+由商店强制的 Ed25519 官方签名验签、云端静态代码安全扫描（拦截导入 `qxc_credentials` / `app.*` 及敏感路径）
+与上架前人工代码审核共同保障；未签名 L3 插件仅在用户显式开启本机开发者模式自担风险时方可加载。
 
 为什么插件端点要 `x/` 前缀与子应用：FastAPI 的 include_router 在 import 期就定死了路由表，
 运行时动态增删既容易踩注册顺序（catch-all SPA 兜底会遮蔽后加的路由），也无法在摘除后
@@ -382,11 +388,11 @@ def _run_async(factory: Callable[[], Any]) -> Any:
 
 
 class PluginContext:
-    """L3 插件后端上下文（由宿主构造，插件只读使用，**不要**存到模块级全局）。
+    """L3 插件后端受控能力上下文（由宿主构造，插件只读使用，**不要**存到模块级全局）。
 
-    能力清单是固定的：`plugin_id` / `settings` / `secrets` / `call_tool` / `db` /
-    `logger` / `ok` / `QxcError` / `emit_notification`。除此之外没有别的入口——
-    插件拿不到本体的领域库、别的插件目录、凭据文件里没声明给它的键。
+    公开能力清单固定为：`plugin_id` / `settings` / `secrets` / `call_tool` / `db` /
+    `logger` / `ok` / `QxcError` / `emit_notification`。L3 后端运行于主进程内，
+    安全边界由官方 Ed25519 签名、云端静态扫描与人工审核保障，插件代码应仅通过上述受控接口访问资源。
     """
 
     def __init__(self, plugin_id: str, entry: dict):
@@ -792,8 +798,11 @@ def sub_app(plugin_id: str) -> Router:
 def ui_root(plugin_id: str, entry: dict | None = None) -> Path | None:
     """插件前端产物的根目录（清单 `components.frontend.entry` 所在目录）。
 
+    安全边界：前端入口必须位于插件子目录下；若 parent 退化为插件根目录（防遗留/手改清单），
+    直接返回 None，绝不把 qxc-plugin.json 或 backend.py 暴露给静态路由。
+
     Returns:
-        目录路径；没有前端组件或目录不存在时返回 None。
+        目录路径；没有前端组件或目录不合规/不存在时返回 None。
     """
     entry = entry or registry.get(plugin_id) or {}
     spec = ((entry.get("manifest") or {}).get("components") or {}).get("frontend")
@@ -802,8 +811,16 @@ def ui_root(plugin_id: str, entry: dict | None = None) -> Path | None:
     root = mount.entry_dir(entry)
     if root is None:
         return None
+    root_resolved = Path(root).resolve()
     target = Path(root) / manifest_mod.component_dir(spec["entry"])
     parent = target.parent
+    try:
+        parent_resolved = parent.resolve()
+        parent_resolved.relative_to(root_resolved)
+    except ValueError:
+        return None
+    if parent_resolved == root_resolved:
+        return None
     return parent if parent.is_dir() else None
 
 
@@ -829,8 +846,11 @@ def register_ui_static(app) -> None:
     Args:
         app: FastAPI 应用。
 
-    安全：请求路径先 resolve，再校验仍在插件前端产物目录内——`..`、绝对路径、
-    符号链接指向包外都会被判 404，不做「拼字符串然后 open」。
+    安全：
+    - 停用插件立即返回 PLUGIN_DISABLED，不再对外暴露静态前端脚本；
+    - 请求路径先 resolve，再校验仍在插件前端产物目录内——`..`、绝对路径、
+      符号链接指向包外都会被判 404，不做「拼字符串然后 open」；
+    - 响应头附 `X-Content-Type-Options: nosniff`，禁止浏览器 MIME 嗅探。
     """
 
     @app.get("/plugins/{plugin_id}/ui/{file_path:path}", include_in_schema=False)
@@ -839,6 +859,8 @@ def register_ui_static(app) -> None:
         entry = registry.get(plugin_id)
         if not entry:
             raise QxcError("PLUGIN_NOT_FOUND", plugin_id=plugin_id)
+        if not entry.get("enabled"):
+            raise QxcError("PLUGIN_DISABLED", plugin_id=plugin_id)
         root = ui_root(plugin_id, entry)
         if root is None:
             raise QxcError("NOT_FOUND", resource="插件前端产物")
@@ -850,5 +872,11 @@ def register_ui_static(app) -> None:
             raise QxcError("NOT_FOUND", resource="文件")
         if not candidate.is_file():
             raise QxcError("NOT_FOUND", resource="文件")
-        # no-cache：插件更新后浏览器必须立刻拿到新产物，否则面板还是旧代码
-        return FileResponse(candidate, headers={"Cache-Control": "no-cache"})
+        # no-cache：插件更新后浏览器必须立刻拿到新产物；nosniff：禁止浏览器 MIME 嗅探
+        return FileResponse(
+            candidate,
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )

@@ -28,7 +28,47 @@ PREVIEW_LINES = 30
 
 
 class MaterialError(Exception):
-    """材料业务错误（超限/类型不支持/状态非法）。"""
+    """材料业务错误（超限/类型不支持/状态非法/路径越界）。"""
+
+
+def _assert_within(path_str: str, allowed_root: Path) -> Path:
+    """校验材料路径严格位于允许目录内且不含符号链接，返回解析后的安全路径。
+
+    Args:
+        path_str: 待校验的文件路径字符串。
+        allowed_root: 允许落盘的根目录（MATERIALS_DIR 或 WORKSPACE_MATERIALS_DIR）。
+
+    Returns:
+        解析后的绝对 Path（保证严格位于 allowed_root.resolve() 之下）。
+
+    Raises:
+        MaterialError: 路径为空、含符号链接或解析后越出 allowed_root。
+    """
+    raw = str(path_str or "").strip()
+    if not raw or "\x00" in raw:
+        raise MaterialError("材料路径为空或格式非法")
+    candidate = Path(raw)
+    if candidate.is_symlink():
+        raise MaterialError("材料路径非法（禁止符号链接）")
+    try:
+        root_real = allowed_root.resolve()
+        target_real = candidate.resolve()
+    except OSError as exc:
+        raise MaterialError("材料路径解析失败") from exc
+    if target_real == root_real or not target_real.is_relative_to(root_real):
+        raise MaterialError("材料路径越界，已拒绝访问")
+    # 逐级检查允许根目录到目标之间的所有路径段，防止父目录为符号链接
+    cur = allowed_root
+    try:
+        rel_parts = candidate.relative_to(allowed_root).parts
+    except ValueError:
+        cur = root_real
+        rel_parts = target_real.relative_to(root_real).parts
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise MaterialError("材料路径父目录存在符号链接，已拒绝访问")
+    return target_real
 
 
 def _now() -> int:
@@ -58,11 +98,11 @@ def save_material(name: str, content: bytes, kind: str, mime: str = "text/plain"
     if len(content) > MAX_SIZE:
         raise MaterialError(f"材料超过大小限制（{MAX_SIZE // 1024 // 1024}MB）")
     ext = Path(name).suffix.lower()
-    if kind == "file" and ext not in ALLOWED_EXTS:
-        raise MaterialError(f"不支持的文件类型 {ext or '(无扩展名)'}，仅支持 {sorted(ALLOWED_EXTS)}")
     if kind == "paste" and not ext:
         name += ".txt"
         ext = ".txt"
+    if ext not in ALLOWED_EXTS:
+        raise MaterialError(f"不支持的文件类型 {ext or '(无扩展名)'}，仅支持 {sorted(ALLOWED_EXTS)}")
 
     MATERIALS_DIR.mkdir(parents=True, exist_ok=True)
     ts = _now()
@@ -104,12 +144,16 @@ def delete_material(mid: int) -> bool:
     m = get_material(mid)
     if not m:
         return False
-    for p in (m.get("path"), m.get("workspace_path")):
-        if p:
-            Path(p).unlink(missing_ok=True)
-    ws_path = m.get("workspace_path")
-    if ws_path:
-        _meta_path(Path(ws_path)).unlink(missing_ok=True)
+    safe_path = _assert_within(m["path"], MATERIALS_DIR) if m.get("path") else None
+    safe_ws = _assert_within(m["workspace_path"], WORKSPACE_MATERIALS_DIR) if m.get("workspace_path") else None
+    safe_meta = _assert_within(str(_meta_path(safe_ws)), WORKSPACE_MATERIALS_DIR) if safe_ws else None
+
+    if safe_path:
+        safe_path.unlink(missing_ok=True)
+    if safe_ws:
+        safe_ws.unlink(missing_ok=True)
+    if safe_meta:
+        safe_meta.unlink(missing_ok=True)
     with db() as conn:
         conn.execute("DELETE FROM wb_materials WHERE id = ?", (mid,))
         conn.commit()
@@ -118,8 +162,9 @@ def delete_material(mid: int) -> bool:
 
 
 def _read_text(m: dict) -> str:
-    """读材料文本（utf-8 容错）。"""
-    return Path(m["path"]).read_bytes().decode("utf-8", errors="replace")
+    """读材料文本（utf-8 容错，强制校验路径在 MATERIALS_DIR 内）。"""
+    safe_path = _assert_within(m.get("path") or "", MATERIALS_DIR)
+    return safe_path.read_bytes().decode("utf-8", errors="replace")
 
 
 def preview_material(mid: int) -> dict:
@@ -294,10 +339,10 @@ def write_material_meta(m: dict) -> Path | None:
     ws_path = m.get("workspace_path")
     if not ws_path:
         return None
-    ws = Path(ws_path)
+    ws = _assert_within(ws_path, WORKSPACE_MATERIALS_DIR)
     if not ws.exists():
         return None
-    meta = _meta_path(ws)
+    meta = _assert_within(str(_meta_path(ws)), WORKSPACE_MATERIALS_DIR)
     meta.write_text(_render_meta(m), encoding="utf-8")
     return meta
 
@@ -323,7 +368,11 @@ def rebuild_material_index() -> Path | None:
     ]
     missing = []
     for m in confirmed:
-        ws = Path(m["workspace_path"])
+        try:
+            ws = _assert_within(m["workspace_path"], WORKSPACE_MATERIALS_DIR)
+        except MaterialError:
+            missing.append(m["name"])
+            continue
         if not ws.exists():
             missing.append(m["name"])
             continue  # 悬空引用不进索引
@@ -361,10 +410,14 @@ def confirm_material(mid: int, purpose: str, entities: list[dict] | None = None)
     if m["status"] == "confirmed":
         raise MaterialError("材料已确认，如需变更请删除后重新上传")
 
+    src_path = _assert_within(m.get("path") or "", MATERIALS_DIR)
     WORKSPACE_MATERIALS_DIR.mkdir(parents=True, exist_ok=True)
     ext = Path(m["name"]).suffix.lower() or ".txt"
+    if ext not in ALLOWED_EXTS:
+        raise MaterialError(f"不支持的文件类型 {ext}，仅支持 {sorted(ALLOWED_EXTS)}")
     ws_path = WORKSPACE_MATERIALS_DIR / f"material_{mid}{ext}"
-    shutil.copyfile(m["path"], ws_path)
+    _assert_within(str(ws_path), WORKSPACE_MATERIALS_DIR)
+    shutil.copyfile(src_path, ws_path)
 
     ts = _now()
     with db() as conn:

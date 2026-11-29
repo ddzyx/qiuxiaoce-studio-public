@@ -17,6 +17,9 @@
         <span v-if="checksReport" class="qxc-pill" :class="levelPill(checksReport.level)">
           {{ levelLabel(checksReport.level) }}
         </span>
+        <span v-if="checksReport?.depth" class="qxc-pill">
+          {{ checksReport.depth === 'deep' ? '深度探活' : '快速自检' }}
+        </span>
         <span class="spacer" />
         <button class="qxc-btn qxc-btn-ghost qxc-btn-sm" type="button" :disabled="checksBusy" @click="runChecks('quick')">
           快速自检
@@ -89,11 +92,11 @@
             <tbody>
               <tr v-for="k in credKeys" :key="k.key">
                 <td><code>{{ k.key }}</code></td>
-                <td>{{ k.category || '暂无' }}</td>
+                <td>{{ k.class || '暂无' }}</td>
                 <td>
-                  <span class="qxc-pill" :class="k.present ? 'emerald' : ''">{{ k.present ? '已配置' : '未配置' }}</span>
+                  <span class="qxc-pill" :class="k.configured ? 'emerald' : ''">{{ k.configured ? '已配置' : '未配置' }}</span>
                 </td>
-                <td><code>{{ k.source || '暂无' }}</code></td>
+                <td><code>{{ Array.isArray(k.sources) && k.sources.length ? k.sources.join('、') : (k.source || '未配置') }}</code></td>
               </tr>
             </tbody>
           </table>
@@ -134,11 +137,29 @@
       </div>
 
       <div class="ops-row">
+        <button
+          class="qxc-btn qxc-btn-sm"
+          :class="upd.has_update ? 'qxc-btn-primary' : 'qxc-btn-ghost'"
+          type="button"
+          title="复制含二开保护分支与冲突合并规则的升级指令给桌面 AI"
+          @click="copyUpgradeInstruction"
+        >
+          <QxcIcon name="social-copy" size="14" />
+          <span>{{ copiedUpgradeAi ? '已复制 ✓' : '复制升级指令给 AI' }}</span>
+        </button>
+        <button class="qxc-btn qxc-btn-ghost qxc-btn-sm" type="button" @click="openDoc('changelog')">
+          <QxcIcon name="studio-list" size="14" />
+          <span>更新日志</span>
+        </button>
+        <button class="qxc-btn qxc-btn-ghost qxc-btn-sm" type="button" @click="openDoc('upgrading')">
+          <QxcIcon name="studio-book" size="14" />
+          <span>升级指南</span>
+        </button>
         <button class="qxc-btn qxc-btn-ghost qxc-btn-sm" type="button" @click="openLegalModal">
           <QxcIcon name="social-open-audit" size="14" />
           <span>查看使用协议与隐私声明</span>
         </button>
-        <a v-if="upd.downloads && upd.downloads.length" class="qxc-btn qxc-btn-primary qxc-btn-sm" :href="upd.downloads[0]" target="_blank" rel="noopener">
+        <a v-if="safeDownloadUrl" class="qxc-btn qxc-btn-primary qxc-btn-sm" :href="safeDownloadUrl" target="_blank" rel="noopener noreferrer">
           <QxcIcon name="studio-download" size="14" />
           <span>下载 {{ upd.latest }}</span>
         </a>
@@ -197,6 +218,19 @@
           <li><span>配置 revision</span><code>{{ rc.revision ?? 0 }}</code></li>
           <li><span>云端知识库</span><code>{{ rc.remote_kb?.kb_version ? `v${rc.remote_kb.kb_version}（${rc.remote_kb.file_count || 0} 篇）` : '暂无云端包' }}</code></li>
           <li><span>生效公告数</span><code>{{ (rc.notices || []).length }} 条</code></li>
+          <li v-if="rc.version?.latest"><span>后台版本提示</span><code>{{ rc.version.latest }}</code></li>
+          <li>
+            <span>云端服务状态</span>
+            <span class="rc-features">
+              <span
+                v-for="item in rcFeatureRows"
+                :key="item.key"
+                class="qxc-pill"
+                :class="item.enabled ? 'emerald' : 'gold'"
+                :title="item.message || (item.enabled ? '正常运行' : '维护中')"
+              >{{ item.label }}：{{ item.enabled ? '正常' : '维护中' }}</span>
+            </span>
+          </li>
           <li><span>上次同步</span><code>{{ rc.last_checked_at ? fmtTs(rc.last_checked_at) : '暂无' }}</code></li>
         </ul>
         <div class="ops-row">
@@ -221,6 +255,8 @@ import { api } from '../../api/client'
 import { useAppStore } from '../../stores/app'
 import QxcIcon from '../common/QxcIcon.vue'
 import ErrorNotice from '../common/ErrorNotice.vue'
+import { sanitizeHttpUrl } from '../../utils/safeUrl'
+import { copyUpgradePrompt } from '../../utils/upgradePrompt'
 
 const app = useAppStore()
 const router = useRouter()
@@ -275,6 +311,24 @@ function openLegalModal() {
   window.dispatchEvent(new CustomEvent('qxc:open-legal-modal'))
 }
 
+const copiedUpgradeAi = ref(false)
+
+async function copyUpgradeInstruction() {
+  const ok = await copyUpgradePrompt({
+    currentVersion: upd.value.current_version,
+    latestVersion: upd.value.latest,
+    mustUpdate: !!upd.value.must_update,
+  })
+  if (ok) {
+    copiedUpgradeAi.value = true
+    setTimeout(() => { copiedUpgradeAi.value = false }, 2400)
+  }
+}
+
+function openDoc(slug) {
+  window.dispatchEvent(new CustomEvent('qxc:open-offline-docs', { detail: { slug } }))
+}
+
 // ---- 凭据自检 ----
 const credBusy = ref(false)
 const credErr = ref(null)
@@ -304,6 +358,7 @@ async function loadCredCheck() {
 
 // ---- 版本更新 ----
 const upd = ref({})
+const safeDownloadUrl = computed(() => sanitizeHttpUrl((upd.value?.downloads || [])[0]))
 const updBusy = ref(false)
 const updMsg = ref('')
 const updMsgOk = ref(true)
@@ -417,10 +472,27 @@ function fmtTs(ts) {
 }
 
 // ---- 远端签名公告与知识库热更新 ----
-const rc = ref({ auto_sync_enabled: true, notices: [], remote_kb: {} })
+const RC_FEATURE_LABELS = {
+  cloud_data: '云端数据',
+  cloud_sync: '云同步',
+  store: '能力商店',
+}
+const rc = ref({ auto_sync_enabled: true, notices: [], features: {}, version: {}, remote_kb: {} })
 const rcBusy = ref(false)
 const rcMsg = ref('')
 const rcMsgOk = ref(true)
+const rcFeatureRows = computed(() => {
+  const feats = rc.value?.features || {}
+  return Object.entries(RC_FEATURE_LABELS).map(([key, label]) => {
+    const row = feats[key] || {}
+    return {
+      key,
+      label,
+      enabled: row.enabled !== false,
+      message: String(row.message || '').trim(),
+    }
+  })
+})
 
 async function loadRemoteConfig() {
   try {
@@ -558,6 +630,11 @@ onMounted(() => {
   flex-direction: column;
   gap: 8px;
   font-size: 12.5px;
+}
+.rc-features {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 .issue-item {
   display: flex;

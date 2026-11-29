@@ -25,6 +25,7 @@ import sys
 import time
 import uuid
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,8 @@ MAX_PAYLOAD = 20 * 1024 * 1024
 # 解压边界：极小压缩比可撑爆磁盘；条目数防「海量小文件」拖死解包
 MAX_UNCOMPRESSED = 80 * 1024 * 1024
 MAX_ENTRIES = 2000
+# 流式解压分块大小：64KB，按真实解压字节数累加校验上限，不信任可伪造的 zip 头部 file_size
+_READ_CHUNK_SIZE = 64 * 1024
 # 保留的旧版本目录数（当前版本之外）
 MAX_OLD_VERSIONS = 2
 # requirements 行：包名[额外依赖]==版本（必须完全钉死；不收 -r/-e/目录/git 直装）
@@ -135,10 +138,10 @@ def _sha256(data: bytes) -> str:
 
 
 def _read_files(zip_bytes: bytes) -> dict[str, bytes]:
-    """把 zip 读成 {相对路径: 内容}，同时拒绝越界路径、链接条目与超限。
+    """把 zip 读成 {相对路径: 内容}，流式按真实解压字节校验上限并拒绝越界路径、空段/. 段、重复条目与链接条目。
 
     Raises:
-        PluginError: kind=zip（不是 zip）/ unsafe（路径越界、链接条目、条目数或体积超限）。
+        PluginError: kind=zip（不是 zip 或压缩数据损坏）/ unsafe（路径越界、重复条目、链接条目、条目数或体积超限）。
     """
     try:
         zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
@@ -146,31 +149,50 @@ def _read_files(zip_bytes: bytes) -> dict[str, bytes]:
         raise PluginError("包体不是合法的 zip 文件（应为打包工具产出的 .zip）", kind="zip") from e
     files: dict[str, bytes] = {}
     total = 0
-    with zf:
-        infos = zf.infolist()
-        if len(infos) > MAX_ENTRIES:
-            raise PluginError(f"包内文件数超上限（{len(infos)} / {MAX_ENTRIES}）", kind="unsafe")
-        for info in infos:
-            name = info.filename
-            if name.endswith("/"):
-                continue  # 目录条目
-            norm = name.replace("\\", "/")
-            parts = [p for p in norm.split("/") if p not in ("", ".")]
-            if name.startswith(("/", "\\")) or not parts or ".." in parts:
-                raise PluginError(f"包内含非法路径：{name}", kind="unsafe")
-            # Windows 盘符绝对路径（C:/x）同样会写到目标目录之外
-            if len(parts[0]) == 2 and parts[0][1] == ":":
-                raise PluginError(f"包内含绝对路径：{name}", kind="unsafe")
-            # 链接（unix 符号链接 / Windows 重解析点）一律拒绝：解出来会指向包外
-            if (info.external_attr >> 16) & 0o170000 == 0o120000:
-                raise PluginError(f"包内含符号链接条目：{name}（链接会把包外文件带进安装目录）", kind="unsafe")
-            total += max(int(info.file_size), 0)
-            if total > MAX_UNCOMPRESSED:
-                raise PluginError(
-                    f"包展开后超过 {MAX_UNCOMPRESSED // 1024 // 1024}MB 上限（小压缩比不等于小体积）",
-                    kind="unsafe",
-                )
-            files["/".join(parts)] = zf.read(info)
+    try:
+        with zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_ENTRIES:
+                raise PluginError(f"包内文件数超上限（{len(infos)} / {MAX_ENTRIES}）", kind="unsafe")
+            for info in infos:
+                name = info.filename
+                if "\x00" in name or "\\" in name or name.startswith("/"):
+                    raise PluginError(f"包内含非法路径：{name}", kind="unsafe")
+                if info.is_dir() or name.endswith("/"):
+                    trimmed = name[:-1] if name.endswith("/") else name
+                    if trimmed:
+                        dir_parts = trimmed.split("/")
+                        if any(p in ("", ".", "..") or ":" in p for p in dir_parts):
+                            raise PluginError(f"包内含非法目录路径：{name}", kind="unsafe")
+                    continue
+                parts = name.split("/")
+                if not parts or any(p in ("", ".", "..") for p in parts):
+                    raise PluginError(f"包内含非法或不规范路径（不得含空段、. 或 ..）：{name}", kind="unsafe")
+                # Windows 盘符绝对路径（C:/x）同样会写到目标目录之外
+                if ":" in parts[0]:
+                    raise PluginError(f"包内含绝对路径：{name}", kind="unsafe")
+                # 链接（unix 符号链接 / Windows 重解析点）一律拒绝：解出来会指向包外
+                if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise PluginError(f"包内含符号链接条目：{name}（链接会把包外文件带进安装目录）", kind="unsafe")
+                clean_name = "/".join(parts)
+                if clean_name in files:
+                    raise PluginError(f"包内存在重复的文件条目：{clean_name}", kind="unsafe")
+                chunks: list[bytes] = []
+                with zf.open(info, "r") as stream:
+                    while True:
+                        chunk = stream.read(_READ_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_UNCOMPRESSED:
+                            raise PluginError(
+                                f"包展开后超过 {MAX_UNCOMPRESSED // 1024 // 1024}MB 上限（小压缩比不等于小体积）",
+                                kind="unsafe",
+                            )
+                        chunks.append(chunk)
+                files[clean_name] = b"".join(chunks)
+    except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+        raise PluginError("包体压缩数据损坏，无法安全解压", kind="zip") from e
     if not files:
         raise PluginError("包是空的（没有任何文件）", kind="zip")
     return files
@@ -209,14 +231,26 @@ def _scan_secrets(files: dict[str, bytes]) -> None:
                 )
 
 
-def _check_signature(files: dict[str, bytes], level: int, dev: bool) -> bool:
-    """校验签名；返回是否已签名（L1 可不签名，L2/L3 非开发者模式必须签名）。
+def _check_signature(files: dict[str, bytes], level: int, dev: bool, *, source: str = "local") -> bool:
+    """校验签名；返回是否已签名。
+
+    规则：
+    - 来自商店（source == "store"）且非开发者模式：所有等级（含 L1）都必须含合法的
+      `qxc-plugin.sig` 并通过 Ed25519 验签，防止供应链投毒或包篡改；
+    - 本地导入（source == "local"）：L2/L3 非开发者模式必须签名，L1 允许未签名；
+    - 只要包内带了 `qxc-plugin.sig`，无论来源和等级都强制验签。
 
     Raises:
-        PluginError: kind=unsigned / signature。
+        PluginError: kind=unsigned / signature / signing_key。
     """
     sig_raw = files.get(signing.SIG_FILENAME)
     if sig_raw is None:
+        if source == "store" and not dev:
+            raise PluginError(
+                f"来自商店的插件（L{level}）缺少签名文件 {signing.SIG_FILENAME}；"
+                "所有商店插件必须通过 Ed25519 验签，未签名包只能在开发者模式下安装",
+                kind="unsigned",
+            )
         if level >= 2 and not dev:
             raise PluginError(
                 f"该插件含 L{level} 组件但包里没有签名文件 {signing.SIG_FILENAME}；"
@@ -438,13 +472,22 @@ def version_dirs(plugin_id: str) -> list[str]:
 # 安装 / 更新 / 回滚
 # ---------------------------------------------------------------------------
 
+def _is_protected_builtin(plugin_id: str, entry: dict | None = None) -> bool:
+    """判断插件 ID 或既有登记项是否属于受保护的内置/官方源。"""
+    if manifest_mod.is_reserved_id(plugin_id):
+        return True
+    if not isinstance(entry, dict) or not entry:
+        return False
+    return bool(entry.get("source") in ("builtin", "official") or entry.get("builtin_dir"))
+
+
 def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: str = "",
                        expect_id: str | None = None, dev: bool | None = None) -> dict:
     """校验并安装一个插件包；返回落库后的登记项。
 
     Args:
         zip_bytes: 包体。
-        source: local（本机 zip 导入）/ store（商店下载）/ official（内置官方包）。
+        source: local（本机 zip 导入）/ store（商店下载）。
         expect_sha256: 云端下发的摘要（非空时必须与包体一致）。
         expect_id: 更新场景下必须等于包内 id（防「更新 A 却装了 B」）。
         dev: 开发者模式状态；None 时现读（测试可显式传值）。
@@ -454,6 +497,10 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
         PluginError: 各类拒绝原因（kind 见模块头）。
     """
     dev = dev_mode() if dev is None else dev
+    if source in ("builtin", "official"):
+        raise PluginError("内置/官方插件随发行版只读分发，禁止通过包体覆盖安装", kind="conflict")
+    if expect_id and _is_protected_builtin(expect_id, registry.get(expect_id)):
+        raise PluginError(f"插件 {expect_id} 为内置/官方插件，禁止通过外部包覆盖", kind="conflict")
     if len(zip_bytes) > MAX_PAYLOAD:
         raise PluginError(
             f"包体超过上限（{len(zip_bytes) // 1024 // 1024}MB / {MAX_PAYLOAD // 1024 // 1024}MB）",
@@ -467,7 +514,7 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
     files = _read_files(zip_bytes)
     manifest_path = _find_manifest(files)
     try:
-        manifest = manifest_mod.parse(files[manifest_path].decode("utf-8"))
+        manifest = manifest_mod.parse(files[manifest_path].decode("utf-8"), allow_reserved_id=False)
     except UnicodeDecodeError as e:
         raise PluginError(f"{manifest_path} 不是 UTF-8 文本", kind="manifest") from e
     plugin_id = manifest["id"]
@@ -476,12 +523,17 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
 
     if expect_id and plugin_id != expect_id:
         raise PluginError(f"包内插件 id 是 {plugin_id}，与目标插件 {expect_id} 不一致", kind="conflict")
+    previous = registry.get(plugin_id) or {}
+    if _is_protected_builtin(plugin_id, previous):
+        raise PluginError(f"插件 {plugin_id} 为内置/官方插件，禁止通过外部包覆盖", kind="conflict")
+    if previous.get("source") == "store":
+        source = "store"
     if manifest["license"]["type"] == "paid":
         raise PluginError(
             "这是付费插件：本期只识别付费标记，不支持购买与安装（付费流程在后续版本开放）",
             kind="license",
         )
-    signed = _check_signature(files, level, dev)
+    signed = _check_signature(files, level, dev, source=source)
     _scan_secrets(files)
 
     plugin_root = registry.plugin_root(plugin_id)
@@ -489,16 +541,39 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
     staging = plugin_root / f".incoming-{uuid.uuid4().hex[:8]}"
     try:
         staging.mkdir(parents=True, exist_ok=True)
+        staging_resolved = staging.resolve()
         base = Path(manifest_path).parent
+        base_str = base.as_posix()
+        has_base = base_str not in ("", ".")
+        base_prefix = f"{base_str}/" if has_base else ""
         for rel, data in files.items():
-            if rel == signing.SIG_FILENAME:
+            if rel == signing.SIG_FILENAME or (has_base and rel == f"{base_prefix}{signing.SIG_FILENAME}"):
                 target = plugin_root / signing.SIG_FILENAME
                 target.write_text(data.decode("utf-8", errors="replace"), encoding="utf-8")
                 continue
-            inner = rel[len(str(base)) + 1:] if str(base) not in ("", ".") else rel
+            if has_base:
+                if not rel.startswith(base_prefix):
+                    raise PluginError(
+                        f"包内文件超出清单所在目录 {base_prefix}：{rel}",
+                        kind="unsafe",
+                    )
+                inner = rel[len(base_prefix):]
+            else:
+                inner = rel
             if not inner:
                 continue
-            dst = staging / Path(*inner.split("/"))
+            inner_norm = inner.replace("\\", "/")
+            inner_parts = [p for p in inner_norm.split("/") if p not in ("", ".")]
+            if (
+                inner.startswith(("/", "\\"))
+                or not inner_parts
+                or ".." in inner_parts
+                or ":" in inner_norm
+            ):
+                raise PluginError(f"包内含非法解包路径：{rel}", kind="unsafe")
+            dst = staging / Path(*inner_parts)
+            if not dst.resolve().is_relative_to(staging_resolved):
+                raise PluginError(f"包内路径解包越界：{rel}", kind="unsafe")
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(data)
         _verify_components(staging, manifest)
@@ -519,7 +594,6 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
         shutil.rmtree(staging, ignore_errors=True)
         raise PluginError(f"写入插件目录失败（旧版本未受影响）：{e}", kind="write") from e
 
-    previous = registry.get(plugin_id) or {}
     _switch_current(plugin_id, version)
     # 版本历史只记真正装成功过的版本：失败尝试留下的版本目录不会被 rollback 选中
     history = [v for v in [previous.get("version")] + list(previous.get("history") or [])
@@ -555,8 +629,12 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
 
 
 def update_from_bytes(plugin_id: str, zip_bytes: bytes, dev: bool | None = None) -> dict:
-    """更新到包内版本；任何一步失败都自动回滚到原版本（current 与登记项一起回滚）。"""
-    return install_from_bytes(zip_bytes, source="local", expect_id=plugin_id, dev=dev)
+    """更新到包内版本；保护内置/官方源并继承商店签名校验要求，任何一步失败自动回滚到原版本。"""
+    previous = registry.get(plugin_id) or {}
+    if _is_protected_builtin(plugin_id, previous):
+        raise PluginError(f"插件 {plugin_id} 为内置/官方插件，禁止通过外部包覆盖更新", kind="conflict")
+    eff_source = "store" if previous.get("source") == "store" else "local"
+    return install_from_bytes(zip_bytes, source=eff_source, expect_id=plugin_id, dev=dev)
 
 
 def _restore(plugin_id: str, previous: dict) -> None:
@@ -587,6 +665,8 @@ def rollback(plugin_id: str) -> dict:
     entry = registry.get(plugin_id)
     if not entry:
         raise PluginError(f"插件 {plugin_id} 未安装", kind="not_installed")
+    if _is_protected_builtin(plugin_id, entry):
+        raise PluginError(f"插件 {plugin_id} 为内置/官方插件，无外部版本历史可回滚", kind="no_rollback")
     if entry.get("source") == "dev":
         raise PluginError("开发者模式挂载的插件没有版本历史，直接改本地目录即可", kind="no_rollback")
     current = str(entry.get("version") or "")
@@ -638,11 +718,16 @@ def install_dev_dir(path: str | Path) -> dict:
     mf = root / manifest_mod.MANIFEST_FILENAME
     if not mf.is_file():
         raise PluginError(f"目录内没有 {manifest_mod.MANIFEST_FILENAME}", kind="manifest")
-    manifest = manifest_mod.parse(mf.read_text(encoding="utf-8"))
+    manifest = manifest_mod.parse(mf.read_text(encoding="utf-8"), allow_reserved_id=False)
     plugin_id = manifest["id"]
     level = manifest_mod.level(manifest)
     _verify_components(root, manifest)
     previous = registry.get(plugin_id) or {}
+    if _is_protected_builtin(plugin_id, previous):
+        raise PluginError(
+            f"插件 {plugin_id} 为内置/官方插件，禁止以本地目录覆盖挂载",
+            kind="conflict",
+        )
     if previous and previous.get("source") != "dev":
         raise PluginError(
             f"插件 {plugin_id} 已从包安装（{previous.get('version')}），先卸载再挂本地目录",
@@ -688,12 +773,17 @@ def set_enabled(plugin_id: str, enabled: bool) -> dict:
 
 
 def uninstall(plugin_id: str, keep_data: bool = True) -> dict:
-    """卸载：摘挂载、删版本目录与 .venv；keep_data=True 时保留 `data/`（插件私有数据）。
+    """卸载：摘挂载、删版本目录与 .venv；保护内置/官方源不被删除，keep_data=True 时保留 `data/`。
 
     Raises:
-        PluginError: kind=not_installed。
+        PluginError: kind=not_installed / conflict。
     """
     entry = registry.get(plugin_id)
+    if _is_protected_builtin(plugin_id, entry):
+        raise PluginError(
+            f"插件 {plugin_id} 为内置/官方插件，禁止卸载删除（如需停用请在插件页关闭启用开关）",
+            kind="conflict",
+        )
     if not entry:
         raise PluginError(f"插件 {plugin_id} 未安装", kind="not_installed")
     registry.remove(plugin_id)
@@ -897,6 +987,7 @@ def describe(entry: dict) -> dict:
         "frontend_entry": backend_host.frontend_entry_url(plugin_id, manifest) if frontend else None,
         "backend_status": backend_status,
         "backend_error": backend_error,
+        "can_rollback": bool(plugin_id and entry.get("source") != "dev" and len(version_dirs(plugin_id)) > 1),
     }
 
 

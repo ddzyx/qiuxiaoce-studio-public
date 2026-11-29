@@ -247,8 +247,9 @@ listed = {p["id"]: p for p in client.get("/api/plugins").json().get("data") or [
 check("列表里 backend_status=disabled", listed[PLUGIN_ID].get("backend_status") == "disabled",
       str(listed[PLUGIN_ID])[:200])
 r = client.get(f"/plugins/{PLUGIN_ID}/ui/index.js")
-check("停用后前端产物仍可取（面板消失由前端按 enabled 判断，不靠删文件）",
-      r.status_code == 200, str(r.status_code))
+ok_ui, _ = envelope(r, 409, "PLUGIN_DISABLED")
+check("停用后前端产物禁止访问 → 409 PLUGIN_DISABLED（防止停用插件脚本继续被同源加载）",
+      ok_ui, f"{r.status_code} {r.text[:200]}")
 r = client.put(f"/api/plugins/{PLUGIN_ID}/enabled", json={"enabled": True})
 ok, _ = envelope(r, 200)
 r = client.get(f"/api/plugins/{PLUGIN_ID}/x/hello")

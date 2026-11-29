@@ -69,15 +69,16 @@ export async function postSse(url, body, onEvent, signal) {
  * @returns {Promise<void>}
  */
 export async function getSse(url, onEvent, signal) {
+  const target = apiUrl(url)
   let resp
   try {
-    resp = await fetch(url, { headers: { Accept: 'text/event-stream' }, signal })
+    resp = await fetch(target, { headers: { Accept: 'text/event-stream' }, signal })
   } catch (e) {
     if (e?.name === 'AbortError') throw e
-    throw networkError('GET', url, e)
+    throw networkError('GET', target, e)
   }
   if (!resp.ok || !resp.body) {
-    throw await streamError(resp, 'GET', url)
+    throw await streamError(resp, 'GET', target)
   }
   await parseSseStream(resp.body.getReader(), onEvent)
 }

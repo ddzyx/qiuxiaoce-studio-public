@@ -5,6 +5,7 @@
  * 1. 把 ApiError / 后端失败外壳 / 普通字符串统一成一份结构化错误对象；
  * 2. 生成一段中文说明 + 完整错误 JSON，供用户直接粘贴给 AI 排查；
  * 3. 复制前把键名含 token/key/secret/password 的值替换为 ***（查询串同样处理），
+ *    并对所有字符串正文执行高置信凭据模式脱敏（Authorization: Bearer/Basic/Token、sk-、gh*_、AIza、JWT、PEM 私钥），
  *    避免把凭据带进聊天窗口。
  */
 
@@ -13,6 +14,18 @@
  * 一并覆盖 authorization / cookie / credential——它们的值同样是凭据，漏掉等于把令牌贴进聊天窗口。
  */
 const SENSITIVE_KEY = /(token|key|secret|password|authorization|cookie|credential)/i
+
+/** Authorization: Bearer/Basic/Token <令牌> 脱敏正则（保留方案名，仅替换真实令牌值） */
+const AUTH_SCHEME_RE = /(authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)([^\s"'`,;}\r\n]+)(["']?)/gi
+
+/** 正文高置信凭据模式（覆盖常见 API Key、GitHub Token、Google Key、JWT 与 PEM 私钥块） */
+const TEXT_SECRET_PATTERNS = [
+  new RegExp('-----BEG' + 'IN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----', 'g'),
+  /sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}/g,
+  /gh[pousr]_[A-Za-z0-9]{20,}/g,
+  /AIza[A-Za-z0-9_-]{30,}/g,
+  /eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g,
+]
 
 /** 脱敏后的运行上下文缓存（由 AppLayout 启动时拉取 /api/system/ai-context 写入） */
 let cachedAiContext = null
@@ -55,12 +68,27 @@ export function getAiContext() {
 }
 
 /**
- * 深拷贝并脱敏：键名命中敏感词的字段值一律替换为 ***。
+ * 对纯文本中的高置信凭据模式执行脱敏（Authorization 头、API Key、JWT、PEM 私钥等）。
+ * @param {string} text 原始文本
+ * @returns {string} 脱敏后的文本
+ */
+export function maskSensitiveText(text) {
+  if (typeof text !== 'string' || !text) return text
+  let out = text.replace(AUTH_SCHEME_RE, '$1***$3')
+  for (const pattern of TEXT_SECRET_PATTERNS) {
+    out = out.replace(pattern, '***')
+  }
+  return out
+}
+
+/**
+ * 深拷贝并脱敏：键名命中敏感词的字段值一律替换为 ***，所有字符串值同步执行高置信凭据模式脱敏。
  * @param {any} input 任意值
  * @param {number} [depth] 递归深度（防止异常深结构）
  * @returns {any}
  */
 export function maskSensitive(input, depth = 0) {
+  if (typeof input === 'string') return maskSensitiveText(input)
   if (depth > 8) return input
   if (Array.isArray(input)) return input.map((v) => maskSensitive(v, depth + 1))
   if (input && typeof input === 'object') {
@@ -171,17 +199,17 @@ export function buildErrorReport(input, extra = {}) {
     )
   }
   lines.push(
-    `页面路由：${maskUrlQuery(route) || '（未知）'}`,
-    `接口：${endpoint || '（未记录，可能来自页面内既有错误提示）'}`,
+    `页面路由：${maskSensitiveText(maskUrlQuery(route)) || '（未知）'}`,
+    `接口：${maskSensitiveText(endpoint) || '（未记录，可能来自页面内既有错误提示）'}`,
     `错误类型：${e.type || '（未提供）'}${e.status ? `（HTTP ${e.status}）` : ''}`,
-    `结论：${e.msg}`,
+    `结论：${payload.msg}`,
   )
-  if (e.fix) lines.push(`处置建议：${e.fix}`)
-  if (e.aiNote) lines.push(`后端说明：${e.aiNote}`)
+  if (payload.error.fix) lines.push(`处置建议：${payload.error.fix}`)
+  if (payload.ai_note) lines.push(`后端说明：${payload.ai_note}`)
   if (e.requestId) lines.push(`request_id：${e.requestId}`)
   lines.push(
     '',
-    '完整错误信息（JSON，键名含 token/key/secret/password/authorization/cookie/credential 的字段已替换为 ***）：',
+    '完整错误信息（JSON，敏感键名与正文高置信凭据已替换为 ***）：',
     JSON.stringify(payload, null, 2),
   )
   return lines.join('\n')

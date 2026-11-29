@@ -25,6 +25,8 @@ paths = subprocess.check_output([
     "git", "-C", root, "diff", "--cached", "--name-only",
     "--diff-filter=ACMRT", "-z",
 ]).decode("utf-8").split("\0")
+_DB_EXTS = (".db", ".db-journal", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".qxcbackup")
+_SECRET_EXTS = (".key", ".pfx", ".p12", ".jks", ".keystore", ".ppk")
 blocked = []
 for path in paths:
     if not path:
@@ -32,8 +34,12 @@ for path in paths:
     parts = PurePosixPath(path).parts
     private = parts[0] in (".zcode", ".dsh", ".agents", "local", "data", "docs") or path == "CODEBUDDY.md"
     name = parts[-1]
+    low = name.lower()
     credential = (name == ".env" or name.startswith(".env.")) and name != ".env.example"
-    if private or credential:
+    runtime_db = low.endswith(_DB_EXTS) and path != "engine-assets/data-pack/football_demo.db"
+    key_container = low.endswith(_SECRET_EXTS)
+    user_marker = name == ".qxc-user"
+    if private or credential or runtime_db or key_container or user_marker:
         blocked.append(path)
 if blocked:
     for path in blocked:

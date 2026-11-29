@@ -31,7 +31,7 @@
 
 ## 三、工具口径（防幻觉）
 
-1. Skill/角色里引用的工具名必须真实存在：当前 23 个 MCP 工具（`mcp__football__*`，数据 14 + 判断 6 + 账本 3），以 `mcp-football/server.py` 的 `@mcp.tool` 为准。**写之前先核对签名与返回字段**，禁止凭印象写参数名。
+1. Skill/角色里引用的工具名必须真实存在：当前 27 个 MCP 工具（`mcp__football__*`，数据 17 + 联网检索 1 + 判断 6 + 账本 3），以 `mcp-football/server.py` 的 `@mcp.tool` 为准。**写之前先核对签名与返回字段**，禁止凭印象写参数名。
 2. 新工具上线后必须回填：全局 grep 所有声称「暂无工具 / 工具未覆盖」的旧表述（2026-10-05 第三批上线时回填了 6 处）。
 3. 工具语义陷阱要在 Skill 里写死「返回 X ≠ 推断 Y」：`matched=False` ≠ 无伤停、`found=False` ≠ 无球员、`count=0` ≠ 指数未动、`velocity=None` ≠ 无变化、「没有数据」≠「数据为零」。
 4. 委派类工具的硬口径：`subagent` 是异步委派，调用立即返回子 Agent id；子 Agent 完成后，其交付以「Agent <id> sent a message」「subagent <id> finished」消息自动送回主 Agent 并唤起新回合，工作台会等所有子 Agent 交付、主 Agent 汇总完毕才结束本轮。因此 Skill 里要写「委派后结束本回合等交付」，**不要**写 `run_in_background` 参数（该工具没有此参数），也不要让模型用 `bash sleep` 或反复 `list_agents` 轮询。并行委派 = 同一条消息里发多个 `subagent` 调用；`send_message` 可继续同一子 Agent（回执循环）。

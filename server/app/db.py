@@ -217,6 +217,41 @@ CREATE TABLE IF NOT EXISTS wb_scheduler_logs (
 CREATE INDEX IF NOT EXISTS idx_wb_sched_logs_job ON wb_scheduler_logs(job_name, id DESC);
 """
 
+# 会话管理增强：支持置顶（pinned / pinned_at）与归档（复用 status='archived'）
+_MIGRATION_0010 = """
+ALTER TABLE wb_sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE wb_sessions ADD COLUMN pinned_at INTEGER NOT NULL DEFAULT 0;
+"""
+
+# 球小策 API 点数消耗日志：记录每次云端取数的实扣点数、缓存省点、归属会话与调用来源
+_MIGRATION_0011 = """
+CREATE TABLE IF NOT EXISTS wb_credit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at INTEGER NOT NULL,
+    day_cn TEXT NOT NULL,
+    session_id INTEGER,
+    caller TEXT NOT NULL DEFAULT 'unknown',
+    source TEXT NOT NULL DEFAULT 'qxc_cloud',
+    tool_name TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL DEFAULT '',
+    target_id TEXT NOT NULL DEFAULT '',
+    target_label TEXT NOT NULL DEFAULT '',
+    credits_charged INTEGER NOT NULL DEFAULT 0,
+    credits_saved INTEGER NOT NULL DEFAULT 0,
+    cache_hit INTEGER NOT NULL DEFAULT 0,
+    dedup_hit INTEGER NOT NULL DEFAULT 0,
+    refunded INTEGER NOT NULL DEFAULT 0,
+    exact INTEGER NOT NULL DEFAULT 1,
+    billing_rule TEXT NOT NULL DEFAULT '',
+    http_calls INTEGER NOT NULL DEFAULT 0,
+    success INTEGER NOT NULL DEFAULT 1,
+    error_type TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_wb_credit_logs_day ON wb_credit_logs(day_cn, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wb_credit_logs_session ON wb_credit_logs(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_wb_credit_logs_created ON wb_credit_logs(created_at DESC);
+"""
+
 MIGRATIONS = [
     (1, "init_domain_tables", _MIGRATION_0001),
     (2, "wb_materials", _MIGRATION_0002),
@@ -227,14 +262,19 @@ MIGRATIONS = [
     (7, "wb_entity_links", _MIGRATION_0007),
     (8, "session_mode_and_packs", _MIGRATION_0008),
     (9, "v21_cleaning_materials_calibration_scheduler", _MIGRATION_0009),
+    (10, "session_pin_and_archive", _MIGRATION_0010),
+    (11, "wb_credit_logs", _MIGRATION_0011),
 ]
 
 
 def connect(db_path: Path = DOMAIN_DB_PATH) -> sqlite3.Connection:
-    """建立领域库连接（外键约束开启，行工厂为 sqlite3.Row）。"""
+    """建立领域库连接（关闭信任 schema + WAL + busy_timeout + 外键约束开启，行工厂为 sqlite3.Row）。"""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA trusted_schema = OFF")
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA busy_timeout = 5000")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 

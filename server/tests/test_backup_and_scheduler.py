@@ -72,7 +72,9 @@ from app.services.builtin_prompts import seed_builtin_prompts  # noqa: E402
 seed_builtin_prompts()
 store_service.STUDIO_ROOT = TMP / "studio-root"
 _saved_endpoints_get = endpoints.get
+_saved_endpoints_table = endpoints.table
 endpoints.get = lambda kind: "http://127.0.0.1:9"
+endpoints.table = lambda: {k: ["http://127.0.0.1:9"] for k in endpoints.KINDS}
 
 client = TestClient(app_main.app, base_url="http://127.0.0.1:8620")
 
@@ -261,15 +263,16 @@ def test_backup_flow() -> None:
 
 
 def test_scheduler_and_calibration() -> None:
-    print("== 4. 轻量调度中心（4任务）与回测/校准接口 ==")
+    print("== 4. 轻量调度中心（5任务）与回测/校准接口 ==")
     r = client.get("/api/system/scheduler")
     good, body = _ok(r)
     jobs = {j["job_name"]: j for j in (body.get("data") or {}).get("jobs", [])}
-    check("调度中心含 4 个任务", set(jobs) == {"auto_settle", "auto_backtest", "auto_backup", "miss_reflection"}, str(jobs.keys()))
+    check("调度中心含 5 个任务", set(jobs) == {"auto_settle", "auto_backtest", "auto_backup", "miss_reflection", "cloud_prefetch"}, str(jobs.keys()))
     check("默认开 auto_settle + auto_backtest（0 Token）",
           jobs["auto_settle"]["enabled"] is True and jobs["auto_backtest"]["enabled"] is True and jobs["auto_backtest"]["zero_token"] is True)
-    check("默认关 auto_backup + miss_reflection（含日预算）",
-          jobs["auto_backup"]["enabled"] is False and jobs["miss_reflection"]["enabled"] is False and jobs["miss_reflection"]["daily_budget"] == 3)
+    check("默认关 auto_backup + miss_reflection + cloud_prefetch",
+          jobs["auto_backup"]["enabled"] is False and jobs["miss_reflection"]["enabled"] is False
+          and jobs["cloud_prefetch"]["enabled"] is False and jobs["miss_reflection"]["daily_budget"] == 3)
 
     # 更新任务参数 & 校验
     r = client.put("/api/system/scheduler/auto_backup", json={"enabled": True, "interval_minutes": 120})
@@ -420,6 +423,7 @@ test_scheduler_and_calibration()
 test_metrics_and_docs()
 
 endpoints.get = _saved_endpoints_get
+endpoints.table = _saved_endpoints_table
 
 print(f"\n通过 {passed} / 失败 {failed}")
 sys.exit(1 if failed else 0)

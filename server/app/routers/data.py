@@ -20,7 +20,7 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
 from ..contract import QxcError, QxcRoute, ok
-from ..services import entity_link_service, mcp_client
+from ..services import entity_link_service, football_cache_service, mcp_client
 
 router = APIRouter(prefix="/api/data", tags=["data"], route_class=QxcRoute)
 
@@ -147,7 +147,8 @@ async def _call(tool: str, args: dict) -> ToolEnvelope:
         QxcError: 数据服务不可用或查询失败。
     """
     try:
-        raw = await mcp_client.call_tool(tool, {k: v for k, v in args.items() if v is not None})
+        with mcp_client.call_context(caller="data_view"):
+            raw = await mcp_client.call_tool(tool, {k: v for k, v in args.items() if v is not None})
     except RuntimeError as e:
         raise mcp_error(tool, str(e)) from e
     return unwrap_tool_result(tool, raw)
@@ -227,17 +228,25 @@ async def list_fixtures(
     league_id: Optional[str] = Query(None, description="带前缀的联赛 ID，如 demo:39"),
     team_id: Optional[str] = Query(None, description="带前缀的球队 ID，如 demo:42"),
     limit: int = Query(50, le=200),
+    force_refresh: bool = Query(False, description="是否跳过本地标准库缓存强制重拉云端"),
 ):
     """按日期查赛程，可按联赛/球队过滤（ID 带数据源前缀）。"""
-    return _reply(await _call("list_fixtures", {
-        "date": date, "league_id": league_id, "team_id": team_id, "limit": limit,
-    }))
+    args: dict[str, Any] = {"date": date, "league_id": league_id, "team_id": team_id, "limit": limit}
+    if force_refresh:
+        args["force_refresh"] = True
+    return _reply(await _call("list_fixtures", args))
 
 
 @router.get("/fixtures/{fixture_id}")
-async def get_fixture(fixture_id: str):
+async def get_fixture(
+    fixture_id: str,
+    force_refresh: bool = Query(False, description="是否跳过本地标准库缓存强制重拉云端"),
+):
     """单场详情（状态/比分/半场/场馆/竞彩编号）；fixture_id 形如 demo:1544371。"""
-    return _reply(await _call("get_fixture", {"fixture_id": fixture_id}))
+    args: dict[str, Any] = {"fixture_id": fixture_id}
+    if force_refresh:
+        args["force_refresh"] = True
+    return _reply(await _call("get_fixture", args))
 
 
 @router.get("/teams/search")
@@ -308,3 +317,96 @@ def delete_entity_link(link_id: int):
     """删除一条跨源实体关联（手工映射可直接撤销）。"""
     entity_link_service.delete_link(link_id)
     return ok({"id": link_id, "deleted": True}, msg=f"已删除关联 {link_id}")
+
+
+# ---------------------------------------------------------------------------
+# 本地标准足球库（data/football.db）缓存策略与云端订阅式定时预拉取
+# ---------------------------------------------------------------------------
+
+class CachePolicyBody(BaseModel):
+    """缓存更新频率配置体。"""
+
+    ttl_minutes: dict[str, int]
+
+
+class CacheClearBody(BaseModel):
+    """清理云端缓存请求体。"""
+
+    data_type: Optional[str] = None
+    expired_only: bool = False
+
+
+class PrefetchConfigBody(BaseModel):
+    """云端订阅定时预拉取配置体。"""
+
+    enabled: Optional[bool] = None
+    daily_time: Optional[str] = None
+    jitter_minutes: Optional[int] = None
+    include_lottery: Optional[bool] = None
+    league_ids: Optional[list[str]] = None
+    league_labels: Optional[dict[str, str]] = None
+    fetch_standings: Optional[bool] = None
+    fetch_injuries: Optional[bool] = None
+    fetch_match_packs: Optional[bool] = None
+    prematch_refresh_enabled: Optional[bool] = None
+    prematch_lead_hours: Optional[int] = None
+    daily_credit_limit: Optional[int] = None
+    max_fixtures_per_run: Optional[int] = None
+
+
+@router.get("/cache/overview")
+def get_cache_overview():
+    """读取统一标准足球库体积、各表条数、缓存命中统计与各类数据更新频率（TTL）。"""
+    return football_cache_service.get_cache_overview()
+
+
+@router.put("/cache/policy")
+def update_cache_policy(body: CachePolicyBody):
+    """修改各数据类型本地缓存有效时长（分钟；0 表示永久有效，仅手动刷新）。"""
+    try:
+        data = football_cache_service.update_cache_policy(body.ttl_minutes)
+    except ValueError as exc:
+        raise QxcError("CACHE_POLICY_INVALID", detail=str(exc)) from exc
+    return ok(data, msg="已保存缓存更新频率，并同步更新现有缓存有效期")
+
+
+@router.post("/cache/clear")
+def clear_cache(body: CacheClearBody):
+    """按类型或仅过期条数清理云端缓存（绝不删除本地导入数据）。"""
+    try:
+        res = football_cache_service.clear_cache(
+            data_type=body.data_type,
+            expired_only=bool(body.expired_only),
+        )
+    except ValueError as exc:
+        raise QxcError("CACHE_POLICY_INVALID", detail=str(exc)) from exc
+    return ok(
+        res,
+        msg=f"已清理 {res['removed_cache_entries']} 条缓存索引与 {res['removed_data_rows']} 条云端标准表记录",
+    )
+
+
+@router.get("/prefetch/config")
+def get_prefetch_config():
+    """获取云端数据订阅式定时预拉取配置、每日点数估算账单与今日已耗额度。"""
+    return football_cache_service.get_prefetch_config()
+
+
+@router.put("/prefetch/config")
+def update_prefetch_config(body: PrefetchConfigBody):
+    """保存云端订阅定时预拉取范围、时间、赛前补拉与每日点数上限，并返回最新点数估算。"""
+    patch = body.model_dump(exclude_none=True)
+    try:
+        res = football_cache_service.update_prefetch_config(patch)
+    except ValueError as exc:
+        raise QxcError("PREFETCH_CONFIG_INVALID", detail=str(exc)) from exc
+    return ok(res, msg="已保存云端数据订阅预拉取策略")
+
+
+@router.post("/prefetch/run")
+async def run_prefetch_now():
+    """立即按订阅范围手动执行一次云端预拉取（受每日点数上限保护）。"""
+    from ..services import scheduler_service
+
+    res = await scheduler_service.run_job("cloud_prefetch", trigger_source="manual")
+    return ok(res, msg=res.get("summary") or "已执行一次云端预拉取")

@@ -1,9 +1,9 @@
-"""离线指南文档抽屉服务：纯本地读取 README / CONTRIBUTING / ai-docs Markdown 文档。
+"""离线指南文档抽屉服务：纯本地读取 README / CONTRIBUTING / CHANGELOG / UPGRADING / ai-docs Markdown 文档。
 
 所属：球小策 Studio 后端（app/services）。
 职责：
 - 本地读取离线使用指南，不联网；
-- 按安全目录白名单枚举仓库内 README.md、CONTRIBUTING.md 与 ai-docs/*.md；
+- 按安全目录白名单枚举仓库内 README.md、CHANGELOG.md、UPGRADING.md、CONTRIBUTING.md 与 ai-docs/*.md；
 - 提供目录树（list_docs）与单篇 Markdown 正文及标题大纲（get_doc）。
 """
 from __future__ import annotations
@@ -62,7 +62,7 @@ def _category_from_stem(stem: str) -> str:
 
 
 def _catalog() -> list[dict]:
-    """枚举本机可阅读的公开文档清单（严格限定为 README / CONTRIBUTING / ai-docs/*.md）。"""
+    """枚举本机可阅读的公开文档清单（限定为 README / CHANGELOG / UPGRADING / CONTRIBUTING / ai-docs/*.md）。"""
     root = Path(cfg.STUDIO_ROOT)
     items: list[dict] = []
 
@@ -88,6 +88,8 @@ def _catalog() -> list[dict]:
         })
 
     _add("readme", "入门指南", root / "README.md", "球小策 Studio 简介（README）")
+    _add("changelog", "版本与升级", root / "CHANGELOG.md", "更新日志（CHANGELOG）")
+    _add("upgrading", "版本与升级", root / "UPGRADING.md", "版本升级指南（UPGRADING）")
     _add("contributing", "开发参考", root / "CONTRIBUTING.md", "球小策 Studio 二次开发指南")
 
     ai_dir = root / "ai-docs"

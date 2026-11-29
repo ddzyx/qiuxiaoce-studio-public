@@ -15,6 +15,8 @@ import json
 import os
 import time
 from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from ..auth import TokenError, ensure_access, load_identity, tokens as auth_tokens
 from ..config import AUTH_CLIENT_ID, DATA_DIR
@@ -74,6 +76,22 @@ def load_key() -> dict | None:
         return {**record, "api_key": key} if key else None
     except Exception:  # noqa: BLE001
         return None
+
+
+def _safe_issuer_url(url: object, issuer_base: str | None = None) -> str | None:
+    """校验跳转链接是否可采纳且与当前账号服务同主机（防恶意 recharge_url / portal_url 钓鱼跳转）。"""
+    raw = str(url or "").strip()
+    if not raw or not endpoints.is_acceptable(raw):
+        return None
+    base = (issuer_base or endpoints.get("auth") or "").strip()
+    try:
+        issuer_host = (urlsplit(base).netloc or "").lower()
+        target_host = (urlsplit(raw).netloc or "").lower()
+    except ValueError:
+        return None
+    if not issuer_host or target_host != issuer_host:
+        return None
+    return raw
 
 
 def _mask(prefix: str, key: str = "") -> str:
@@ -144,6 +162,7 @@ async def fetch_key(force: bool = False) -> dict:
         if not api_key:
             raise CreatorError("球小策账号服务未返回有效密钥", kind="key_unavailable")
 
+        issuer_base = endpoints.get("auth")
         record = {
             "api_key": api_key,
             "api_key_prefix": payload.get("api_key_prefix") or api_key[:8],
@@ -151,8 +170,8 @@ async def fetch_key(force: bool = False) -> dict:
             "tier": payload.get("tier") or "free",
             "credits_remaining": payload.get("credits_remaining"),
             "credits_expire_at": payload.get("credits_expire_at"),
-            "recharge_url": payload.get("recharge_url"),
-            "portal_url": payload.get("portal_url"),
+            "recharge_url": _safe_issuer_url(payload.get("recharge_url"), issuer_base),
+            "portal_url": _safe_issuer_url(payload.get("portal_url"), issuer_base),
             "fetched_at": time.time(),
         }
         _write(record)
@@ -169,6 +188,33 @@ def load_tokens_if_any() -> dict | None:
         return None
 
 
+def sync_cached_credits(
+    credits_remaining: Any,
+    *,
+    tier: Optional[str] = None,
+    credits_expire_at: Any = None,
+) -> bool:
+    """用账号资料接口返回的新鲜额度同步本地 creator_key.json 缓存（不修改密钥）。
+
+    仅在本地已存在 creator_key.json 且 credits_remaining 非空时原子更新，
+    避免顶栏、数据源面板与账号资料卡之间展示过期残留余额。
+    """
+    if credits_remaining is None:
+        return False
+    rec = load_key()
+    if not rec:
+        return False
+    updated = dict(rec)
+    updated["credits_remaining"] = credits_remaining
+    if tier:
+        updated["tier"] = str(tier)
+    if credits_expire_at is not None:
+        updated["credits_expire_at"] = credits_expire_at
+    updated["fetched_at"] = time.time()
+    _write(updated)
+    return True
+
+
 def status() -> dict:
     """数据源（云端）状态：是否已有密钥、掩码、点数余量与到期、充值入口。"""
     rec = load_key()
@@ -183,14 +229,15 @@ def status() -> dict:
             "portal_url": None,
             "fetched_at": None,
         }
+    issuer_base = endpoints.get("auth")
     return {
         "configured": True,
         "api_key_mask": _mask(rec.get("api_key_prefix") or "", rec.get("api_key") or ""),
         "credits_remaining": rec.get("credits_remaining"),
         "credits_expire_at": rec.get("credits_expire_at"),
         "tier": rec.get("tier"),
-        "recharge_url": rec.get("recharge_url"),
-        "portal_url": rec.get("portal_url"),
+        "recharge_url": _safe_issuer_url(rec.get("recharge_url"), issuer_base),
+        "portal_url": _safe_issuer_url(rec.get("portal_url"), issuer_base),
         "fetched_at": rec.get("fetched_at"),
     }
 

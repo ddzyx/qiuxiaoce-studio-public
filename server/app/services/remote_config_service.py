@@ -32,8 +32,7 @@ from . import ops_kb_service, settings_service, update_service
 logger = logging.getLogger(__name__)
 
 # 远端管理中心 Ed25519 公钥（raw 32 字节标准 base64）。
-# 维护者使用 scripts/remote_signing_key.py --generate 生成私钥至服务器
-# /etc/qiuxiao-secrets/projects/qiuxiaoce-studio/remote-signing.key 后，
+# 维护者使用 scripts/remote_signing_key.py --generate 生成私钥至服务端受保护密钥目录后，
 # 把输出的公钥 base64 填入此处即可随客户端生效；运行期也可用环境变量 QXC_REMOTE_PUBKEY 覆盖。
 REMOTE_PUBLIC_KEY_B64 = "M8dzX7QrEIz1/ulqc/K195wRy38wYoQu+R3Ufyn1NQE="
 ENV_PUBKEY_KEY = "QXC_REMOTE_PUBKEY"
@@ -46,14 +45,19 @@ CLOUD_FEATURE_KEYS = ("cloud_data", "cloud_sync", "store")
 
 REMOTE_CONFIG_PATH = "/wp-json/abv2-auth/v1/workbench/remote-config"
 REMOTE_KB_PATH = "/wp-json/abv2-auth/v1/workbench/support-kb"
+REMOTE_HELP_DOCS_PATH = "/wp-json/abv2-auth/v1/workbench/help-docs"
 SETTINGS_KEY_AUTO_SYNC = "remote_auto_sync"
 
 FIRST_DELAY_SECONDS = 35
 CHECK_INTERVAL_SECONDS = 12 * 3600
+HELP_CACHE_TTL_SECONDS = 300
+HELP_DOC_CACHE_MAX = 50
 
 _task: asyncio.Task | None = None
 _checking = False
 _next_check_at: int | None = None
+_help_tree_cache: dict[str, Any] = {"data": None, "at": 0.0, "source": ""}
+_help_doc_cache: dict[str, dict[str, Any]] = {}
 
 
 class RemoteSyncError(Exception):
@@ -62,6 +66,10 @@ class RemoteSyncError(Exception):
 
 class RemoteUntrusted(RemoteSyncError):
     """未配置公钥、信封结构非法或 Ed25519 验签未通过。"""
+
+
+class RemoteDocNotFound(RemoteSyncError):
+    """远端帮助中心文章不存在或 slug 非法。"""
 
 
 def _state_file() -> Path:
@@ -330,8 +338,15 @@ async def sync_remote_config(
     try:
         envelope, source_url = await fetch(REMOTE_CONFIG_PATH)
         payload = verify_signed_envelope(envelope, public_key_b64=public_key_b64)
+        new_revision = int(payload.get("revision") or 0)
+        cached_payload = cache.get("payload") if isinstance(cache.get("payload"), dict) else {}
+        cached_revision = int(cached_payload.get("revision") or 0)
+        if cached_revision > 0 and new_revision < cached_revision:
+            raise RemoteUntrusted(
+                f"远端配置 revision 回滚（本地 r{cached_revision}，收到 r{new_revision}），已拒绝采纳"
+            )
         filtered = {
-            "revision": int(payload.get("revision") or 0),
+            "revision": new_revision,
             "kb_version": int(payload.get("kb_version") or 0),
             "issued_at": payload.get("issued_at") or None,
             "notices": payload.get("notices") if isinstance(payload.get("notices"), list) else [],
@@ -395,8 +410,158 @@ def get_status(cache: dict[str, Any] | None = None) -> dict[str, Any]:
         "error": str(state.get("error") or ""),
         "notices": _active_notices(payload),
         "features": _filter_features(payload.get("features")),
+        "version": payload.get("version") if isinstance(payload.get("version"), dict) else {},
+        "help": payload.get("help") if isinstance(payload.get("help"), dict) else {},
         "remote_kb": kb_meta,
     }
+
+
+def _valid_help_slug(slug: str) -> str:
+    """校验远端文章 slug：非空、≤120 字、不含路径穿越与控制字符。"""
+    s = str(slug or "").strip()
+    if not s or len(s) > 120:
+        raise RemoteDocNotFound("文章标识不能为空且长度不能超过 120 字符")
+    if any(bad in s for bad in ("/", "\\", "..", "?", "#")) or any(ord(ch) <= 32 for ch in s):
+        raise RemoteDocNotFound("文章标识包含非法字符")
+    return s
+
+
+async def _fetch_help_docs(slug: str | None = None) -> tuple[int, dict[str, Any], str]:
+    """经 endpoints('auth') 请求 WP 帮助中心文章列表或单篇详情。"""
+    base = endpoints_service.get("auth").rstrip("/")
+    params = {"slug": slug} if slug else None
+    resp = await endpoints_service.request("auth", "GET", REMOTE_HELP_DOCS_PATH, params=params, timeout=8.0)
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    return resp.status_code, (data if isinstance(data, dict) else {}), f"{base}{REMOTE_HELP_DOCS_PATH}"
+
+
+def _merge_featured_slugs(remote_help: Any) -> list[str]:
+    """合并已验签 remote-config 与 help-docs 返回的推荐置顶 slug 列表并去重。"""
+    seen: list[str] = []
+    sources = []
+    if isinstance(remote_help, dict):
+        sources.append(remote_help.get("featured_slugs"))
+    cached_payload = (_read_cache().get("payload") or {})
+    if isinstance(cached_payload, dict) and isinstance(cached_payload.get("help"), dict):
+        sources.append(cached_payload["help"].get("featured_slugs"))
+    for raw_list in sources:
+        if not isinstance(raw_list, list):
+            continue
+        for item in raw_list:
+            slug = str(item or "").strip()
+            if slug and slug not in seen:
+                seen.append(slug)
+    return seen
+
+
+def _mark_featured_docs(docs: list[dict[str, Any]], featured_set: set[str]) -> list[dict[str, Any]]:
+    """为文章列表同步 featured 标记。"""
+    out: list[dict[str, Any]] = []
+    for item in docs:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get("slug") or "").strip()
+        if not slug:
+            continue
+        out.append({**item, "featured": bool(item.get("featured")) or (slug in featured_set)})
+    return out
+
+
+async def fetch_remote_help_docs(force: bool = False) -> dict[str, Any]:
+    """按需拉取远端 WP 发布的文章目录（5 分钟缓存，离线或不可达时返回离线标记不抛异常）。"""
+    base = endpoints_service.get("auth").rstrip("/")
+    source_url = f"{base}{REMOTE_HELP_DOCS_PATH}"
+    now = time.time()
+    cached = _help_tree_cache.get("data")
+    if (
+        not force
+        and isinstance(cached, dict)
+        and _help_tree_cache.get("source") == base
+        and (now - float(_help_tree_cache.get("at") or 0)) < HELP_CACHE_TTL_SECONDS
+    ):
+        return cached
+
+    try:
+        status_code, data, full_url = await _fetch_help_docs(None)
+        if status_code != 200 or not data.get("ok"):
+            raise RemoteSyncError(f"官方文章接口返回 HTTP {status_code}")
+        featured_slugs = _merge_featured_slugs(data.get("help"))
+        featured_set = set(featured_slugs)
+        raw_docs = data.get("docs") if isinstance(data.get("docs"), list) else []
+        docs = _mark_featured_docs(raw_docs, featured_set)
+        raw_tree = data.get("tree") if isinstance(data.get("tree"), list) else []
+        tree = []
+        for cat in raw_tree:
+            if not isinstance(cat, dict):
+                continue
+            cat_docs = _mark_featured_docs(cat.get("docs") if isinstance(cat.get("docs"), list) else [], featured_set)
+            tree.append({**cat, "docs": cat_docs})
+        result = {
+            "offline": False,
+            "source_url": full_url,
+            "tree": tree,
+            "docs": docs,
+            "featured_slugs": featured_slugs,
+            "total": len(docs),
+            "fetched_at": int(now),
+            "error": "",
+        }
+        _help_tree_cache["data"] = result
+        _help_tree_cache["at"] = now
+        _help_tree_cache["source"] = base
+        return result
+    except Exception as exc:  # noqa: BLE001
+        err_msg = _clip(exc)
+        logger.info("远端官方文章目录拉取未完成（降级离线）：%s", err_msg)
+        if isinstance(cached, dict):
+            return {**cached, "offline": True, "error": err_msg}
+        return {
+            "offline": True,
+            "source_url": source_url,
+            "tree": [],
+            "docs": [],
+            "featured_slugs": _merge_featured_slugs(None),
+            "total": 0,
+            "fetched_at": None,
+            "error": err_msg,
+        }
+
+
+async def fetch_remote_help_doc_detail(slug: str, force: bool = False) -> dict[str, Any]:
+    """按 slug 拉取远端官方文章详情（5 分钟内存缓存；缺失抛 RemoteDocNotFound，离线抛 RemoteSyncError）。"""
+    safe_slug = _valid_help_slug(slug)
+    base = endpoints_service.get("auth").rstrip("/")
+    cache_key = f"{base}:{safe_slug}"
+    now = time.time()
+    cached = _help_doc_cache.get(cache_key)
+    if not force and isinstance(cached, dict) and (now - float(cached.get("at") or 0)) < HELP_CACHE_TTL_SECONDS:
+        return dict(cached["doc"])
+
+    try:
+        status_code, data, full_url = await _fetch_help_docs(safe_slug)
+    except Exception as exc:  # noqa: BLE001
+        raise RemoteSyncError(_clip(exc)) from exc
+
+    if status_code == 404:
+        raise RemoteDocNotFound(f"未找到官方文章：{safe_slug}")
+    if status_code != 200 or not isinstance(data.get("doc"), dict):
+        raise RemoteSyncError(f"官方文章接口返回 HTTP {status_code}")
+
+    doc = dict(data["doc"])
+    featured_set = set(_merge_featured_slugs(None))
+    doc["featured"] = bool(doc.get("featured")) or (safe_slug in featured_set)
+    doc["source_url"] = f"{full_url}?slug={safe_slug}"
+    doc["web_url"] = f"{base}/creator-docs/{safe_slug}/"
+
+    if len(_help_doc_cache) >= HELP_DOC_CACHE_MAX:
+        oldest_key = next(iter(_help_doc_cache), None)
+        if oldest_key:
+            _help_doc_cache.pop(oldest_key, None)
+    _help_doc_cache[cache_key] = {"at": now, "doc": dict(doc)}
+    return doc
 
 
 def running() -> bool:

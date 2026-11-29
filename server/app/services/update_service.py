@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 # 发布清单验签公钥（Ed25519 raw 32 字节的 base64，入库）。
-# 对应的私钥只存在于维护者本机仓库之外的私有路径（~/.qxc-keys/release-signing.key），
+# 对应的私钥只保存在维护者离线/私有密钥目录，永不入库，
 # 由 scripts/release_manifest.py keygen 生成、sign 使用；换钥必须同步改这里并重新发版。
 RELEASE_PUBLIC_KEY_B64 = "ghH/amlfCq0eTwhLwwy9muK+OdrAtE8jVwmhEHP6Q30="
 SIGNATURE_PREFIX = "ed25519:"
@@ -323,20 +323,30 @@ def _clip(text: object, limit: int = 160) -> str:
 
 
 async def _fetch_manifest(url: str) -> dict:
-    """抓取并验签单个源的清单。
+    """抓取并验签单个源的清单（关闭自动重定向并流式限制体积上限）。
 
     Raises:
-        UpdateError: 网络失败、内容不是 JSON 对象、结构不合法或验签未通过。
+        UpdateError: 网络失败、重定向拒绝、体积超限、内容不是 JSON 对象、结构不合法或验签未通过。
     """
-    async with httpx.AsyncClient(timeout=SOURCE_TIMEOUT, follow_redirects=True) as http:
-        resp = await http.get(url, headers={"Accept": "application/json", "User-Agent": USER_AGENT})
-    if resp.status_code != 200:
-        raise UpdateError(f"HTTP {resp.status_code}")
-    if len(resp.content) > MAX_MANIFEST_BYTES:
-        raise UpdateError("清单体积异常（超过 1MB）")
+    chunks: list[bytes] = []
+    total_bytes = 0
+    async with httpx.AsyncClient(timeout=SOURCE_TIMEOUT, follow_redirects=False) as http:
+        async with http.stream(
+            "GET",
+            url,
+            headers={"Accept": "application/json", "User-Agent": USER_AGENT},
+        ) as resp:
+            if resp.status_code != 200:
+                raise UpdateError(f"HTTP {resp.status_code}")
+            async for chunk in resp.aiter_bytes(chunk_size=65536):
+                total_bytes += len(chunk)
+                if total_bytes > MAX_MANIFEST_BYTES:
+                    raise UpdateError("清单体积异常（超过 1MB）")
+                chunks.append(chunk)
+    raw_bytes = b"".join(chunks)
     try:
-        manifest = resp.json()
-    except (json.JSONDecodeError, ValueError) as e:
+        manifest = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
         raise UpdateError("清单不是合法 JSON") from e
     if not isinstance(manifest, dict):
         raise UpdateError("清单不是 JSON 对象")
@@ -394,14 +404,53 @@ def _active_notices(manifest: dict | None) -> list[dict]:
     return out
 
 
+def _sanitize_downloads(raw_downloads: object) -> list[str]:
+    """过滤发布下载链接列表，仅保留合法的 https:// URL（剔除 javascript:/http:/空串与畸形地址）。"""
+    if not isinstance(raw_downloads, list):
+        return []
+    out: list[str] = []
+    for item in raw_downloads:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if cleaned and endpoints_service.is_https(cleaned):
+            out.append(cleaned)
+    return out
+
+
+def _sanitize_manifest_downloads(manifest: dict | None) -> dict | None:
+    """返回过滤掉非法下载链接后的清单副本（用于验签通过后的状态落盘与读取）。"""
+    if not isinstance(manifest, dict):
+        return None
+    out = dict(manifest)
+    if "downloads" in out:
+        out["downloads"] = _sanitize_downloads(out.get("downloads"))
+    raw_releases = out.get("releases")
+    if isinstance(raw_releases, list):
+        clean_releases: list = []
+        for item in raw_releases:
+            if isinstance(item, dict):
+                clean_releases.append({
+                    **item,
+                    "downloads": _sanitize_downloads(item.get("downloads")),
+                })
+            else:
+                clean_releases.append(item)
+        out["releases"] = clean_releases
+    return out
+
+
 def _latest_release(manifest: dict | None) -> dict | None:
-    """清单里对应 latest 版本的发布条目（含下载地址与 sha256），找不到返回 None。"""
+    """清单里对应 latest 版本的发布条目（含已过滤的安全 https 下载地址与 sha256），找不到返回 None。"""
     if not isinstance(manifest, dict):
         return None
     latest = str(manifest.get("latest") or "").strip()
     for item in manifest.get("releases") or []:
         if isinstance(item, dict) and str(item.get("version") or "").strip() == latest:
-            return item
+            return {
+                **item,
+                "downloads": _sanitize_downloads(item.get("downloads")),
+            }
     return None
 
 
@@ -430,6 +479,7 @@ def evaluate(current: str, manifest: dict | None) -> dict:
     latest = str(manifest.get("latest") or "").strip() or None
     min_supported = str(manifest.get("min_supported") or "").strip() or None
     release = _latest_release(manifest)
+    clean_downloads = _sanitize_downloads((release or {}).get("downloads"))
     return {
         "current_version": current,
         "latest": latest,
@@ -438,7 +488,7 @@ def evaluate(current: str, manifest: dict | None) -> dict:
         "must_update": bool(min_supported) and compare_versions(current, min_supported) < 0,
         "issued_at": manifest.get("issued_at"),
         "notices": _active_notices(manifest),
-        "downloads": [u for u in ((release or {}).get("downloads") or []) if isinstance(u, str)],
+        "downloads": clean_downloads,
         "release": release,
     }
 
@@ -455,6 +505,10 @@ async def check(fetcher=None) -> dict:
     global _checking, _next_check_at
     fetch = fetcher or _fetch_manifest
     urls = sources()
+    state = _read_state()
+    cached_manifest = state.get("manifest") if isinstance(state.get("manifest"), dict) else None
+    cached_issued = _issued_at(cached_manifest) if cached_manifest else None
+
     _checking = True
     adopted: tuple[str, dict] | None = None
     failures: list[dict] = []
@@ -470,24 +524,31 @@ async def check(fetcher=None) -> dict:
                 failures.append({"url": url, "reason": "验签未通过"})
                 continue
             issued = _issued_at(manifest)
+            if issued is None:
+                failures.append({"url": url, "reason": "issued_at 不是合法时间"})
+                continue
+            if cached_issued is not None and issued < cached_issued:
+                failures.append({"url": url, "reason": "清单 issued_at 早于本地已采纳版本，拒绝回滚"})
+                logger.warning("拒绝回滚发布清单：%s（issued_at=%s）", url, manifest.get("issued_at"))
+                continue
             if adopted is None:
                 adopted = (url, manifest)
                 continue
             current_issued = _issued_at(adopted[1])
-            if issued and (current_issued is None or issued > current_issued):
+            if current_issued is None or issued > current_issued:
                 adopted = (url, manifest)
     finally:
         _checking = False
 
-    state = _read_state()
     now = int(time.time())
     if adopted:
         source_url, manifest = adopted
-        endpoints_service.apply_manifest(manifest.get("endpoints") or {})
+        clean_manifest = _sanitize_manifest_downloads(manifest) or manifest
+        endpoints_service.apply_manifest(clean_manifest.get("endpoints") or {})
         state.update({
             "offline": False,
             "source_url": source_url,
-            "manifest": manifest,
+            "manifest": clean_manifest,
             "checked_at": now,
             "last_success_at": now,
             "errors": failures,

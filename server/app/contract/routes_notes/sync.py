@@ -74,7 +74,9 @@ NOTES = {
     ),
     "backup_export": (
         "免登录离线导出 .qxcbackup 压缩流（非 JSON 外壳，Content-Disposition 附件下载），含领域库、判断库、账本库、"
-        "本地导入库、记忆、材料、用户自建资产与非机密配置；严禁带入 .env/credentials.env/auth 等凭据。"
+        "本地导入库、本地标准足球库、记忆、材料、用户自建资产与非机密配置；"
+        "不含二开工作台会话（data/dev-sessions/）、AI 管家排障会话（data/ops-sessions/）及两者的独立引擎记忆，"
+        "严禁带入 .env/credentials.env/auth 等凭据。"
         "导出前经 credential_guard 全量扫描，若文本中命中凭据会返回 SYNC_BACKUP_HAS_SECRET。"
     ),
     "backup_inspect": (

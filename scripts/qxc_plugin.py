@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import hashlib
 import importlib.util
@@ -50,6 +51,8 @@ TEMPLATE_NAMES = ("asset-pack", "mcp-tool", "datasource", "ui-panel")
 
 # 清单契约（与执行说明第二节口径一致；qxc-plugin.v2.json 出现后以它为准）
 ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+RESERVED_ID_PREFIXES = ("builtin-", "official-")
+RESERVED_IDS = frozenset({"builtin-demo", "builtin-qxc-cloud", "official-local-import"})
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 SKILL_DIR_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,39}$")
@@ -82,6 +85,22 @@ EXCLUDE_DIRS = {"__pycache__", ".venv", "venv", ".git", "node_modules", ".pytest
 
 SIGNATURE_ENTRY = "qxc-plugin.sig"
 DEFAULT_SERVER_PORT = 8620
+
+FORBIDDEN_PY_TOP_IMPORTS = frozenset({"qxc_credentials", "app"})
+FORBIDDEN_SERVER_ENV_RE = re.compile(r"(?:^|/)server/\.env(?!\.example)(?:$|[^A-Za-z0-9_.])")
+FORBIDDEN_FE_ENDPOINTS = (
+    "/api/auth/web-jump",
+    "/api/plugins/dev-mode",
+    "/api/settings/llm",
+    "/api/ops/",
+    "/api/dev/",
+)
+
+
+def is_reserved_id(plugin_id: Any) -> bool:
+    """判断插件 id 是否命中内置或官方保留前缀与保留集合。"""
+    clean = str(plugin_id or "").strip().lower()
+    return bool(clean) and (clean in RESERVED_IDS or clean.startswith(RESERVED_ID_PREFIXES))
 
 
 # ---------------------------------------------------------------------------
@@ -293,14 +312,30 @@ def _check_rel_path(root: Path, value: Any, report: Report, where: str, label: s
     if not isinstance(value, str) or not value.strip():
         report.error(where, f"{label} 路径必须是非空字符串", "按 manifest v2 写相对路径，例如 mcp/server.py")
         return None
-    rel = value.strip().replace("\\", "/")
-    if rel.startswith("/") or re.match(r"^[A-Za-z]:", rel) or ".." in Path(rel).parts:
-        report.error(where, f"{label} 路径 {rel} 不是安全的相对路径",
-                     "改成相对插件根目录的路径，禁止绝对路径与 ..（安装器会按目录穿越直接拒绝）")
+    if "\\" in value:
+        report.error(where, f"{label} 路径 {value} 禁止包含反斜杠",
+                     "统一使用 / 分隔的包内相对路径，例如 mcp/server.py")
+        return None
+    rel = value.strip()
+    trimmed = rel.rstrip("/")
+    if not trimmed or rel.startswith("/") or re.match(r"^[A-Za-z]:", rel) or any(
+        part in ("", ".", "..") for part in trimmed.split("/")
+    ):
+        report.error(where, f"{label} 路径 {rel} 不是安全的规范相对路径",
+                     "改成相对插件根目录的规范路径，禁止绝对路径、空段、. 与 ..")
         return None
     target = root / rel
     if not target.exists():
         report.error(where, f"{label} 路径不存在：{rel}", f"在插件目录里补上 {rel}，或从清单里删掉这一项")
+        return None
+    try:
+        resolved = target.resolve(strict=True)
+    except OSError:
+        report.error(where, f"{label} 路径无法解析：{rel}", f"确认 {rel} 不是悬空符号链接")
+        return None
+    if not resolved.is_relative_to(root.resolve()):
+        report.error(where, f"{label} 路径越出插件根目录（疑似越界符号链接）：{rel}",
+                     "删除指向插件目录外部的符号链接，所有组件文件必须位于插件根目录内")
         return None
     return target
 
@@ -427,8 +462,18 @@ def _check_backend(root: Path, backend: dict, report: Report) -> None:
 
 
 def _check_frontend(root: Path, frontend: dict, report: Report) -> None:
-    """校验 L3 前端：产物存在、插槽名在宿主清单内。"""
-    entry = _check_rel_path(root, frontend.get("entry"), report, "components.frontend", "前端入口")
+    """校验 L3 前端：入口必须位于独立子目录、产物存在且插槽名在宿主清单内。"""
+    raw_entry = frontend.get("entry")
+    if isinstance(raw_entry, str) and raw_entry.strip():
+        norm_entry = raw_entry.strip().replace("\\", "/")
+        clean_parts = [p for p in norm_entry.split("/") if p not in ("", ".")]
+        if len(clean_parts) < 2:
+            report.error(
+                "components.frontend",
+                f"components.frontend.entry 必须位于独立子目录（如 frontend/dist/index.js），不得直接放在插件根目录：{raw_entry}",
+                "把构建产物放在 frontend/dist/ 等独立子目录下，防止静态服务根目录退化为插件根",
+            )
+    entry = _check_rel_path(root, raw_entry, report, "components.frontend", "前端入口")
     if entry is not None and entry.is_file():
         if not entry.read_text(encoding="utf-8", errors="replace").strip():
             report.error("components.frontend", "前端入口是空文件",
@@ -474,6 +519,9 @@ def _check_manifest(root: Path, report: Report) -> tuple[Optional[dict], int]:
     elif not 2 <= len(plugin_id) <= 64:
         report.error("qxc-plugin.json", f"id 长度 {len(plugin_id)} 超出 2~64",
                      "把 id 缩短到 2~64 个字符")
+    elif is_reserved_id(plugin_id):
+        report.error("qxc-plugin.json", f"id={plugin_id!r} 使用了内置/官方保留标识",
+                     "builtin-* 与 official-* 保留给随发行版预装插件，请改为你的团队或功能前缀（如 acme-xg-tools）")
 
     if not str(manifest.get("name") or "").strip():
         report.error("qxc-plugin.json", "缺少 name", "补 name（插件显示名，中文可以）")
@@ -772,6 +820,70 @@ def _check_secrets(root: Path, report: Report) -> None:
                              "删掉拼接写法：密钥不入包，只在 permissions.secrets 声明短名，值由用户填写")
 
 
+def _check_static_code_safety(root: Path, report: Report) -> None:
+    """静态代码安全扫描：拦截 Python 违规导入与凭据路径访问、前端高敏主站端点直连。"""
+    py_fix = (
+        "插件禁止导入主程序内部模块（qxc_credentials / app.*）或直接读取凭据文件（credentials.env / server/.env）；"
+        "所需密钥请在 permissions.secrets 中声明短名并通过环境变量或 PluginContext.secrets 读取"
+    )
+    fe_fix = (
+        "插件前端必须通过宿主提供的 window.QXC 受控能力与自身 /api/plugins/<id>/x/* 路由通信，"
+        "禁止直接调用主站高敏管理端点"
+    )
+    for file in _iter_files(root):
+        rel = file.relative_to(root).as_posix()
+        suffix = file.suffix.lower()
+        if suffix == ".py":
+            try:
+                source = file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                report.error(rel, f"Python 源码不是合法 UTF-8 文本：{exc}", "将 Python 源文件保存为 UTF-8 无 BOM 编码")
+                continue
+            try:
+                tree = ast.parse(source, filename=rel)
+            except (SyntaxError, ValueError) as exc:
+                report.error(rel, f"Python 语法解析失败：{exc}", "修复 Python 语法错误后再重新校验与打包")
+                continue
+            for node in ast.walk(tree):
+                lineno = getattr(node, "lineno", 1)
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top in FORBIDDEN_PY_TOP_IMPORTS:
+                            report.error(f"{rel}:{lineno}", f"禁止导入宿主内部模块：{alias.name}", py_fix)
+                elif isinstance(node, ast.ImportFrom):
+                    if (node.level or 0) == 0 and node.module:
+                        top = node.module.split(".", 1)[0]
+                        if top in FORBIDDEN_PY_TOP_IMPORTS:
+                            report.error(f"{rel}:{lineno}", f"禁止导入宿主内部模块：{node.module}", py_fix)
+                elif isinstance(node, ast.Call):
+                    func_name = ""
+                    if isinstance(node.func, ast.Name):
+                        func_name = node.func.id
+                    elif isinstance(node.func, ast.Attribute):
+                        func_name = node.func.attr
+                    if func_name in ("__import__", "import_module") and node.args:
+                        first_arg = node.args[0]
+                        if isinstance(first_arg, ast.Constant) and isinstance(first_arg.value, str):
+                            top = first_arg.value.lstrip(".").split(".", 1)[0]
+                            if top in FORBIDDEN_PY_TOP_IMPORTS:
+                                report.error(f"{rel}:{lineno}", f"禁止动态导入宿主内部模块：{first_arg.value}", py_fix)
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    norm_val = node.value.replace("\\", "/")
+                    if "credentials.env" in norm_val or FORBIDDEN_SERVER_ENV_RE.search(norm_val):
+                        report.error(f"{rel}:{lineno}", "禁止直接引用宿主凭据文件路径（credentials.env / server/.env）", py_fix)
+        elif suffix in (".js", ".mjs"):
+            try:
+                js_text = file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                report.error(rel, f"前端脚本不是合法 UTF-8 文本：{exc}", "将 JS/MJS 文件保存为 UTF-8 编码")
+                continue
+            for lineno, line in enumerate(js_text.splitlines(), 1):
+                for ep in FORBIDDEN_FE_ENDPOINTS:
+                    if ep in line:
+                        report.error(f"{rel}:{lineno}", f"禁止直接引用高敏主站端点：{ep}", fe_fix)
+
+
 def _check_wording(root: Path, report: Report) -> None:
     """措辞合规扫描：禁用词一律报错（合规替换表条目除外）。"""
     for file in _iter_files(root):
@@ -966,6 +1078,33 @@ def _pick_python(root: Path, explicit: Optional[str]) -> str:
     return sys.executable
 
 
+_CONTRACT_ENV_ALLOWLIST = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SYSTEMROOT",
+    "WINDIR",
+    "PYTHONUTF8",
+    "PYTHONIOENCODING",
+)
+
+
+def _contract_child_env(root: Path, manifest: dict) -> dict[str, str]:
+    """构造契约自测子进程的最小环境白名单（绝不透传宿主完整 os.environ）。"""
+    env = {k: v for k, v in os.environ.items() if k in _CONTRACT_ENV_ALLOWLIST}
+    env["QXC_PLUGIN_DIR"] = str(root)
+    plugin_id = str(manifest.get("id") or "").strip()
+    if plugin_id:
+        env["QXC_PLUGIN_ID"] = plugin_id
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def _contract_self_test(root: Path, manifest: dict, report: Report,
                         python: Optional[str] = None) -> None:
     """按 qxc.datasource.v1 真实拉起插件 MCP 服务，逐个调用必选工具并校验返回结构。"""
@@ -975,12 +1114,18 @@ def _contract_self_test(root: Path, manifest: dict, report: Report,
     if not entry:
         report.error("components.mcp", "datasource 插件缺少 mcp.entry", "指向实现 qxc.datasource.v1 的 stdio 服务文件")
         return
-    entry_path = root / str(entry)
-    interpreter = _pick_python(root, python)
-    env = dict(os.environ)
-    env["QXC_PLUGIN_DIR"] = str(root)
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+    root_resolved = root.resolve()
+    try:
+        entry_path = (root_resolved / str(entry)).resolve(strict=True)
+    except OSError:
+        report.error("components.mcp", f"mcp.entry 不存在或无法解析：{entry}", "确认 mcp.entry 指向插件目录内的有效文件")
+        return
+    if not entry_path.is_relative_to(root_resolved) or not entry_path.is_file():
+        report.error("components.mcp", f"mcp.entry 越出插件目录边界，已拒绝启动契约自测：{entry}",
+                     "把入口脚本放在插件根目录内，禁止路径穿越与越界符号链接")
+        return
+    interpreter = _pick_python(root_resolved, python)
+    env = _contract_child_env(root_resolved, manifest)
     print(f"→ 契约自测：解释器 {interpreter}")
     print(f"→ 契约自测：启动 {entry}（stdio）")
 
@@ -1177,13 +1322,25 @@ def cmd_validate(args: argparse.Namespace) -> int:
     print(f"→ 校验插件：{root}")
     report = Report()
     manifest, level = _check_manifest(root, report)
+    _check_static_code_safety(root, report)
     _check_wording(root, report)
     _check_secrets(root, report)
     if manifest is not None:
         _check_official_schema(root, manifest, report)
         mcp_conf = (manifest.get("components") or {}).get("mcp") or {}
         if isinstance(mcp_conf, dict) and mcp_conf.get("kind") == "datasource" and not args.no_contract:
-            _contract_self_test(root, manifest, report, args.python)
+            entry_raw = str(mcp_conf.get("entry") or "").strip()
+            entry_safe = False
+            if report.ok and entry_raw:
+                try:
+                    entry_resolved = (root / entry_raw).resolve(strict=True)
+                    entry_safe = entry_resolved.is_relative_to(root.resolve()) and entry_resolved.is_file()
+                except OSError:
+                    entry_safe = False
+            if report.ok and entry_safe:
+                _contract_self_test(root, manifest, report, args.python)
+            else:
+                print("→ 前置静态校验未通过或入口路径不安全，已跳过 datasource 契约自测")
         elif isinstance(mcp_conf, dict) and mcp_conf.get("kind") == "datasource":
             print("→ 已跳过 datasource 契约自测（--no-contract）")
     level_text = {0: "无法判定（组件缺失）", 1: "L1 资产", 2: "L2 工具/数据源", 3: "L3 扩展"}[level]
@@ -1208,6 +1365,9 @@ def cmd_new(args: argparse.Namespace) -> int:
     if not ID_RE.match(plugin_id) or not 2 <= len(plugin_id) <= 64:
         return _fail(f"插件 id 不合法：{plugin_id}",
                      "id 用小写 kebab（^[a-z0-9]+(?:-[a-z0-9]+)*$，2~64 字符），例：acme-xg-tools")
+    if is_reserved_id(plugin_id):
+        return _fail(f"插件 id {plugin_id!r} 为内置/官方保留标识",
+                     "builtin-* 与 official-* 前缀仅供内置/官方插件使用，请改用其他前缀（例：acme-xg-tools）")
     source = TEMPLATES_DIR / template
     if not source.is_dir():
         return _fail(f"模板目录不存在：{source}", "确认仓库完整（plugin-templates/ 应随仓库分发）")
@@ -1281,9 +1441,21 @@ def cmd_pack(args: argparse.Namespace) -> int:
         return _fail(f"qxc-plugin.json 不是合法 JSON：{exc}", "修好 JSON 语法后重试")
     plugin_id = str(manifest.get("id") or "")
     version = str(manifest.get("version") or "")
-    if not ID_RE.match(plugin_id) or not VERSION_RE.match(version):
+    if not ID_RE.match(plugin_id) or not 2 <= len(plugin_id) <= 64 or not VERSION_RE.match(version):
         return _fail("清单 id 或 version 不合法，无法命名产物",
                      "先跑 validate 修好清单：id 小写 kebab、version 为 X.Y.Z")
+    if is_reserved_id(plugin_id):
+        return _fail(f"清单 id {plugin_id!r} 使用了内置/官方保留标识，拒绝打包",
+                     "builtin-* 与 official-* 保留给随发行版预装插件，请修改 qxc-plugin.json 的 id 后再打包")
+    pack_report = Report()
+    _check_manifest(root, pack_report)
+    _check_static_code_safety(root, pack_report)
+    _check_wording(root, pack_report)
+    _check_secrets(root, pack_report)
+    if not pack_report.ok:
+        pack_report.dump()
+        return _fail(f"静态校验未通过（{len(pack_report.errors)} 个错误），已中止打包",
+                     "按上方提示修复问题后再运行 pack")
 
     out_dir = Path(args.out).expanduser() if args.out else Path.cwd()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1313,16 +1485,43 @@ def cmd_pack(args: argparse.Namespace) -> int:
     return 0
 
 
+def _iter_safe_zip_infos(archive: zipfile.ZipFile) -> tuple[list[zipfile.ZipInfo], Optional[zipfile.ZipInfo]]:
+    """校验 zip 条目路径规范与唯一性，返回 (普通文件 ZipInfo 列表, 签名文件 ZipInfo)。"""
+    seen: set[str] = set()
+    content_infos: list[zipfile.ZipInfo] = []
+    sig_info: Optional[zipfile.ZipInfo] = None
+    for info in archive.infolist():
+        name = info.filename
+        if "\x00" in name or "\\" in name or name.startswith("/"):
+            raise ValueError(f"zip 内含非法路径：{name}")
+        if info.is_dir() or name.endswith("/"):
+            trimmed = name[:-1] if name.endswith("/") else name
+            if trimmed and any(p in ("", ".", "..") or ":" in p for p in trimmed.split("/")):
+                raise ValueError(f"zip 内含非法目录路径：{name}")
+            continue
+        parts = name.split("/")
+        if not parts or any(p in ("", ".", "..") or ":" in p for p in parts):
+            raise ValueError(f"zip 内含不规范路径（空段、. 或 ..）：{name}")
+        if name in seen:
+            raise ValueError(f"zip 内存在重复文件条目：{name}")
+        seen.add(name)
+        if name == SIGNATURE_ENTRY:
+            sig_info = info
+        else:
+            content_infos.append(info)
+    return content_infos, sig_info
+
+
 def signature_payload(zip_path: Path) -> bytes:
-    """按签名规则生成待签名字节串：除 qxc-plugin.sig 外所有条目按路径排序，「路径\\0sha256\\n」。"""
-    lines: list[str] = []
+    """按签名规则生成待签名字节串：除 qxc-plugin.sig 外所有条目按路径排序，「路径\\0sha256\\n」（按 ZipInfo 读取）。"""
+    rows: list[tuple[str, str]] = []
     with zipfile.ZipFile(zip_path) as archive:
-        for name in sorted(archive.namelist()):
-            if name.endswith("/") or name == SIGNATURE_ENTRY:
-                continue
-            digest = hashlib.sha256(archive.read(name)).hexdigest()
-            lines.append(f"{name}\0{digest}\n")
-    return "".join(lines).encode("utf-8")
+        content_infos, _ = _iter_safe_zip_infos(archive)
+        for info in content_infos:
+            digest = hashlib.sha256(archive.read(info)).hexdigest()
+            rows.append((info.filename, digest))
+    rows.sort(key=lambda item: item[0])
+    return "".join(f"{name}\0{digest}\n" for name, digest in rows).encode("utf-8")
 
 
 def _load_ed25519_private(key_path: Path):
@@ -1346,10 +1545,14 @@ def verify_zip_signature(zip_path: Path, public_key_pem: bytes) -> tuple[bool, s
         from cryptography.exceptions import InvalidSignature
     except ImportError:  # pragma: no cover
         return False, "缺少 cryptography，无法验签"
-    with zipfile.ZipFile(zip_path) as archive:
-        if SIGNATURE_ENTRY not in archive.namelist():
-            return False, "包内没有 qxc-plugin.sig"
-        raw = archive.read(SIGNATURE_ENTRY).decode("ascii", errors="replace").strip()
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            _, sig_info = _iter_safe_zip_infos(archive)
+            if sig_info is None:
+                return False, "包内没有 qxc-plugin.sig"
+            raw = archive.read(sig_info).decode("ascii", errors="replace").strip()
+    except (ValueError, zipfile.BadZipFile) as exc:
+        return False, f"包结构不安全或已损坏：{exc}"
     if raw.startswith("ed25519:"):
         raw = raw[len("ed25519:"):]
     try:
@@ -1382,17 +1585,20 @@ def cmd_sign(args: argparse.Namespace) -> int:
         key = _load_ed25519_private(key_path)
     except (RuntimeError, ValueError) as exc:
         return _fail(f"私钥不可用：{exc}", "提供 Ed25519 的 PEM 私钥（未加密），算法不能换成 RSA/EC")
-    payload = signature_payload(zip_path)
+    try:
+        payload = signature_payload(zip_path)
+    except (ValueError, zipfile.BadZipFile) as exc:
+        return _fail(f"包结构不合法，拒绝签名：{exc}", "使用 qxc_plugin.py pack 重新打包后再签名")
     if not payload:
         return _fail("包内没有可签名文件", "确认 zip 里有插件内容（至少 qxc-plugin.json）")
 
-    # 重写 zip：先清掉旧签名，再追加新签名（zip 不能原地替换条目）
+    # 重写 zip：先清掉旧签名，再追加新签名（按 ZipInfo 对象逐项读取，zip 不能原地替换条目）
     tmp_path = zip_path.with_suffix(".zip.tmp")
     with zipfile.ZipFile(zip_path) as source, zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as target:
         for info in source.infolist():
             if info.filename == SIGNATURE_ENTRY:
                 continue
-            target.writestr(info, source.read(info.filename))
+            target.writestr(info, b"" if info.is_dir() else source.read(info))
         signature = "ed25519:" + base64.b64encode(key.sign(payload)).decode("ascii") + "\n"
         info = zipfile.ZipInfo(SIGNATURE_ENTRY, date_time=(2026, 1, 1, 0, 0, 0))
         info.compress_type = zipfile.ZIP_DEFLATED
@@ -1486,22 +1692,45 @@ def _data_dir() -> Path:
     return Path(raw).expanduser().resolve() if raw else REPO_ROOT / "data"
 
 
+def _validate_cloud_base(url: str) -> str:
+    """校验商店云服务基址：仅允许 https:// 或本机回环 http://127.0.0.1 / http://localhost（防明文外发令牌）。"""
+    import urllib.parse
+
+    cleaned = str(url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not host or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"云服务基址格式不合法：{cleaned!r}")
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and host in ("127.0.0.1", "localhost", "::1"):
+        return cleaned
+    raise ValueError(
+        f"拒绝向非回环明文 HTTP 地址外发登录令牌（X-ABV2-Token）：{cleaned}；"
+        "仅允许 https:// 或本机回环 http://127.0.0.1 / http://localhost"
+    )
+
+
 def _cloud_base() -> str:
-    """商店云服务基址：QXC_CLOUD_BASE_URL > 端点表文件 endpoints.cloud[0] > 内置默认。"""
+    """商店云服务基址：QXC_CLOUD_BASE_URL > 端点表文件 endpoints.cloud[0] > 内置默认（强制安全协议校验）。"""
     override = (os.environ.get("QXC_CLOUD_BASE_URL") or "").strip().rstrip("/")
     if override:
-        return override
+        return _validate_cloud_base(override)
     endpoints_file = _data_dir() / "config" / "endpoints.json"
+    candidate: Optional[str] = None
     try:
         state = json.loads(endpoints_file.read_text(encoding="utf-8"))
         urls = ((state.get("endpoints") or {}).get("cloud") or [])
         preferred = (state.get("preferred") or {}).get("cloud")
         if isinstance(preferred, str) and preferred in urls:
-            return preferred.rstrip("/")
-        if urls:
-            return str(urls[0]).rstrip("/")
+            candidate = preferred
+        elif urls:
+            candidate = str(urls[0])
     except (OSError, ValueError):
-        pass
+        candidate = None
+    if candidate:
+        return _validate_cloud_base(candidate)
     return "https://studio.qiuxiaoce.com/cloud/v1"
 
 
@@ -1522,6 +1751,11 @@ def _access_token() -> str:
     return str(record.get("access_token") or "") if isinstance(record, dict) else ""
 
 
+def _sanitize_cd_value(val: str) -> str:
+    """清理 Content-Disposition 参数值中的引号与 CR/LF，防止 multipart 头部注入。"""
+    return str(val).replace("\r", "").replace("\n", "").replace("\\", "_").replace('"', "_")
+
+
 def _multipart(fields: dict[str, str], filename: str, blob: bytes) -> tuple[bytes, str]:
     """拼 multipart/form-data 请求体（只用标准库，不引第三方依赖）。"""
     boundary = "----qxc-plugin-" + hashlib.sha256(blob[:64] + str(time.time()).encode()).hexdigest()[:24]
@@ -1529,11 +1763,13 @@ def _multipart(fields: dict[str, str], filename: str, blob: bytes) -> tuple[byte
     for name, value in fields.items():
         if value is None or value == "":
             continue
+        safe_name = _sanitize_cd_value(name)
         parts.append(
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8")
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"{safe_name}\"\r\n\r\n{value}\r\n".encode("utf-8")
         )
+    safe_filename = _sanitize_cd_value(filename)
     parts.append(
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n"
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_filename}\"\r\n"
         "Content-Type: application/zip\r\n\r\n".encode("utf-8") + blob + b"\r\n"
     )
     parts.append(f"--{boundary}--\r\n".encode("utf-8"))
@@ -1594,6 +1830,24 @@ def cmd_submit(args: argparse.Namespace) -> int:
         return _fail(f"包内没有可解析的 qxc-plugin.json（清单 v2）：{zip_path.name}",
                      "先 pack（或手工确认包根有 qxc-plugin.json）再提交")
 
+    plugin_id = str(manifest.get("id") or "")
+    version = str(manifest.get("version") or "")
+    if not ID_RE.fullmatch(plugin_id) or not 2 <= len(plugin_id) <= 64:
+        return _fail(
+            f"包内清单 id 不合法：{plugin_id!r}",
+            "id 必须为 2~64 位小写 kebab（^[a-z0-9]+(?:-[a-z0-9]+)*$），先跑 validate 与 pack 再提交",
+        )
+    if is_reserved_id(plugin_id):
+        return _fail(
+            f"包内清单 id {plugin_id!r} 为内置/官方保留标识，不可提交到商店",
+            "builtin-* 与 official-* 保留给随发行版预装插件，请修改 id 后重新打包提交",
+        )
+    if not VERSION_RE.fullmatch(version):
+        return _fail(
+            f"包内清单 version 不合法：{version!r}",
+            "version 必须为 X.Y.Z 三段数字（如 1.0.0），先修好清单并重新 pack",
+        )
+
     token = _access_token()
     if not token:
         return _fail(
@@ -1601,9 +1855,13 @@ def cmd_submit(args: argparse.Namespace) -> int:
             "先在 Studio「系统设置 → 数据源与账号」用球小策账号登录（登录后令牌写入本机 B 类凭据），再重跑本命令",
         )
 
-    base = _cloud_base()
-    plugin_id = str(manifest.get("id") or "")
-    version = str(manifest.get("version") or "")
+    try:
+        base = _cloud_base()
+    except ValueError as exc:
+        return _fail(
+            str(exc),
+            "将 QXC_CLOUD_BASE_URL 或 endpoints.json 中的云服务地址改为 https://（本地调试仅允许 http://127.0.0.1 或 http://localhost）",
+        )
     fields = {"category": (args.category or "other").strip() or "other",
               "summary": (args.summary or "").strip()}
     filename = f"{plugin_id}-{version}.zip"

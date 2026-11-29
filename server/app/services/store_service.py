@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import io
 import os
@@ -26,10 +27,14 @@ from ..config import AUTH_CLIENT_ID, STUDIO_ROOT
 from ..plugins import installer as plugin_installer
 from ..plugins import manifest as plugin_manifest
 from ..plugins.errors import PluginError
-from . import endpoints
+from . import credential_guard, endpoints
 
 # 发布侧打包的体积上限（与插件安装上限同口径，避免「本地能打包、装上被拒」）
 MAX_PAYLOAD = plugin_installer.MAX_PAYLOAD
+# 本地打包自动跳过的开发目录与敏感文件（防止 .env / 本地库 / 密钥材料误打进发布包）
+_PACK_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
+_PACK_SENSITIVE_FILES = {".env", "credentials.env"}
+_PACK_SENSITIVE_SUFFIXES = (".db", ".key", ".pem")
 
 
 class StoreError(Exception):
@@ -56,6 +61,48 @@ def _sha256(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 
+def _should_skip_pack_path(rel: Path) -> bool:
+    """判断打包时应跳过的敏感文件或开发目录（`.env.example` 显式放行）。"""
+    parts = rel.parts
+    if not parts:
+        return False
+    if any(part in _PACK_SKIP_DIRS for part in parts[:-1]):
+        return True
+    name = parts[-1]
+    lower = name.lower()
+    if lower in _PACK_SKIP_DIRS:
+        return True
+    if lower == ".env.example":
+        return False
+    if lower in _PACK_SENSITIVE_FILES or lower.startswith(".env."):
+        return True
+    if lower.endswith(_PACK_SENSITIVE_SUFFIXES) or fnmatch.fnmatch(lower, "*.sqlite*"):
+        return True
+    return False
+
+
+def _validate_slug(slug: str) -> str:
+    """校验商店插件 slug（与插件清单 id 同一正则），防止 URL 路径穿越或参数注入。"""
+    clean = str(slug or "").strip()
+    if not (2 <= len(clean) <= 64) or not plugin_manifest.ID_RE.match(clean):
+        raise StoreError(
+            f"插件标识不合法：{clean or '空'}（只允许 2-64 位小写字母、数字与单个连字符）",
+            kind="manifest",
+        )
+    return clean
+
+
+def _validate_version(version: str) -> str:
+    """校验商店插件版本号（严格 x.y.z），防止 URL 路径穿越或参数注入。"""
+    clean = str(version or "").strip()
+    if not plugin_manifest.VERSION_RE.match(clean):
+        raise StoreError(
+            f"插件版本号不合法：{clean or '空'}（必须为 x.y.z 形式）",
+            kind="manifest",
+        )
+    return clean
+
+
 # ---------------------------------------------------------------------------
 # 打包（发布者工具）
 # ---------------------------------------------------------------------------
@@ -63,19 +110,25 @@ def _sha256(b: bytes) -> str:
 def pack_dir(path: str | Path) -> tuple[bytes, dict]:
     """把一个插件目录打包成可提交的 zip，返回 (zip_bytes, 规范化清单)。
 
-    顺序有意为「先查链接、再验清单」：目录里出现符号链接/junction 时直接中止——
-    链接会把目录外的私密文件一起打进发布包（已复现），此时连清单都不必读。
+    顺序有意为「先查链接、再验清单、再逐文件凭据扫描」：
+    - 自动跳过敏感文件与开发目录（.env / .env.*（.env.example 除外）/ credentials.env /
+      *.db / *.sqlite* / *.key / *.pem / .git / __pycache__ / node_modules / .venv）；
+    - 目录里出现符号链接/junction 时直接中止——链接会把目录外的私密文件一起打进发布包；
+    - 对全部打入包的文本文件执行 credential_guard.assert_safe_payload()，命中即阻止打包。
 
     Raises:
-        StoreError: missing_dir（目录不存在）/ unsafe（含链接）/ manifest（清单不合规或超限）。
+        StoreError: missing_dir（目录不存在）/ unsafe（含链接或疑似凭据）/ manifest（清单不合规或超限）。
     """
     root = Path(path).expanduser().resolve()
     if not root.is_dir():
         raise StoreError(f"目录不存在：{root}", kind="missing_dir")
     for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root)
+        if _should_skip_pack_path(rel):
+            continue
         if p.is_symlink() or (os.name == "nt" and p.is_junction()):
             raise StoreError(
-                f"目录内存在链接，已中止打包：{p.relative_to(root).as_posix()}", kind="unsafe")
+                f"目录内存在链接，已中止打包：{rel.as_posix()}", kind="unsafe")
     manifest_file = root / plugin_manifest.MANIFEST_FILENAME
     if not manifest_file.is_file():
         raise StoreError(
@@ -89,8 +142,25 @@ def pack_dir(path: str | Path) -> tuple[bytes, dict]:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in sorted(root.rglob("*")):
-            if p.is_file():
-                zf.write(p, p.relative_to(root).as_posix())
+            rel = p.relative_to(root)
+            if _should_skip_pack_path(rel) or not p.is_file():
+                continue
+            rel_posix = rel.as_posix()
+            raw = p.read_bytes()
+            if b"\x00" not in raw:
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    text = None
+                if text is not None:
+                    try:
+                        credential_guard.assert_safe_payload({"file": rel_posix, "content": text})
+                    except ValueError as e:
+                        raise StoreError(
+                            f"文件 {rel_posix} 命中凭据安全检查，已阻止打包（请移除敏感内容后再打包提交）",
+                            kind="unsafe",
+                        ) from e
+            zf.writestr(rel_posix, raw)
     data = buf.getvalue()
     if len(data) > MAX_PAYLOAD:
         raise StoreError(
@@ -263,20 +333,22 @@ async def browse(q: str = "", ptype: str = "", page: int = 1, page_size: int = 2
 
 async def detail(slug: str) -> dict:
     """云端插件详情（含已上架版本与评分聚合）。"""
-    data = await _data("GET", f"/plugins/{slug}")
+    clean_slug = _validate_slug(slug)
+    data = await _data("GET", f"/plugins/{clean_slug}")
     return _normalize_plugin(data)
 
 
 async def _latest_version(slug: str) -> str:
     """取云端该插件最新已上架版本号；没有已上架版本时抛 kind=not_found。"""
-    data = await _data("GET", f"/plugins/{slug}")
+    clean_slug = _validate_slug(slug)
+    data = await _data("GET", f"/plugins/{clean_slug}")
     version = str(data.get("latest_version") or "").strip()
     if not version:
         raise StoreError(
             "该插件还没有通过审核的版本，暂时无法安装（作者提交后需管理员通过才上架）",
             kind="not_approved",
         )
-    return version
+    return _validate_version(version)
 
 
 async def install_from_cloud(slug: str, version: str = "") -> dict:
@@ -291,8 +363,9 @@ async def install_from_cloud(slug: str, version: str = "") -> dict:
         StoreError: 云端拒绝 / 不可达 / 包体异常。
         PluginError: 安装器的各类拒绝（路由层映射成 PLUGIN_* 错误码）。
     """
-    target = (version or "").strip() or await _latest_version(slug)
-    resp = await _http("GET", f"/plugins/{slug}/download/{target}", timeout=120)
+    clean_slug = _validate_slug(slug)
+    target = _validate_version(version) if (version or "").strip() else await _latest_version(clean_slug)
+    resp = await _http("GET", f"/plugins/{clean_slug}/download/{target}", timeout=120)
     if resp.status_code >= 400:
         raise _payload_error(resp.status_code, await _json_of(resp))
     raw = resp.content or b""
@@ -300,7 +373,7 @@ async def install_from_cloud(slug: str, version: str = "") -> dict:
         raise StoreError("云服务返回的包体为空（下载可能被截断，请重试）", kind="remote")
     expect = (resp.headers.get("x-qxc-sha256") or "").strip().lower()
     return plugin_installer.install_from_bytes(
-        raw, source="store", expect_sha256=expect, expect_id=slug)
+        raw, source="store", expect_sha256=expect, expect_id=clean_slug)
 
 
 async def submit(dir_path: str, category: str = "other", summary: str = "") -> dict:
@@ -364,7 +437,8 @@ async def my_submissions() -> list[dict]:
 
 async def list_reviews(slug: str, page: int = 1, page_size: int = 20) -> dict:
     """某插件的评分评论（匿名可读）。"""
-    data = await _data("GET", f"/plugins/{slug}/reviews",
+    clean_slug = _validate_slug(slug)
+    data = await _data("GET", f"/plugins/{clean_slug}/reviews",
                        params={"page": max(1, int(page or 1)),
                                "page_size": max(1, min(100, int(page_size or 20)))})
     rating = data.get("rating") or {}
@@ -380,7 +454,8 @@ async def list_reviews(slug: str, page: int = 1, page_size: int = 20) -> dict:
 
 async def add_review(slug: str, rating: int, comment: str = "") -> dict:
     """提交/更新评分评论（需登录；同一账号一人一条）。"""
-    data = await _data("POST", f"/plugins/{slug}/reviews",
+    clean_slug = _validate_slug(slug)
+    data = await _data("POST", f"/plugins/{clean_slug}/reviews",
                        json={"rating": int(rating), "content": (comment or "").strip()},
                        need_token=True)
     agg = data.get("rating") or {}

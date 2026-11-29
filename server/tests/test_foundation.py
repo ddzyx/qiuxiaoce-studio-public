@@ -94,10 +94,14 @@ for bad_url, bad_key in (("ftp://x", None), (None, "short")):
         check(f"非法入参被拒（{bad_url or bad_key}）", False)
     except ss.SettingsError:
         check(f"非法入参被拒（{bad_url or bad_key}）", True)
-# 密钥留空 = 不修改：文件原值保留
-ss.save_llm_config(base_url="https://only-url.example/v1")
+# 同源改路径且密钥留空 = 不修改：文件原值保留
+ss.save_llm_config(base_url="https://file-wins.example/v2")
 _, api_key2, _ = _load_llm_config()
-check("api_key 留空不清空原值", api_key2 == "file-key-12345678", api_key2)
+check("同源改路径且 api_key 留空不清空原值", api_key2 == "file-key-12345678", api_key2)
+# 跨源改 base_url 且密钥留空 = 自动清空旧密钥（防两步改网关窃取旧 Key）
+ss.save_llm_config(base_url="https://only-url.example/v1")
+_, api_key3, _ = _load_llm_config()
+check("跨源改 base_url 且 api_key 留空自动清空原值", api_key3 == "env-key-should-lose-1", api_key3)
 
 # ---------------------------------------------------------------------------
 # 3. 单端口静态托管 + 来源白名单

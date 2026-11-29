@@ -36,4 +36,10 @@ CODES = {
         404, "待绑定的材料不存在：{material_id}",
         "试图绑定到会话的材料 ID（{material_id}）在 wb_materials 中不存在或已被删除。",
         "先调用 GET /api/materials 取可用的材料 ID 列表，去掉已删除的 ID 后重试。"),
+    "SESSION_INJECT_UNSUPPORTED": e(
+        409, "当前模式不支持运行中途插话",
+        "会话 {session_id} 当前为直接问答（direct）模式，单次模型流式生成期间不支持中途注入新指令；"
+        "只有深度推演（agent）模式支持中途插话。",
+        "请先把补充内容排入前端待发队列等待本轮结束后自动发送，或先调用 "
+        "POST /api/sessions/{session_id}/stop 停止本轮后再发新消息。"),
 }

@@ -390,6 +390,8 @@ export const api = {
   post: (url, body, opts) => data('POST', url, { ...opts, body }),
   /** PUT，返回 data */
   put: (url, body, opts) => data('PUT', url, { ...opts, body }),
+  /** PATCH，返回 data */
+  patch: (url, body, opts) => data('PATCH', url, { ...opts, body }),
   /** DELETE，返回 data（契约：200 + data:null） */
   del: (url, opts) => data('DELETE', url, opts),
   /** 表单上传（multipart/form-data），返回 data */

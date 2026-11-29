@@ -169,9 +169,8 @@ registry.end(sid, handle)
 parse_error("无进行中运行重连", client.get(f"/api/sessions/{sid}/stream"), 409, "SESSION_NO_ACTIVE_RUN")
 
 # 会话引擎关联缺失（dsh_session_id 被清空的落库不完整场景）
-# 新会话默认 mode=direct（直连模型），而 SESSION_ENGINE_LINK_MISSING 只属于引擎通路：
-# 这里显式把会话切到 agent，保持原有"引擎通路缺关联键"的覆盖不变。
-broken = SessionService.create("损坏会话", None)
+# 新会话已默认 mode=agent（深度推演），这里显式置位以保证对"引擎通路缺关联键"的稳定回归：
+broken = SessionService.create("损坏会话", None, mode="agent")
 SessionService.set_mode(broken.id, "agent")
 with_broken = __import__("app.db", fromlist=["db"]).db
 with with_broken() as conn:

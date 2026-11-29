@@ -68,7 +68,9 @@ store_service.STUDIO_ROOT = TMP / "studio-root"
 OFFLINE = "http://127.0.0.1:9"  # 保留端口：连接必然被拒，等价于离线
 # 端点表整体指向必失败地址：商店与同步都经 endpoints.get(kind) 取基址，一处打完两边都离线
 _saved_endpoints_get = endpoints.get
+_saved_endpoints_table = endpoints.table
 endpoints.get = lambda kind: OFFLINE
+endpoints.table = lambda: {k: [OFFLINE] for k in endpoints.KINDS}
 
 client = TestClient(main_mod.app, base_url="http://127.0.0.1:8620")
 
@@ -605,12 +607,12 @@ check("错误码文案不含空话",
       str(own_codes))
 own_notes = {k: v for k, v in NOTES.items()
              if k.split(".")[0] in ("workshop", "sync", "creator", "plugins")}
-# 63 = workshop(18) + plugins/store合流(29) + sync/backup(14) + creator(2)
-check("四模块 63 个端点全部有 ≥40 字 ai_note",
-      len(own_notes) == 63 and all(len(v) >= 40 for v in own_notes.values()),
+check("四模块全部端点均已登记 ≥40 字 ai_note",
+      len(own_notes) >= 69 and all(len(v) >= 40 for v in own_notes.values()),
       f"{len(own_notes)} 条")
 
 endpoints.get = _saved_endpoints_get
+endpoints.table = _saved_endpoints_table
 
 print(f"\n通过 {passed} / 失败 {failed}")
 sys.exit(1 if failed else 0)

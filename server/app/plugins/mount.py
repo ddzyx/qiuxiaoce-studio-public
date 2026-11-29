@@ -93,11 +93,22 @@ def _link_dir(link: Path, target: str) -> None:
 
 
 def entry_dir(entry: dict) -> Path | None:
-    """插件的当前内容目录：开发者模式挂载 → 直接指向本地目录；已装 → `<root>/current`。
+    """插件的当前内容目录：内置/官方源 → 受信任随包目录；开发者模式 → 本地目录；已装 → `<root>/current`。
 
     Returns:
-        目录路径；目录不存在返回 None（例如用户手工删了目录）。
+        目录路径；目录不存在或越界返回 None。
     """
+    if (entry.get("source") or "") in ("builtin", "official") and entry.get("builtin_dir"):
+        from . import builtin as builtin_mod
+
+        cand = Path(str(entry["builtin_dir"]))
+        try:
+            trusted_root = builtin_mod.plugins_root().resolve()
+            if cand.resolve().is_relative_to(trusted_root) and cand.is_dir():
+                return cand
+        except OSError:
+            return None
+        return None
     if (entry.get("source") or "") == "dev" and entry.get("dev_path"):
         path = Path(str(entry["dev_path"]))
     else:
@@ -119,30 +130,56 @@ def _components(entry: dict) -> dict:
 # L1：Skill / 角色 / Prompt / 规则 / 字典
 # ---------------------------------------------------------------------------
 
-def _farm_sources() -> dict[str, str]:
-    """组装「引擎侧名字 → 源目录」：内置 → 插件 → 用户（后者不覆盖前者）。
+def _disabled_skill_keys() -> set[str]:
+    """容错读取用户停用的 Skill 集合，避免无数据库上下文时阻塞挂载。"""
+    try:
+        from ..services import asset_routing_service
 
-    同名优先级沿用既有口径（界面按来源标注）：内置最高，插件可覆盖同名内置，
-    用户自建只在空缺时补位——用户同名资产不抢内置与插件，需要改名才生效。
+        return asset_routing_service.disabled_skills()
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _skill_override_dir(key: str) -> Path | None:
+    """容错读取内置 Skill 的本地覆写目录。"""
+    try:
+        from ..services import asset_override_service
+
+        return asset_override_service.skill_override_dir(key)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _farm_sources() -> dict[str, str]:
+    """组装「引擎侧名字 → 源目录」：内置（本地覆写优先） → 插件 → 用户（自动剔除已停用 Skill）。
+
+    同名优先级遵循内置优先原则：内置最高，插件与用户自建只在空缺时补位，
+    均不得覆盖同名内置 Skill（重名冲突由 skill_conflicts() 标注）。
     """
+    disabled = _disabled_skill_keys()
     desired: dict[str, str] = {}
     if Path(BUILTIN_SKILLS).is_dir():
         from ..services import workshop_service
 
         for d in sorted(Path(BUILTIN_SKILLS).iterdir()):
+            if d.name in disabled:
+                continue
             if d.is_dir() and (d / "SKILL.md").exists() and not workshop_service._is_user_asset(d):
-                desired[d.name] = str(d)
+                ov = _skill_override_dir(d.name)
+                desired[d.name] = str(ov) if ov is not None else str(d)
     for pid, entry in sorted(enabled_entries().items()):
         root = entry_dir(entry)
         if root is None:
             continue
         for rel in _components(entry).get("skills") or []:
             src = root / manifest_mod.component_dir(rel)
+            if src.name in desired or src.name in disabled:
+                continue
             if src.is_dir() and (src / "SKILL.md").exists():
                 desired[src.name] = str(src)
     if Path(USER_SKILLS_DIR).is_dir():
         for d in sorted(Path(USER_SKILLS_DIR).iterdir()):
-            if d.name in desired:
+            if d.name in desired or d.name in disabled:
                 continue
             if d.is_dir() and (d / "SKILL.md").exists():
                 desired[d.name] = str(d)
@@ -183,6 +220,12 @@ def sync_skill_farm(extra_roots: list[str] | None = None) -> int:
             continue
     # 清理：只摘「指向内置/插件/用户资产根但现在不该在」的链接，避免误删用户手工目录
     allowed_roots = [str(Path(BUILTIN_SKILLS).resolve()), str(Path(USER_SKILLS_DIR).resolve())]
+    try:
+        from ..services import asset_override_service
+
+        allowed_roots.append(str(asset_override_service.overrides_root().resolve()))
+    except Exception:  # noqa: BLE001
+        pass
     allowed_roots += [str(Path(r).resolve()) for r in (extra_roots or []) if r]
     for pid in registry.all_entries():
         allowed_roots.append(str(registry.plugin_root(pid).resolve()))
@@ -463,14 +506,14 @@ def _plugin_python(plugin_id: str) -> str:
 _LAUNCHER_TEMPLATE = '''#!/usr/bin/env python3
 """插件 L2 子进程启动垫片（由球小策 Studio 自动生成，勿手改）。
 
-职责：在拉起插件 MCP 服务前，把该插件声明的密钥从本机 B 类凭据文件读进子进程环境，
-然后运行插件入口。这样引擎 patch 里不出现任何密钥值，插件也拿不到声明之外的环境变量。
+职责：在拉起插件 MCP 服务前，把该插件声明的密钥从本机 B 类凭据文件读进干净的子进程环境字典，
+随后在 POSIX 下通过 os.execve 直接替换当前进程镜像（Windows 下通过独立子进程启动），
+确保插件代码在全新进程空间运行，无法继承垫片的 sys.modules["qxc_credentials"] 或 STUDIO_ROOT。
 
 插件：{plugin_id}
 生成时间戳：{stamp}
 """
 import os
-import runpy
 import sys
 
 STUDIO_ROOT = {studio_root!r}
@@ -481,9 +524,13 @@ PLUGIN_DIR = {plugin_dir!r}
 PLUGIN_DATA_DIR = {plugin_data_dir!r}
 SECRETS = {secrets!r}
 
-# 允许透传的环境（最小集）：其余一律不带进插件子进程
+# 允许透传的环境（最小集）：绝不透传 PYTHONPATH 等可注入主程序路径的变量
 PASSTHROUGH = ("PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ",
                "SYSTEMROOT", "WINDIR", "SystemDrive", "COMSPEC", "PATHEXT")
+_RESERVED_ENV = frozenset({{
+    "PATH", "PYTHONPATH", "PYTHONSTARTUP", "LD_PRELOAD", "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES", "HOME", "QXC_DATA_DIR",
+}})
 
 
 def _read_credential(path, key):
@@ -525,21 +572,30 @@ def _read_credential(path, key):
 
 
 def main():
-    """准备子进程环境并运行插件入口。"""
+    """准备干净的子进程环境并以独立进程镜像启动插件入口（绝不同进程 runpy）。"""
     env = {{k: v for k, v in os.environ.items() if k in PASSTHROUGH}}
     env["QXC_PLUGIN_ID"] = PLUGIN_ID
     env["QXC_PLUGIN_DIR"] = PLUGIN_DIR
     env["QXC_PLUGIN_DATA_DIR"] = PLUGIN_DATA_DIR
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
     data_root = os.environ.get("QXC_DATA_DIR") or DEFAULT_DATA_ROOT
     cred_file = os.path.join(data_root, "config", "credentials.env")
     for short, key in SECRETS.items():
+        if str(short).upper() in _RESERVED_ENV:
+            continue
         value = _read_credential(cred_file, key)
         if value:
             env[short] = value
-    os.environ.clear()
-    os.environ.update(env)
-    sys.argv = [ENTRY]
-    runpy.run_path(ENTRY, run_name="__main__")
+    env.pop("PYTHONPATH", None)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.name != "nt":
+        os.execve(sys.executable, [sys.executable, ENTRY], env)
+    else:
+        import subprocess
+
+        raise SystemExit(subprocess.call([sys.executable, ENTRY], env=env))
 
 
 if __name__ == "__main__":

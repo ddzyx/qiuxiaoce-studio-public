@@ -23,12 +23,18 @@
     <b class="ub-title">{{ must ? `当前版本过旧（${data.current_version}）` : `发现新版本 ${data.latest}` }}</b>
     <span class="ub-detail">
       <template v-if="must">
-        已低于最低支持版本 {{ data.min_supported }}，请升级到 {{ data.latest }}。本地功能仍可继续使用。
+        已低于最低支持版本 {{ data.min_supported }}，请升级到 {{ data.latest }}（支持脚本拉取或 AI 安全合并）。本地功能仍可继续使用。
       </template>
-      <template v-else>当前 {{ data.current_version }}，可升级到 {{ data.latest }}。</template>
+      <template v-else>当前 {{ data.current_version }}，建议拉取或升级到 {{ data.latest }}。</template>
     </span>
-    <a v-if="downloadUrl" class="ub-act" :href="downloadUrl" target="_blank" rel="noopener">去下载</a>
-    <button v-else class="ub-act" type="button" @click="goDetail">查看详情</button>
+    <div class="ub-ops">
+      <button class="ub-act ub-act-primary" type="button" title="复制含二开保护与合并规则的升级指令给桌面 AI" @click="copyAiUpgrade">
+        {{ copiedAi ? '已复制 ✓' : '复制升级指令给 AI' }}
+      </button>
+      <button class="ub-act" type="button" @click="openUpgradeDoc">升级指南</button>
+      <a v-if="downloadUrl" class="ub-act" :href="downloadUrl" target="_blank" rel="noopener noreferrer">去下载</a>
+      <button v-else class="ub-act" type="button" @click="goDetail">查看详情</button>
+    </div>
     <button v-if="!must" class="ub-close" type="button" aria-label="本次忽略" @click="dismiss">
       <QxcIcon name="studio-close" size="14" />
     </button>
@@ -40,6 +46,8 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import QxcIcon from './QxcIcon.vue'
 import { api } from '../../api/client'
+import { sanitizeHttpUrl } from '../../utils/safeUrl'
+import { copyUpgradePrompt } from '../../utils/upgradePrompt'
 
 /** 关闭记录（按 latest 版本号），新版本出现时重新提示 */
 const DISMISS_KEY = 'qxc-update-banner-dismissed'
@@ -47,6 +55,7 @@ const DISMISS_KEY = 'qxc-update-banner-dismissed'
 const router = useRouter()
 const data = ref({})
 const dismissed = ref(localStorage.getItem(DISMISS_KEY) || '')
+const copiedAi = ref(false)
 
 /** 是否必须更新（低于最低支持版本） */
 const must = computed(() => !!data.value.must_update)
@@ -61,11 +70,27 @@ const visible = computed(() => {
   return must.value || dismissed.value !== d.latest
 })
 
-/** 首选下载地址（清单 releases[].downloads[0]）；没有下载地址时退回「系统设置 · 系统自检」看详情 */
-const downloadUrl = computed(() => (data.value.downloads || [])[0] || '')
+/** 首选下载地址（清单 releases[].downloads[0]，经 http/https 白名单校验）；无合法地址时退回「系统设置 · 系统自检」看详情 */
+const downloadUrl = computed(() => sanitizeHttpUrl((data.value.downloads || [])[0]))
 
 function goDetail() {
   router.push('/settings?tab=doctor')
+}
+
+function openUpgradeDoc() {
+  window.dispatchEvent(new CustomEvent('qxc:open-offline-docs', { detail: { slug: 'upgrading' } }))
+}
+
+async function copyAiUpgrade() {
+  const ok = await copyUpgradePrompt({
+    currentVersion: data.value.current_version,
+    latestVersion: data.value.latest,
+    mustUpdate: must.value,
+  })
+  if (ok) {
+    copiedAi.value = true
+    setTimeout(() => { copiedAi.value = false }, 2400)
+  }
 }
 
 function dismiss() {
@@ -126,6 +151,13 @@ onMounted(async () => {
   white-space: nowrap;
   color: var(--ink-2);
 }
+.ub-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
 .ub-act {
   flex-shrink: 0;
   display: inline-flex;
@@ -141,6 +173,14 @@ onMounted(async () => {
   color: var(--pitch-700);
   text-decoration: none;
   transition: all var(--qxc-motion);
+}
+.ub-act-primary {
+  background: var(--pitch-600);
+  border-color: var(--pitch-600);
+  color: #ffffff;
+}
+.ub-act-primary:hover {
+  opacity: 0.92;
 }
 .ub-act:hover {
   background: var(--pitch-600);
@@ -171,6 +211,7 @@ onMounted(async () => {
   .update-banner {
     padding: 7px 12px;
     font-size: 12px;
+    flex-wrap: wrap;
   }
   .ub-detail {
     display: none;

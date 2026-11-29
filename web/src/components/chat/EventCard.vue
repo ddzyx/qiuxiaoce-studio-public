@@ -8,7 +8,16 @@
   <div v-if="event.type === 'tool_call'" class="evt evt-tool">
     <QxcIcon name="nav-tools" :size="14" />
     <span>调用工具 <b>{{ displayName }}</b></span>
-    <span v-if="event.data.path" class="evt-dim mono">{{ event.data.path }}</span>
+    <button
+      v-if="clickablePath"
+      type="button"
+      class="evt-path-btn mono"
+      :title="`点击查看与导出：${clickablePath}`"
+      @click="openWorkspaceFile(clickablePath, { scope: 'workspace' })"
+    >
+      {{ event.data.path }}
+    </button>
+    <span v-else-if="event.data.path" class="evt-dim mono">{{ event.data.path }}</span>
   </div>
 
   <!-- 子 Agent 委派 -->
@@ -52,20 +61,52 @@
     </span>
   </div>
 
-  <!-- 联网核实（本轮直连请求是否带联网参数） -->
+  <!-- 联网核实（本轮直连请求是否带联网参数；未开启时允许直接点开模型配置） -->
+  <button
+    v-else-if="event.type === 'web_search' && !event.data?.enabled"
+    type="button"
+    class="evt evt-web-warn"
+    title="点击打开大模型配置与切换，开启联网搜索并选择匹配的参数模板"
+    @click="app.openModelSwitcher()"
+  >
+    <QxcIcon name="studio-alert" :size="14" />
+    <span>本轮未联网核实（临场伤停/最新资讯未查证）· 去开启</span>
+  </button>
   <div
     v-else-if="event.type === 'web_search'"
-    class="evt"
-    :class="event.data?.enabled ? 'evt-web' : 'evt-note'"
+    class="evt evt-web"
   >
-    <QxcIcon v-if="event.data?.enabled" name="studio-sync" :size="14" />
-    <span v-else class="evt-dot-muted" aria-hidden="true"></span>
-    <span>{{ event.data?.enabled ? '已开启联网核实' : '本轮未联网核实' }}</span>
+    <QxcIcon name="studio-sync" :size="14" />
+    <span>{{ event.data?.channel === 'agent' ? '已开启联网核实（深度推演可调工具检索）' : (event.data?.has_extra_body === false ? '已开启联网模式（由网关/智能体托管）' : '已开启联网核实') }}</span>
   </div>
 
   <!-- 候选比赛：点选即挂包并重发上一条问题（卡片本身可交互，不用药丸样式） -->
   <div v-else-if="event.type === 'match_candidates'" class="evt-cands">
     <CandidateList :data="event.data" />
+  </div>
+
+  <!-- 球小策 API 点数消耗摘要 -->
+  <div
+    v-else-if="event.type === 'credits_usage' && event.data?.total_calls > 0"
+    class="evt evt-credits"
+    :class="{ zero: (event.data?.credits_charged || 0) === 0 }"
+  >
+    <QxcIcon name="points-coin" :size="14" />
+    <span>
+      请求球小策数据 <b>{{ event.data.total_calls }}</b> 次，
+      实扣 <b class="tabular">{{ event.data.credits_charged || 0 }}</b> 点
+      <template v-if="(event.data.credits_saved || 0) > 0">
+        （缓存省 <span class="tabular">{{ event.data.credits_saved }}</span> 点）
+      </template>
+    </span>
+    <span
+      v-for="item in (event.data.items || []).slice(0, 4)"
+      :key="item.id || `${item.tool_name}-${item.created_at}`"
+      class="evt-credit-chip tabular"
+    >
+      {{ item.tool_label || item.tool_name }}
+      {{ item.credits_charged > 0 ? `-${item.credits_charged}点` : (item.cache_hit ? '缓存0点' : '0点') }}
+    </span>
   </div>
 
   <!-- 直连通路 done：用时与 tokens（引擎通路的 done 不渲染，其终帧是 text） -->
@@ -93,7 +134,11 @@
 import { computed } from 'vue'
 import QxcIcon from '../common/QxcIcon.vue'
 import CandidateList from './CandidateList.vue'
+import { useAppStore } from '../../stores/app'
 import { elapsedText, missingText, sourceLabel, usageText } from '../../utils/reportUi'
+import { normalizeFileRef, openWorkspaceFile } from '../../utils/workspaceFiles'
+
+const app = useAppStore()
 
 /** 单条运行事件卡：工具状态/委派谱系/计划拆解/进度/数据包/联网核实/候选/错误。 */
 const props = defineProps({
@@ -103,6 +148,9 @@ const props = defineProps({
 // MCP 工具名去前缀展示（mcp__football__team_info → team_info）
 const displayName = computed(() =>
   (props.event.data.name || '').replace(/^mcp__football__/, ''),
+)
+const clickablePath = computed(() =>
+  normalizeFileRef(props.event.data?.path || '', 'workspace'),
 )
 
 // 直连 done 的用时（store 在事件上补了 elapsed_sec）与用量
@@ -164,9 +212,52 @@ const todos = computed(() => {
   color: var(--pitch-700);
 }
 
+.evt-web-warn {
+  background: var(--gold-50, #fffbeb);
+  border-color: rgba(217, 119, 6, 0.32);
+  color: #b45309;
+  cursor: pointer;
+  transition: all var(--qxc-motion);
+}
+.evt-web-warn:hover {
+  background: #fef3c7;
+  border-color: rgba(217, 119, 6, 0.5);
+  color: #92400e;
+}
+
 .evt-done {
   background: var(--surface-tint);
   border-color: var(--hairline);
+  color: var(--ink-2);
+}
+
+.evt-credits {
+  flex-wrap: wrap;
+  background: var(--gold-50, #fffbeb);
+  border-color: rgba(217, 119, 6, 0.26);
+  color: var(--gold-700, #b45309);
+}
+
+.evt-credits b {
+  color: var(--gold-700, #b45309);
+}
+
+.evt-credits.zero {
+  background: var(--pitch-50, #ecfdf5);
+  border-color: rgba(5, 150, 105, 0.22);
+  color: var(--pitch-700, #047857);
+}
+
+.evt-credits.zero b {
+  color: var(--pitch-700, #047857);
+}
+
+.evt-credit-chip {
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  font-size: 11px;
   color: var(--ink-2);
 }
 
@@ -256,5 +347,21 @@ const todos = computed(() => {
 .evt-dim {
   color: var(--ink-3);
   font-size: 11.5px;
+}
+
+.evt-path-btn {
+  border: 1px solid rgba(37, 99, 235, 0.24);
+  background: rgba(255, 255, 255, 0.8);
+  color: var(--blue-600);
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-size: 11px;
+  cursor: pointer;
+  transition: all var(--qxc-motion);
+}
+.evt-path-btn:hover {
+  border-color: var(--pitch-600);
+  background: var(--pitch-50);
+  color: var(--pitch-800);
 }
 </style>

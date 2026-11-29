@@ -81,10 +81,52 @@ def test_llm_presets() -> None:
     data = body.get("data") or {}
     presets = data.get("presets") or []
     ids = [p.get("id") for p in presets]
-    expected_ids = ["deepseek", "zhipu", "siliconflow", "dashscope", "volcengine", "ollama", "custom"]
+    expected_ids = ["deepseek", "zhipu", "kimi", "siliconflow", "dashscope", "volcengine", "ollama", "custom"]
     check("default_preset_id 为 deepseek", data.get("default_preset_id") == "deepseek", str(data.get("default_preset_id")))
-    check("返回 7 个预设且顺序一致", ids == expected_ids, str(ids))
-    check("首位为 deepseek，第二位为 zhipu", len(ids) >= 2 and ids[0] == "deepseek" and ids[1] == "zhipu", str(ids[:2]))
+    check("返回 8 个预设（含 Kimi 官方）且顺序一致", ids == expected_ids, str(ids))
+    check("首位为 deepseek，第二位为 zhipu，第三位为 kimi",
+          len(ids) >= 3 and ids[0] == "deepseek" and ids[1] == "zhipu" and ids[2] == "kimi", str(ids[:3]))
+    tpls = data.get("web_search_templates") or []
+    check("返回 9 个一键联网参数模板（含 gemini / kimi / grok 等）",
+          len(tpls) == 9 and {"deepseek", "zhipu", "dashscope", "gemini", "kimi", "grok", "gateway_managed"} <= {t.get("id") for t in tpls},
+          str([t.get("id") for t in tpls]))
+    by_id = {p.get("id"): p for p in presets}
+    check("每个预设均含 web_search_support / badge / hint 且均默认采用官方套餐或按量直连",
+          all({"web_search_support", "web_search_badge", "web_search_hint"} <= set(p) for p in presets)
+          and all(bool(p.get("key_url")) for p in presets if p.get("id") != "custom")
+          and by_id["deepseek"].get("default_web_search") is True
+          and bool(by_id["deepseek"].get("default_extra_body"))
+          and by_id["zhipu"].get("base_url") == "https://open.bigmodel.cn/api/coding/paas/v4"
+          and by_id["zhipu"].get("default_model") == "glm-4.7"
+          and by_id["kimi"].get("base_url") == "https://api.kimi.com/coding/v1"
+          and by_id["kimi"].get("default_model") == "kimi-for-coding"
+          and by_id["kimi"].get("default_web_search") is True
+          and by_id["kimi"].get("default_extra_body") == {}
+          and by_id["dashscope"].get("base_url") == "https://coding.dashscope.aliyuncs.com/v1"
+          and by_id["volcengine"].get("base_url") == "https://ark.cn-beijing.volces.com/api/coding/v3"
+          and by_id["custom"].get("default_extra_body") == {}
+          and by_id["siliconflow"].get("web_search_support") == "none"
+          and by_id["siliconflow"].get("default_web_search") is False
+          and by_id["ollama"].get("web_search_support") == "none",
+          str({k: (v.get("base_url"), v.get("default_model"), v.get("default_extra_body")) for k, v in by_id.items()}))
+    check("recommend_extra_body_for_model 按厂商与模型家族精准推导联网参数",
+          llm_presets.recommend_extra_body_for_model("https://cpa.example/v1", "gemini-3-flash") == {"tools": [{"google_search": {}}]}
+          and llm_presets.recommend_extra_body_for_model("https://cpa.example/v1", "deepseek-v4") == {"tools": [{"type": "deepseek_web_search", "name": "deepseek_web_search"}]}
+          and llm_presets.recommend_extra_body_for_model("https://cpa.example/v1", "glm-5") == {"tools": [{"type": "web_search", "web_search": {"enable": True, "search_engine": "search_pro", "search_result": True}}]}
+          and llm_presets.recommend_extra_body_for_model("https://cpa.example/v1", "qwen-plus") == {"enable_search": True}
+          and llm_presets.recommend_extra_body_for_model("https://cpa.example/v1", "grok-4.7") == {"search_parameters": {"mode": "on"}}
+          and llm_presets.recommend_extra_body_for_model("https://cpa.example/v1", "kimi-k2-turbo") == {"tools": [{"type": "builtin_function", "function": {"name": "$web_search"}}]}
+          and llm_presets.recommend_extra_body_for_model("https://api.kimi.com/coding/v1", "kimi-for-coding") == {}
+          and llm_presets.recommend_extra_body_for_model("https://api.moonshot.cn/v1", "kimi-k3") == {"tools": [{"type": "builtin_function", "function": {"name": "$web_search"}}]}
+          and llm_presets.recommend_extra_body_for_model("https://cpa.example/v1", "kimi-k3.1-pro") == {})
+    check("match_preset_by_url 能正确识别 Coding 套餐与按量主机并回退 custom",
+          (llm_presets.match_preset_by_url("https://api.deepseek.com/v1") or {}).get("id") == "deepseek"
+          and (llm_presets.match_preset_by_url("https://api.kimi.com/coding/v1") or {}).get("id") == "kimi"
+          and (llm_presets.match_preset_by_url("https://api.moonshot.cn/v1") or {}).get("id") == "kimi"
+          and (llm_presets.match_preset_by_url("https://dashscope.aliyuncs.com/compatible-mode/v1") or {}).get("id") == "dashscope"
+          and (llm_presets.match_preset_by_url("https://cloud.siliconflow.cn") or {}).get("id") == "custom"
+          and (llm_presets.match_preset_by_url("https://api.siliconflow.cn/v1") or {}).get("id") == "siliconflow"
+          and llm_presets.match_preset_by_url("") is None)
 
     # 绝不含真密钥（也不保留易触发审计误报的 *_api_key 字面值）
     raw_dump = json.dumps(presets, ensure_ascii=False)
@@ -106,10 +148,12 @@ def test_llm_presets() -> None:
     check("find_preset('nonexistent') 返回 None", llm_presets.find_preset("nonexistent") is None)
 
     # 非对话模型过滤、24h 本机缓存及跨主机密钥隔离校验
-    check("非对话模型（embedding/tts/whisper/ocr）会被自动过滤",
+    check("非对话模型（embedding/tts/whisper/ocr/生图视频）会被自动过滤",
           not llm_presets._is_chat_model("text-embedding-3-large")
           and not llm_presets._is_chat_model("FunAudioLLM/CosyVoice2-0.5B-tts")
           and not llm_presets._is_chat_model("deepseek-ai/DeepSeek-OCR")
+          and not llm_presets._is_chat_model("gpt-image-2.6")
+          and not llm_presets._is_chat_model("grok-imagine-image-2.0")
           and llm_presets._is_chat_model("deepseek-flash"))
 
     recorded = llm_presets.record_discovered_models(
@@ -152,7 +196,7 @@ def test_llm_presets() -> None:
     d_cross = body_cross.get("data") or {}
     check("跨厂商未提供密钥时降级 builtin 且绝不外泄本地密钥",
           good_cross and d_cross.get("ok") is False and d_cross.get("source") == "builtin"
-          and d_cross.get("recommended_model") == "glm-4.7-flash"
+          and d_cross.get("recommended_model") == "glm-4.7"
           and secret_cross not in r_cross.text,
           r_cross.text[:240])
 
@@ -181,6 +225,9 @@ def test_ai_context() -> None:
     check("engine_configured=True 且 llm_base_host 仅保留域名",
           data.get("engine_configured") is True and data.get("llm_base_host") == "api.deepseek.com",
           str({k: data.get(k) for k in ("engine_configured", "llm_base_host", "engine_model")}))
+    check("ai-context 包含 llm_web_search_enabled 与 llm_has_extra_body 布尔字段",
+          isinstance(data.get("llm_web_search_enabled"), bool) and isinstance(data.get("llm_has_extra_body"), bool),
+          str({k: data.get(k) for k in ("llm_web_search_enabled", "llm_has_extra_body")}))
     check("primary_datasource 与 datasource_strategy 存在",
           "primary_datasource" in data and data.get("datasource_strategy") in ("primary_only", "fallback"),
           str(data.get("datasource_strategy")))
@@ -198,6 +245,92 @@ def test_ai_context() -> None:
     check("响应正文绝不含假密钥、认证用户信息或查询串",
           secret_key not in raw_text and "secretpass" not in raw_text and "leak123" not in raw_text,
           raw_text[:300])
+
+    # 验证自检对关闭联网 / 不支持联网厂商的 warn 分级提示
+    client.put("/api/settings/llm", json={
+        "base_url": "https://api.deepseek.com/v1",
+        "api_key": secret_key,
+        "web_search_enabled": False,
+        "extra_body": {},
+    })
+    r_chk_off = client.get("/api/system/checks").json()["data"]["items"]
+    eng_off = next((i for i in r_chk_off if i["key"] == "engine_config"), {})
+    check("关闭联网开关时 engine_config 触发 warn 警告且保留 action=settings",
+          eng_off.get("level") == "warn" and eng_off.get("action") == "settings" and "未开启联网" in (eng_off.get("title") or ""),
+          str(eng_off))
+
+    client.put("/api/settings/llm", json={
+        "base_url": "https://api.deepseek.com/v1",
+        "web_search_enabled": True,
+        "extra_body": {"tools": [{"type": "deepseek_web_search", "name": "deepseek_web_search"}]},
+    })
+    r_chk_on = client.get("/api/system/checks").json()["data"]["items"]
+    eng_on = next((i for i in r_chk_on if i["key"] == "engine_config"), {})
+    check("开启联网后 engine_config 恢复 ok",
+          eng_on.get("level") == "ok" and "已开启联网" in (eng_on.get("detail") or ""),
+          str(eng_on))
+
+    # 验证未显式保存 web_search_enabled 字段时默认返回 True（全局默认开启联网核实）
+    from app.services import settings_service
+
+    llm_path = settings_service.LLM_CONFIG_FILE
+    if llm_path.is_file():
+        saved_obj = json.loads(llm_path.read_text(encoding="utf-8"))
+        saved_obj.pop("web_search_enabled", None)
+        llm_path.write_text(json.dumps(saved_obj, ensure_ascii=False), encoding="utf-8")
+    cfg_default = settings_service.get_llm_config()
+    check("llm.json 未显式配置 web_search_enabled 时默认 True",
+          cfg_default.get("web_search_enabled") is True,
+          str(cfg_default.get("web_search_enabled")))
+
+    # 验证 GET /api/settings/datasource 与 GET /api/system/ai-context 暴露 runtime_policy
+    ds_resp = client.get("/api/settings/datasource").json()["data"]
+    rp = ds_resp.get("runtime_policy") or {}
+    check("GET /api/settings/datasource 含 runtime_policy 摘要",
+          bool(rp.get("id")) and bool(rp.get("title")) and bool(rp.get("summary")),
+          str(rp))
+    ai_ctx = client.get("/api/system/ai-context").json()["data"]
+    check("GET /api/system/ai-context 含 runtime_policy_id 与 runtime_policy_title",
+          bool(ai_ctx.get("runtime_policy_id")) and bool(ai_ctx.get("runtime_policy_title")),
+          str({k: ai_ctx.get(k) for k in ("runtime_policy_id", "runtime_policy_title")}))
+
+
+def test_runtime_policy_presets() -> None:
+    """校验 8 套数据源 + 联网组合的运行时取数策略预设选择与少反问准则注入。"""
+    print("== 2.5 运行时取数策略预设（8 组合） ==")
+    from app.services import prompt_policy_service
+
+    def _ds(sources, options, strategy="primary_only"):
+        return {"sources": sources, "options": options, "strategy": strategy}
+
+    opts_cloud_ready = {"builtin-qxc-cloud": {"name": "球小策云端", "ready": True}}
+    opts_local_ready = {"official-local-import": {"name": "本地导入", "ready": True}}
+    opts_demo_ready = {"builtin-demo": {"name": "演示包", "ready": True}}
+    opts_multi = {**opts_cloud_ready, **opts_local_ready}
+    opts_unready = {"builtin-qxc-cloud": {"name": "球小策云端", "ready": False, "reason": "未领取密钥"}}
+
+    cases = [
+        ("cloud_plus_web", _ds([{"id": "builtin-qxc-cloud", "enabled": True}], opts_cloud_ready), True),
+        ("cloud_only", _ds([{"id": "builtin-qxc-cloud", "enabled": True}], opts_cloud_ready), False),
+        ("local_plus_web", _ds([{"id": "official-local-import", "enabled": True}], opts_local_ready), True),
+        ("local_only", _ds([{"id": "official-local-import", "enabled": True}], opts_local_ready), False),
+        ("multi_fallback", _ds(
+            [{"id": "builtin-qxc-cloud", "enabled": True}, {"id": "official-local-import", "enabled": True}],
+            opts_multi, strategy="fallback",
+        ), True),
+        ("demo_sandbox", _ds([{"id": "builtin-demo", "enabled": True}], opts_demo_ready), True),
+        ("llm_web_only", _ds([{"id": "builtin-qxc-cloud", "enabled": True}], opts_unready), True),
+        ("llm_pure", _ds([{"id": "builtin-qxc-cloud", "enabled": True}], opts_unready), False),
+    ]
+    for expected_id, ds_cfg, ws in cases:
+        p = prompt_policy_service.resolve_runtime_policy(datasource_cfg=ds_cfg, web_search_enabled=ws)
+        check(
+            f"预设 {expected_id} 精准命中且含自主取数/少反问指令",
+            p["id"] == expected_id
+            and f"当前环境与取数策略预设（{expected_id}）" in p["prompt_block"]
+            and "少反问" in p["prompt_block"],
+            f"got={p['id']}",
+        )
 
 
 def test_legacy_ui_strings_cleaned() -> None:
@@ -225,6 +358,7 @@ def main() -> int:
     """执行全部回归测试。"""
     test_llm_presets()
     test_ai_context()
+    test_runtime_policy_presets()
     test_legacy_ui_strings_cleaned()
     print(f"\nAI-Native 新手引导与上下文回归：通过 {passed}，失败 {failed}")
     return 1 if failed else 0

@@ -17,6 +17,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -28,6 +29,8 @@ from typing import Any, Optional
 from ..contract import QxcError
 from ..plugins import builtin as builtin_mod
 from . import data_cleaner_service as cleaner
+
+logger = logging.getLogger(__name__)
 
 # 单文件上限 50MB
 MAX_FILE_BYTES = 50 * 1024 * 1024
@@ -1433,8 +1436,51 @@ def commit(batch_id: str, *, save_recipe_name: Optional[str] = None) -> dict[str
                     batch_id,
                 ),
             )
+            # 收集本批写入的标准行以便镜像到统一标准足球库 data/football.db
+            mirror_snapshot: dict[str, list[dict[str, Any]]] = {}
+            mirror_squads_full: dict[str, list[dict[str, Any]]] = {}
+            mirror_defs: list[dict[str, Any]] = []
+            for tbl_name in ("leagues", "teams", "fixtures", "fixture_stats", "injuries", "squads", "odds"):
+                mrows = conn.execute(
+                    f"SELECT * FROM {tbl_name} WHERE import_batch_id = ?",
+                    (batch_id,),
+                ).fetchall()
+                if mrows:
+                    mirror_snapshot[tbl_name] = [dict(mr) for mr in mrows]
+            # 名单按球队维度全量从插件库重建，避免同队分批导入互相覆盖
+            if "squads" in mirror_snapshot:
+                affected_teams = sorted({
+                    str(r.get("team_id") or "").strip()
+                    for r in mirror_snapshot["squads"]
+                    if str(r.get("team_id") or "").strip()
+                })
+                for tid in affected_teams:
+                    t_rows = conn.execute(
+                        "SELECT team_id, player_name, number, position, age FROM squads "
+                        "WHERE team_id = ? ORDER BY COALESCE(number, 9999), player_name",
+                        (tid,),
+                    ).fetchall()
+                    mirror_squads_full[tid] = [dict(tr) for tr in t_rows]
+            def_rows = conn.execute(
+                "SELECT key, target_table, label, field_type, unit, ai_note, updated_at FROM custom_field_defs"
+            ).fetchall()
+            mirror_defs = [dict(dr) for dr in def_rows]
     finally:
         conn.close()
+
+    try:
+        import qxc_football_store
+
+        for m_tbl, m_list in mirror_snapshot.items():
+            if m_tbl == "squads":
+                continue
+            qxc_football_store.mirror_local_import_rows(m_tbl, m_list, batch_id)
+        if mirror_squads_full:
+            qxc_football_store.sync_local_squads(mirror_squads_full, batch_id=batch_id)
+        if mirror_defs:
+            qxc_football_store.sync_local_custom_field_defs(mirror_defs)
+    except Exception:  # noqa: BLE001
+        logger.warning("本地导入批次 %s 同步镜像至标准库 football.db 失败", batch_id, exc_info=True)
 
     if save_recipe_name and str(save_recipe_name).strip() and payload.get("recipe"):
         saved = cleaner.save_recipe(
@@ -1475,6 +1521,8 @@ def revert(batch_id: str) -> dict[str, Any]:
     if table not in TABLE_SPEC:
         raise QxcError("LOCAL_IMPORT_BATCH_NOT_FOUND", batch_id=batch_id)
     conn = _db()
+    active_odds_keys: set[tuple[str, str, str, str]] = set()
+    active_squads: dict[str, list[dict[str, Any]]] = {}
     try:
         with conn:
             cur = conn.execute(f"DELETE FROM {table} WHERE import_batch_id = ?", (batch_id,))
@@ -1486,8 +1534,37 @@ def revert(batch_id: str) -> dict[str, Any]:
                 "UPDATE import_batches SET status = 'reverted', updated_at = ? WHERE batch_id = ?",
                 (int(time.time()), batch_id),
             )
+        # 在插件库删除提交后，读取剩余活跃指数键与球队名单，用于精确重建标准库镜像并清理旧残留
+        odds_rows = conn.execute(
+            "SELECT fixture_id, bookmaker, market, selection FROM odds"
+        ).fetchall()
+        for orow in odds_rows:
+            active_odds_keys.add((
+                str(orow["fixture_id"] or "").strip(),
+                str(orow["bookmaker"] or "").strip(),
+                str(orow["market"] or "").strip(),
+                str(orow["selection"] or "").strip(),
+            ))
+        squad_rows = conn.execute(
+            "SELECT team_id, player_name, number, position, age FROM squads "
+            "ORDER BY team_id, COALESCE(number, 9999), player_name"
+        ).fetchall()
+        for srow in squad_rows:
+            tid = str(srow["team_id"] or "").strip()
+            if tid:
+                active_squads.setdefault(tid, []).append(dict(srow))
     finally:
         conn.close()
+    try:
+        import qxc_football_store
+
+        qxc_football_store.delete_local_import_batch(
+            batch_id,
+            active_local_odds_keys=active_odds_keys,
+            active_local_squads=active_squads,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("撤销本地导入批次 %s 时清理标准库镜像失败", batch_id, exc_info=True)
     return {"batch_id": batch_id, "table": table, "removed": removed, "status": "reverted"}
 
 
@@ -1597,6 +1674,12 @@ def upsert_custom_field(
             _upsert_custom_field_defs(conn, [item], now)
     finally:
         conn.close()
+    try:
+        import qxc_football_store
+
+        qxc_football_store.sync_local_custom_field_defs([item])
+    except Exception:  # noqa: BLE001
+        pass
     return item
 
 
@@ -1611,4 +1694,10 @@ def delete_custom_field(key: str) -> dict[str, Any]:
                 raise QxcError("LOCAL_IMPORT_CUSTOM_FIELD_NOT_FOUND", key=clean_key)
     finally:
         conn.close()
+    try:
+        import qxc_football_store
+
+        qxc_football_store.delete_local_custom_field_def(clean_key)
+    except Exception:  # noqa: BLE001
+        pass
     return {"key": clean_key, "deleted": True}

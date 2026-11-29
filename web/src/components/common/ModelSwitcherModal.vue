@@ -4,8 +4,8 @@
   所属模块：web/src/components/common。
   职责：
   1. 动态拉取 /api/settings/llm/presets（含静态兜底），提供厂商卡片一键联动 base_url、默认模型与兼容参数；
-  2. 提供简洁主流程（选厂商卡片 → 领 Key 指引 → 粘贴密钥 → 选模型 → 测试并保存），
-     并将输出上限与联网参数折叠至「高级参数」；
+  2. 提供简洁主流程（选厂商卡片 → 领 Key 指引 → 粘贴密钥 → 选模型 → 联网搜索参数配置 → 测试并保存），
+     并将网关微调与输出上限折叠至「高级参数」；
   3. 提供「不会配？交给 AI 指导」与「新手向导」入口，保存后同步刷新顶栏引擎状态。
 -->
 <template>
@@ -44,20 +44,34 @@
               <span v-if="currentModel" class="qxc-pill emerald">当前模型：{{ currentModel }}</span>
             </div>
             <div class="preset-grid">
-              <button
+              <div
                 v-for="p in presets"
                 :key="p.id"
-                type="button"
+                role="button"
+                tabindex="0"
                 class="preset-card"
                 :class="{ active: selectedId === p.id }"
                 @click="selectPreset(p.id)"
+                @keydown.enter.prevent="selectPreset(p.id)"
+                @keydown.space.prevent="selectPreset(p.id)"
               >
                 <div class="pc-top">
                   <span class="pc-name">{{ p.name }}</span>
                   <span v-if="p.badge" class="qxc-pill" :class="badgeToneClass(p)">{{ p.badge }}</span>
                 </div>
                 <p class="pc-desc">{{ p.tagline }}</p>
-              </button>
+                <div v-if="p.web_search_badge || safeKeyUrl(p.key_url)" class="pc-foot">
+                  <span v-if="p.web_search_badge" class="pc-ws-pill" :class="p.web_search_support || 'manual'">{{ p.web_search_badge }}</span>
+                  <a
+                    v-if="safeKeyUrl(p.key_url)"
+                    class="pc-key-link"
+                    :href="safeKeyUrl(p.key_url)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    @click.stop
+                  >{{ p.id === 'ollama' ? '下载 Ollama ↗' : '官网领 Key ↗' }}</a>
+                </div>
+              </div>
             </div>
           </section>
 
@@ -66,9 +80,9 @@
             <div class="sec-title">
               <span>2. 获取访问密钥指引</span>
               <a
-                v-if="selectedPreset.key_url"
+                v-if="selectedKeyUrl"
                 class="key-link-btn"
-                :href="selectedPreset.key_url"
+                :href="selectedKeyUrl"
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -123,7 +137,7 @@
                     <span>{{ discovering ? '同步中…' : '刷新最新模型' }}</span>
                   </button>
                   <div
-                    v-if="displayModels.length && selectedPreset.id !== 'custom'"
+                    v-if="displayModels.length"
                     class="qxc-seg-track ms-mode-seg"
                     role="tablist"
                     aria-label="模型选择方式"
@@ -134,7 +148,7 @@
                       :class="{ 'is-active': !manualModel }"
                       @click="manualModel = false"
                     >
-                      推荐列表
+                      {{ selectedPreset.id === 'custom' ? '模型列表' : '推荐列表' }}
                     </button>
                     <button
                       type="button"
@@ -148,7 +162,7 @@
                 </div>
               </div>
               <select
-                v-if="!manualModel && displayModels.length && selectedPreset.id !== 'custom'"
+                v-if="!manualModel && displayModels.length"
                 id="ms-model"
                 v-model="form.model"
                 class="qxc-select"
@@ -168,9 +182,20 @@
             </div>
           </section>
 
+          <!-- 4. 联网搜索与核实参数（赛前分析必备） -->
+          <WebSearchConfigBox
+            v-model:enabled="form.web_search_enabled"
+            v-model:extraBody="form.extra_body"
+            :preset="selectedPreset"
+            :model="form.model"
+            :templates="webSearchTemplates"
+            :disabled="testing || saving || app.readonly"
+            compact
+          />
+
           <!-- 高级参数（可折叠） -->
           <details class="adv-details">
-            <summary>高级参数（一般不用动）</summary>
+            <summary>高级参数（网关微调与输出上限）</summary>
             <div class="adv-inner">
               <div v-if="selectedPreset.id !== 'custom'" class="form-item">
                 <label for="ms-adv-base-url">网关接口地址</label>
@@ -194,37 +219,6 @@
                   class="qxc-input small-num"
                   placeholder="16384"
                 />
-              </div>
-
-              <div class="form-item">
-                <div class="label-row">
-                  <label>联网搜索</label>
-                  <button
-                    type="button"
-                    class="switch"
-                    :class="{ on: form.web_search_enabled }"
-                    role="switch"
-                    :aria-checked="!!form.web_search_enabled"
-                    @click="form.web_search_enabled = !form.web_search_enabled"
-                  ><i /></button>
-                </div>
-                <p class="field-hint">
-                  开启后生成报告时会把下方的联网参数合并进请求体，用于核实伤停与临场信息。
-                </p>
-              </div>
-
-              <div class="form-item">
-                <label for="ms-extra-body">联网参数（JSON）</label>
-                <textarea
-                  id="ms-extra-body"
-                  v-model="form.extra_body"
-                  class="qxc-textarea json-input"
-                  rows="3"
-                  spellcheck="false"
-                ></textarea>
-                <p class="field-hint">
-                  示例：<code>{{ defaultExtraText }}</code>；留空或 <code>{}</code> 表示不附加参数。
-                </p>
               </div>
             </div>
           </details>
@@ -268,12 +262,21 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import QxcIcon from './QxcIcon.vue'
 import { useAppStore } from '../../stores/app'
 import { api } from '../../api/client'
+import { sanitizeHttpUrl } from '../../utils/safeUrl'
 import ErrorNotice from './ErrorNotice.vue'
-import { DEFAULT_EXTRA_BODY_TEXT, formatExtraBody, parseExtraBody } from '../../utils/llmExtra'
+import WebSearchConfigBox from './WebSearchConfigBox.vue'
+import {
+  WEB_SEARCH_TEMPLATES,
+  formatExtraBody,
+  isKnownTemplateExtraBody,
+  matchPresetIdByUrl,
+  parseExtraBody,
+  recommendWebSearchTemplate,
+} from '../../utils/llmExtra'
 import {
   FALLBACK_LLM_PRESETS_RESPONSE,
   discoverProviderModels,
@@ -285,10 +288,17 @@ const emit = defineEmits(['model-changed'])
 
 const app = useAppStore()
 const presets = ref(FALLBACK_LLM_PRESETS_RESPONSE.presets)
+const webSearchTemplates = ref(WEB_SEARCH_TEMPLATES)
 const selectedId = ref(FALLBACK_LLM_PRESETS_RESPONSE.default_preset_id)
 const manualModel = ref(false)
 
-const llmMeta = ref({ has_key: false, api_key_masked: '', base_url: '' })
+const llmMeta = ref({
+  has_key: false,
+  api_key_masked: '',
+  base_url: '',
+  web_search_enabled: true,
+  extra_body: {},
+})
 const currentModel = ref('')
 
 const form = ref({
@@ -296,11 +306,9 @@ const form = ref({
   api_key: '',
   model: '',
   max_tokens: 16384,
-  web_search_enabled: false,
-  extra_body: DEFAULT_EXTRA_BODY_TEXT,
+  web_search_enabled: true,
+  extra_body: '{}',
 })
-
-const defaultExtraText = DEFAULT_EXTRA_BODY_TEXT.replace(/\s*\n\s*/g, '')
 const testing = ref(false)
 const testResult = ref(null)
 const saving = ref(false)
@@ -310,10 +318,16 @@ const discovering = ref(false)
 const syncHint = ref('')
 const liveModels = ref([])
 let discoverDebounce = 0
+let discoverSeq = 0
+let hydratingForm = false
 
 const selectedPreset = computed(() => {
   return presets.value.find((p) => p.id === selectedId.value) || presets.value[0]
 })
+
+/** 校验预设领 Key 外链仅允许 http/https 协议 */
+const safeKeyUrl = (raw) => sanitizeHttpUrl(raw)
+const selectedKeyUrl = computed(() => sanitizeHttpUrl(selectedPreset.value?.key_url))
 
 const displayModels = computed(() => mergePresetAndLiveModels(selectedPreset.value, liveModels.value))
 
@@ -330,12 +344,16 @@ const keyInputPlaceholder = computed(() => {
   return selectedPreset.value?.key_placeholder || '粘贴你的访问密钥'
 })
 
+/** 按当前所选预设与网关探测可用模型清单，带请求序号与目标比对防止慢请求串台或覆写用户模型 */
 async function runDiscover({ force = false, autoUpgradeModel = false } = {}) {
   const p = selectedPreset.value
   const baseUrl = form.value.base_url.trim()
   const key = form.value.api_key.trim()
   if (!baseUrl) return
   if (p?.requires_key !== false && !key && !sameBaseUrlAsSaved.value && !force) return
+  const reqSeq = ++discoverSeq
+  const reqPresetId = p?.id || ''
+  const reqBaseUrl = normalizeUrl(baseUrl)
   discovering.value = true
   try {
     const res = await discoverProviderModels({
@@ -344,14 +362,29 @@ async function runDiscover({ force = false, autoUpgradeModel = false } = {}) {
       preset_id: p?.id,
       force_refresh: force,
     })
+    if (reqSeq !== discoverSeq || selectedId.value !== reqPresetId || normalizeUrl(form.value.base_url) !== reqBaseUrl) {
+      return
+    }
     if (res?.ok && Array.isArray(res.models) && res.models.length > 0) {
       liveModels.value = res.models
-      if (p?.id !== 'custom') manualModel.value = false
-      if (autoUpgradeModel && res.recommended_model) {
-        const exists = res.models.some((m) => m.id === form.value.model)
-        if (!form.value.model || !exists) {
-          form.value.model = res.recommended_model
-        }
+      const curModel = form.value.model.trim()
+      const merged = mergePresetAndLiveModels(p, res.models)
+      const inList = merged.some((m) => m.id === curModel)
+      if (!curModel && res.recommended_model) {
+        form.value.model = res.recommended_model
+        manualModel.value = false
+      } else if (
+        autoUpgradeModel &&
+        reqPresetId !== 'custom' &&
+        res.recommended_model &&
+        p?.default_model &&
+        curModel === p.default_model &&
+        !inList
+      ) {
+        form.value.model = res.recommended_model
+        manualModel.value = false
+      } else {
+        manualModel.value = !merged.length || (Boolean(curModel) && !inList)
       }
       syncHint.value = res.source === 'cache'
         ? `已自动加载最近同步的 ${res.models.length} 个官方模型`
@@ -360,7 +393,9 @@ async function runDiscover({ force = false, autoUpgradeModel = false } = {}) {
       syncHint.value = res.reason
     }
   } finally {
-    discovering.value = false
+    if (reqSeq === discoverSeq) {
+      discovering.value = false
+    }
   }
 }
 
@@ -393,17 +428,29 @@ function openOnboarding() {
   window.dispatchEvent(new CustomEvent('qxc:open-llm-onboarding'))
 }
 
+/** 切换厂商预设卡片：取消未完成同步并回填目标厂商网关与模型；切回已保存自定义网关时自动恢复原地址与模型 */
 function selectPreset(presetId) {
   const p = presets.value.find((item) => item.id === presetId) || presets.value[0]
   if (!p) return
+  hydratingForm = true
+  discoverSeq += 1
+  discovering.value = false
+  clearTimeout(discoverDebounce)
   selectedId.value = p.id
   liveModels.value = []
+  const savedIsCustom = p.id === 'custom' && matchPresetId(llmMeta.value.base_url, 'deepseek') === 'custom' && Boolean(llmMeta.value.base_url)
   const merged = mergePresetAndLiveModels(p)
-  manualModel.value = p.id === 'custom' || !merged.length
-  form.value.base_url = p.base_url || ''
-  form.value.model = (p.cached_models?.[0]?.id) || p.default_model || (merged[0]?.id || '')
-  form.value.web_search_enabled = !!p.default_web_search
-  form.value.extra_body = formatExtraBody(p.default_extra_body ?? {})
+  form.value.base_url = savedIsCustom ? llmMeta.value.base_url : (p.base_url || '')
+  form.value.model = savedIsCustom
+    ? (currentModel.value || p.default_model || '')
+    : ((p.cached_models?.[0]?.id) || p.default_model || (merged[0]?.id || ''))
+  manualModel.value = !merged.length || (Boolean(form.value.model) && !merged.some((m) => m.id === form.value.model))
+  form.value.web_search_enabled = savedIsCustom
+    ? Boolean(llmMeta.value.web_search_enabled)
+    : !!p.default_web_search
+  form.value.extra_body = formatExtraBody(
+    savedIsCustom ? (llmMeta.value.extra_body ?? p.default_extra_body ?? {}) : (p.default_extra_body ?? {}),
+  )
   if (p.requires_key === false) {
     form.value.api_key = p.id || 'local'
   } else if (form.value.api_key === 'ollama' || form.value.api_key === 'local') {
@@ -412,16 +459,14 @@ function selectPreset(presetId) {
   testResult.value = null
   statusMsg.value = ''
   syncHint.value = p.cached_models?.length ? `已自动加载最近同步的 ${p.cached_models.length} 个官方模型` : ''
+  nextTick().then(() => { hydratingForm = false })
   if (p.requires_key === false || sameBaseUrlAsSaved.value || form.value.api_key.trim().length >= 12) {
-    runDiscover({ autoUpgradeModel: true })
+    runDiscover({ autoUpgradeModel: !savedIsCustom })
   }
 }
 
 function matchPresetId(baseUrl, defaultPresetId) {
-  const target = normalizeUrl(baseUrl)
-  if (!target) return defaultPresetId || 'deepseek'
-  const hit = presets.value.find((p) => p.id !== 'custom' && normalizeUrl(p.base_url) === target)
-  return hit ? hit.id : 'custom'
+  return matchPresetIdByUrl(presets.value, baseUrl, defaultPresetId)
 }
 
 async function testConnection() {
@@ -483,7 +528,14 @@ async function saveConfig() {
     }
     if (apiKey) body.api_key = apiKey
 
-    await api.put('/api/settings/llm', body)
+    const savedLlm = await api.put('/api/settings/llm', body)
+    llmMeta.value = {
+      has_key: !!savedLlm?.has_key,
+      api_key_masked: savedLlm?.api_key_masked || '',
+      base_url: savedLlm?.base_url || '',
+      web_search_enabled: !!savedLlm?.web_search_enabled,
+      extra_body: savedLlm?.extra_body ?? extra.value,
+    }
 
     const modelToSet = form.value.model.trim()
     if (modelToSet) {
@@ -493,6 +545,7 @@ async function saveConfig() {
     } else {
       emit('model-changed', '')
     }
+    window.dispatchEvent(new CustomEvent('qxc:llm-updated'))
 
     statusMsg.value = '✓ 配置已保存并立即生效！'
     setTimeout(() => {
@@ -507,16 +560,22 @@ async function saveConfig() {
 }
 
 async function loadCurrent() {
+  hydratingForm = true
+  discoverSeq += 1
+  discovering.value = false
   const [presetRes, wb, llm] = await Promise.all([
     fetchLlmPresets(),
     api.get('/api/settings/workbench').catch(() => null),
     api.get('/api/settings/llm').catch(() => null),
   ])
   presets.value = presetRes.presets
+  webSearchTemplates.value = presetRes.web_search_templates || WEB_SEARCH_TEMPLATES
   llmMeta.value = {
     has_key: !!llm?.has_key,
     api_key_masked: llm?.api_key_masked || '',
     base_url: llm?.base_url || '',
+    web_search_enabled: !!llm?.web_search_enabled,
+    extra_body: llm?.extra_body ?? {},
   }
 
   const matched = matchPresetId(llm?.base_url, presetRes.default_preset_id)
@@ -542,10 +601,30 @@ async function loadCurrent() {
   const inPresetList = merged.some((m) => m.id === form.value.model)
   manualModel.value = p?.id === 'custom' || !merged.length || (Boolean(form.value.model) && !inPresetList)
   syncHint.value = p?.cached_models?.length ? `已自动加载最近同步的 ${p.cached_models.length} 个官方模型` : ''
+  await nextTick()
+  hydratingForm = false
   if (p?.requires_key === false || sameBaseUrlAsSaved.value) {
     runDiscover()
   }
 }
+
+watch(
+  () => form.value.model,
+  (newModel, oldModel) => {
+    if (hydratingForm) return
+    const next = String(newModel || '').trim()
+    if (!next || next === String(oldModel || '').trim()) return
+    if (!isKnownTemplateExtraBody(form.value.extra_body, webSearchTemplates.value)) return
+    const rec = recommendWebSearchTemplate({
+      presetId: selectedId.value,
+      model: next,
+      templates: webSearchTemplates.value,
+    })
+    if (rec?.template) {
+      form.value.extra_body = formatExtraBody(rec.template.extra_body || {})
+    }
+  },
+)
 
 watch(
   () => form.value.api_key,
@@ -560,8 +639,17 @@ watch(
   },
 )
 
+function onKeyDown(e) {
+  if (e.key === 'Escape' && app.showModelSwitcher) close()
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onKeyDown)
+})
+
 onBeforeUnmount(() => {
   clearTimeout(discoverDebounce)
+  window.removeEventListener('keydown', onKeyDown)
 })
 
 watch(
@@ -699,6 +787,7 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 5px;
+  cursor: pointer;
   transition: all var(--qxc-motion);
 }
 
@@ -732,6 +821,70 @@ watch(
   font-size: 11.5px;
   color: var(--ink-2);
   line-height: 1.48;
+}
+
+.pc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.pc-key-link {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--pitch-700);
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(5, 150, 105, 0.22);
+  text-decoration: none;
+  transition: all var(--qxc-motion);
+}
+
+.pc-key-link:hover {
+  background: var(--pitch-600);
+  border-color: var(--pitch-600);
+  color: #ffffff;
+  text-decoration: none;
+}
+
+.pc-ws-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  color: var(--ink-2);
+}
+
+.pc-ws-pill.auto_param {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(5, 150, 105, 0.25);
+  color: var(--pitch-800);
+}
+
+.pc-ws-pill.bot_required,
+.pc-ws-pill.manual {
+  background: rgba(217, 119, 6, 0.1);
+  border-color: rgba(217, 119, 6, 0.28);
+  color: #92400e;
+}
+
+.pc-ws-pill.none {
+  background: rgba(225, 29, 72, 0.08);
+  border-color: rgba(225, 29, 72, 0.22);
+  color: var(--rose-600);
 }
 
 .guide-box {

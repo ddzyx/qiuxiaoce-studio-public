@@ -70,7 +70,7 @@
     <!-- ============ 报告模板 ============ -->
     <section v-if="subTab === 'report-prompts'" class="sec-body">
       <p class="tip">
-        对话页「分析报告」菜单的模板来源。内置预设与插件挂载模板只读，可「复制为自建」后自定义；自建模板保存或删除后立即同步对话菜单。
+        对话页「分析报告」菜单的模板来源。内置预设支持直接点击「编辑」进行本地覆盖修改并随时恢复默认，也可「复制为自建」；插件模板只读可复制为自建；变更立即同步对话菜单。
       </p>
       <div v-if="!reportTemplates.length && !loadError" class="qxc-card empty-state">
         <QxcIcon name="studio-file" mount="tinted" size="28" />
@@ -90,6 +90,7 @@
               <span v-if="t.source === 'user'" class="qxc-pill gold">用户自建</span>
               <span v-else-if="t.source === 'plugin'" class="qxc-pill blue">插件</span>
               <span v-else class="qxc-pill emerald">内置预设</span>
+              <span v-if="t.customized" class="qxc-pill gold">已自定义</span>
               <span v-if="t.plugin_id" class="qxc-pill blue">来源：{{ t.plugin_id }}</span>
               <span class="qxc-pill">{{ packKindLabel(t.pack_kind) }}</span>
               <span class="qxc-pill">{{ t.needs_pack ? '需数据包' : '免数据包' }}</span>
@@ -119,9 +120,29 @@
                 <span>删除</span>
               </button>
             </template>
-            <template v-else>
+            <template v-else-if="t.source === 'plugin'">
               <button class="qxc-btn qxc-btn-ghost qxc-btn-sm" type="button" @click="openReportTemplate(t)">
                 <span>查看</span>
+              </button>
+              <button
+                class="qxc-btn qxc-btn-sm"
+                type="button"
+                :disabled="app.readonly"
+                @click="cloneReportTemplate(t)"
+              >
+                <QxcIcon name="social-copy" size="13" />
+                <span>复制为自建</span>
+              </button>
+            </template>
+            <template v-else>
+              <button
+                class="qxc-btn qxc-btn-ghost qxc-btn-sm"
+                type="button"
+                :disabled="app.readonly"
+                @click="openReportTemplate(t)"
+              >
+                <QxcIcon name="studio-edit" size="13" />
+                <span>编辑</span>
               </button>
               <button
                 class="qxc-btn qxc-btn-sm"
@@ -141,7 +162,7 @@
     <!-- ============ 快捷 Prompt ============ -->
     <section v-else class="sec-body">
       <p class="tip">
-        内置快捷指令随版本维护（只读）；自建 Prompt 仅存在本机数据目录，点「使用」可直接预填到推演输入框。
+        内置快捷指令支持直接点击「编辑」做本地覆盖修改（不改原件，随时可恢复内置默认）；自建 Prompt 存在本机数据目录，点「使用」可直接预填到推演输入框。
       </p>
       <div v-if="!prompts.length && !loadError" class="qxc-card empty-state">
         <QxcIcon name="insight-spark" mount="tinted" size="28" />
@@ -156,6 +177,7 @@
               <b>{{ p.name }}</b>
               <span v-if="p.source === 'builtin'" class="qxc-pill emerald">内置</span>
               <span v-else class="qxc-pill gold">用户自建</span>
+              <span v-if="p.customized" class="qxc-pill gold">已自定义</span>
               <span class="p-time">更新于 {{ fmtTime(p.updated_at) }}</span>
             </div>
             <p class="p-content">{{ p.content || '暂无内容' }}</p>
@@ -165,26 +187,25 @@
               <QxcIcon name="studio-rocket" size="13" />
               <span>使用</span>
             </button>
-            <template v-if="p.source !== 'builtin'">
-              <button
-                class="qxc-btn qxc-btn-ghost qxc-btn-sm"
-                type="button"
-                :disabled="app.readonly"
-                @click="openPrompt(p)"
-              >
-                <QxcIcon name="studio-edit" size="13" />
-                <span>编辑</span>
-              </button>
-              <button
-                class="qxc-btn qxc-btn-danger qxc-btn-sm"
-                type="button"
-                :disabled="app.readonly"
-                @click="removePrompt(p)"
-              >
-                <QxcIcon name="studio-trash" size="13" />
-                <span>删除</span>
-              </button>
-            </template>
+            <button
+              class="qxc-btn qxc-btn-ghost qxc-btn-sm"
+              type="button"
+              :disabled="app.readonly"
+              @click="openPrompt(p)"
+            >
+              <QxcIcon name="studio-edit" size="13" />
+              <span>编辑</span>
+            </button>
+            <button
+              v-if="p.source !== 'builtin'"
+              class="qxc-btn qxc-btn-danger qxc-btn-sm"
+              type="button"
+              :disabled="app.readonly"
+              @click="removePrompt(p)"
+            >
+              <QxcIcon name="studio-trash" size="13" />
+              <span>删除</span>
+            </button>
           </div>
         </article>
       </div>
@@ -192,159 +213,238 @@
 
     <!-- Prompt 编辑弹窗 -->
     <div v-if="editingPrompt" class="qxc-modal-mask" @click.self="editingPrompt = null">
-      <div class="qxc-modal-card modal-md">
-        <div class="modal-head">
-          <div class="modal-title-row">
-            <QxcIcon name="insight-spark" mount="tinted" size="18" />
-            <h3>{{ editingPrompt.id ? '编辑 Prompt' : '新建 Prompt' }}</h3>
+      <div class="qxc-modal-card modal-editor modal-editor-md">
+        <div class="modal-head editor-head">
+          <div class="editor-head-meta">
+            <div class="editor-icon-badge">
+              <QxcIcon name="insight-spark" mount="tinted" size="18" />
+            </div>
+            <div class="editor-title-block">
+              <div class="editor-title-row">
+                <h3>
+                  {{ editingPrompt.is_builtin
+                    ? `编辑内置快捷指令：${editingPrompt.name || editingPrompt.key}`
+                    : (editingPrompt.id ? '编辑 Prompt' : '新建 Prompt') }}
+                </h3>
+                <span v-if="editingPrompt.is_builtin" class="qxc-pill emerald">内置预设</span>
+                <span v-else class="qxc-pill gold">用户自建</span>
+                <span v-if="editingPrompt.customized" class="qxc-pill gold">已自定义</span>
+              </div>
+              <p class="editor-sub">
+                {{ editingPrompt.is_builtin
+                  ? `指令键 ${editingPrompt.key} · 保存至用户本地覆盖层，随时可恢复内置默认`
+                  : '保存后立即可在推演工作区一键引用' }}
+              </p>
+            </div>
           </div>
           <button class="qxc-btn qxc-btn-ghost qxc-btn-sm" type="button" @click="editingPrompt = null">
             <QxcIcon name="studio-close" size="16" />
           </button>
         </div>
-        <div class="modal-body">
-          <label class="field">
-            <span class="lbl">名称</span>
-            <input v-model.trim="editingPrompt.name" class="qxc-input" placeholder="如：赛前速览" />
-          </label>
-          <label class="field">
-            <span class="lbl">Prompt 正文</span>
-            <textarea
-              v-model="editingPrompt.content"
-              class="qxc-textarea"
-              rows="8"
-              placeholder="推演时可直接引用的提示词"
-            ></textarea>
-          </label>
+        <div class="modal-body editor-body">
+          <div v-if="editingPrompt.loading" class="editor-loading">正在读取完整指令内容…</div>
+          <template v-else>
+            <div v-if="editingPrompt.is_builtin" class="override-banner">
+              <span>对内置快捷指令的修改仅写入本地覆盖配置，不改动只读内置库，可随时一键恢复默认。</span>
+            </div>
+            <label class="field">
+              <span class="lbl">名称</span>
+              <input v-model.trim="editingPrompt.name" class="qxc-input" placeholder="如：赛前速览" />
+            </label>
+            <div class="editor-codearea-wrap">
+              <div class="codearea-bar">
+                <span class="lbl">Prompt 提示词正文</span>
+                <span class="codearea-stats">{{ textStats(editingPrompt.content) }}</span>
+              </div>
+              <textarea
+                v-model="editingPrompt.content"
+                class="qxc-textarea editor-codearea"
+                rows="10"
+                placeholder="推演时可直接引用的提示词"
+              ></textarea>
+            </div>
+          </template>
           <ErrorNotice v-if="formError" compact :error="formErrorDetail || formError" title="操作未完成" />
         </div>
-        <div class="modal-foot">
-          <button class="qxc-btn qxc-btn-ghost" type="button" @click="editingPrompt = null">取消</button>
-          <button
-            class="qxc-btn qxc-btn-primary"
-            type="button"
-            :disabled="!editingPrompt.name || saving"
-            @click="savePrompt"
-          >
-            {{ saving ? '保存中…' : '保存' }}
-          </button>
+        <div class="modal-foot editor-foot">
+          <div class="editor-foot-left">
+            <button
+              v-if="editingPrompt.is_builtin && editingPrompt.customized"
+              class="qxc-btn qxc-btn-ghost"
+              type="button"
+              :disabled="saving || editingPrompt.loading || app.readonly"
+              @click="resetPromptOverride"
+            >
+              恢复内置默认
+            </button>
+          </div>
+          <div class="editor-foot-actions">
+            <button class="qxc-btn qxc-btn-ghost" type="button" @click="editingPrompt = null">取消</button>
+            <button
+              class="qxc-btn qxc-btn-primary"
+              type="button"
+              :disabled="!editingPrompt.name || !editingPrompt.content || saving || editingPrompt.loading || app.readonly"
+              @click="savePrompt"
+            >
+              {{ saving ? '保存中…' : '保存并生效' }}
+            </button>
+          </div>
         </div>
       </div>
     </div>
 
     <!-- 报告模板弹窗 -->
     <div v-if="reportForm" class="qxc-modal-mask" @click.self="reportForm = null">
-      <div class="qxc-modal-card modal-lg">
-        <div class="modal-head">
-          <div class="modal-title-row">
-            <QxcIcon name="studio-file" mount="tinted" size="18" />
-            <h3>
-              {{ reportForm.readonly
-                ? `查看报告模板：${reportForm.title || reportForm.key}`
-                : (reportForm.editing ? `编辑报告模板：${reportForm.key}` : '新建报告模板') }}
-            </h3>
+      <div class="qxc-modal-card modal-editor modal-editor-lg">
+        <div class="modal-head editor-head">
+          <div class="editor-head-meta">
+            <div class="editor-icon-badge">
+              <QxcIcon name="studio-file" mount="tinted" size="18" />
+            </div>
+            <div class="editor-title-block">
+              <div class="editor-title-row">
+                <h3>
+                  {{ reportForm.readonly
+                    ? `查看报告模板：${reportForm.title || reportForm.key}`
+                    : (reportForm.is_builtin
+                      ? `编辑内置模板：${reportForm.title || reportForm.key}`
+                      : (reportForm.editing ? `编辑报告模板：${reportForm.key}` : '新建报告模板')) }}
+                </h3>
+                <span v-if="reportForm.source === 'user'" class="qxc-pill gold">用户自建</span>
+                <span v-else-if="reportForm.source === 'plugin'" class="qxc-pill blue">插件</span>
+                <span v-else class="qxc-pill emerald">内置预设</span>
+                <span v-if="reportForm.customized" class="qxc-pill gold">已自定义</span>
+              </div>
+              <p class="editor-sub">
+                {{ reportForm.key ? `模板标识 ${reportForm.key}` : '新建报告模板' }}
+                <template v-if="reportForm.is_builtin"> · 修改写入本地覆盖层，直出报告立即生效</template>
+              </p>
+            </div>
           </div>
           <button class="qxc-btn qxc-btn-ghost qxc-btn-sm" type="button" @click="reportForm = null">
             <QxcIcon name="studio-close" size="16" />
           </button>
         </div>
-        <div class="modal-body">
-          <div v-if="reportForm.readonly" class="readonly-banner">
-            <span>
-              该模板为{{ reportForm.source === 'plugin' ? `插件${reportForm.plugin_id ? `（${reportForm.plugin_id}）` : ''}挂载` : '内置预设' }}模板，运行时只读。
-            </span>
-            <button v-if="!app.readonly" class="qxc-btn qxc-btn-sm" type="button" @click="cloneReportTemplate(reportForm)">
-              <QxcIcon name="social-copy" size="13" />
-              <span>复制为自建模板</span>
-            </button>
-          </div>
-          <div class="form-grid">
-            <label class="field">
-              <span class="lbl">模板标识 key（1-64 位小写字母、数字与连字符）</span>
-              <input
-                v-model.trim="reportForm.key"
-                class="qxc-input"
-                :disabled="reportForm.editing || reportForm.readonly"
-                placeholder="my-prematch"
-              />
-              <span v-if="!reportForm.editing && !reportForm.readonly && reportKeyHint" class="field-hint err">
-                {{ reportKeyHint }}
+        <div class="modal-body editor-body">
+          <div v-if="reportForm.loading" class="editor-loading">正在读取模板完整内容…</div>
+          <template v-else>
+            <div v-if="reportForm.readonly" class="readonly-banner">
+              <span>
+                该模板为插件{{ reportForm.plugin_id ? `（${reportForm.plugin_id}）` : '' }}挂载模板，运行时只读。
               </span>
-            </label>
+              <button v-if="!app.readonly" class="qxc-btn qxc-btn-sm" type="button" @click="cloneReportTemplate(reportForm)">
+                <QxcIcon name="social-copy" size="13" />
+                <span>复制为自建模板</span>
+              </button>
+            </div>
+            <div v-else-if="reportForm.is_builtin" class="override-banner">
+              <span>内置模板采用本地覆盖机制保存（user-assets/overrides），不改动只读安装包，支持随时恢复默认。</span>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span class="lbl">模板标识 key（1-64 位小写字母、数字与连字符）</span>
+                <input
+                  v-model.trim="reportForm.key"
+                  class="qxc-input"
+                  :disabled="reportForm.editing || reportForm.readonly || reportForm.is_builtin"
+                  placeholder="my-prematch"
+                />
+                <span v-if="!reportForm.editing && !reportForm.readonly && reportKeyHint" class="field-hint err">
+                  {{ reportKeyHint }}
+                </span>
+              </label>
+              <label class="field">
+                <span class="lbl">模板名称</span>
+                <input
+                  v-model.trim="reportForm.title"
+                  class="qxc-input"
+                  :disabled="reportForm.readonly"
+                  maxlength="60"
+                  placeholder="我的赛前重点分析"
+                />
+              </label>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span class="lbl">适用场景 / 视角分类</span>
+                <select
+                  v-model="reportForm.pack_kind"
+                  class="qxc-select"
+                  :disabled="reportForm.readonly"
+                  @change="onPackKindChange"
+                >
+                  <option value="prematch">赛前分析（prematch）</option>
+                  <option value="intel">伤停与临场（intel）</option>
+                  <option value="postmatch">赛后复盘（postmatch）</option>
+                  <option value="plain">通俗解读（plain）</option>
+                </select>
+              </label>
+              <label class="field check-field">
+                <span class="lbl">数据包要求</span>
+                <label class="check-row">
+                  <input v-model="reportForm.needs_pack" type="checkbox" :disabled="reportForm.readonly" />
+                  <span>生成前需要先挂载比赛数据包</span>
+                </label>
+              </label>
+            </div>
             <label class="field">
-              <span class="lbl">模板名称</span>
+              <span class="lbl">适用场景简述（选填，最多 200 字）</span>
               <input
-                v-model.trim="reportForm.title"
+                v-model.trim="reportForm.description"
                 class="qxc-input"
                 :disabled="reportForm.readonly"
-                maxlength="60"
-                placeholder="我的赛前重点分析"
+                maxlength="200"
+                placeholder="例如：侧重近 5 场预期进球与伤停对照的赛前报告"
               />
             </label>
-          </div>
-          <div class="form-grid">
-            <label class="field">
-              <span class="lbl">适用场景 / 视角分类</span>
-              <select
-                v-model="reportForm.pack_kind"
-                class="qxc-select"
+            <div class="editor-codearea-wrap">
+              <div class="codearea-bar">
+                <span class="lbl">Markdown 提示词正文（20-20000 字）</span>
+                <span class="codearea-stats">{{ textStats(reportForm.body) }}</span>
+              </div>
+              <textarea
+                v-model="reportForm.body"
+                class="qxc-textarea editor-codearea"
+                rows="12"
                 :disabled="reportForm.readonly"
-                @change="onPackKindChange"
-              >
-                <option value="prematch">赛前分析（prematch）</option>
-                <option value="intel">伤停与临场（intel）</option>
-                <option value="postmatch">赛后复盘（postmatch）</option>
-                <option value="plain">通俗解读（plain）</option>
-              </select>
-            </label>
-            <label class="field check-field">
-              <span class="lbl">数据包要求</span>
-              <label class="check-row">
-                <input v-model="reportForm.needs_pack" type="checkbox" :disabled="reportForm.readonly" />
-                <span>生成前需要先挂载比赛数据包</span>
-              </label>
-            </label>
-          </div>
-          <label class="field">
-            <span class="lbl">适用场景简述（选填，最多 200 字）</span>
-            <input
-              v-model.trim="reportForm.description"
-              class="qxc-input"
-              :disabled="reportForm.readonly"
-              maxlength="200"
-              placeholder="例如：侧重近 5 场预期进球与伤停对照的赛前报告"
-            />
-          </label>
-          <label class="field">
-            <span class="lbl">
-              Markdown 提示词正文（20-20000 字，当前 {{ (reportForm.body || '').trim().length }} 字）
-            </span>
-            <textarea
-              v-model="reportForm.body"
-              class="qxc-textarea"
-              rows="10"
-              :disabled="reportForm.readonly"
-              placeholder="请按以下结构输出本场比赛报告…"
-            ></textarea>
-          </label>
+                placeholder="请按以下结构输出本场比赛报告…"
+              ></textarea>
+            </div>
+          </template>
           <ErrorNotice v-if="formError" compact :error="formErrorDetail || formError" title="操作未完成" />
         </div>
-        <div class="modal-foot">
+        <div class="modal-foot editor-foot">
           <template v-if="reportForm.readonly">
-            <button v-if="!app.readonly" class="qxc-btn" type="button" @click="cloneReportTemplate(reportForm)">
-              <QxcIcon name="social-copy" size="14" />
-              <span>复制为自建模板</span>
-            </button>
-            <button class="qxc-btn qxc-btn-ghost" type="button" @click="reportForm = null">关闭</button>
+            <div class="editor-foot-left"></div>
+            <div class="editor-foot-actions">
+              <button v-if="!app.readonly" class="qxc-btn" type="button" @click="cloneReportTemplate(reportForm)">
+                <QxcIcon name="social-copy" size="14" />
+                <span>复制为自建模板</span>
+              </button>
+              <button class="qxc-btn qxc-btn-ghost" type="button" @click="reportForm = null">关闭</button>
+            </div>
           </template>
           <template v-else>
-            <button class="qxc-btn qxc-btn-ghost" type="button" @click="reportForm = null">取消</button>
-            <button
-              class="qxc-btn qxc-btn-primary"
-              type="button"
-              :disabled="saving || app.readonly"
-              @click="saveReportTemplate"
-            >{{ saving ? '保存中…' : '保存' }}</button>
+            <div class="editor-foot-left">
+              <button
+                v-if="reportForm.is_builtin && reportForm.customized"
+                class="qxc-btn qxc-btn-ghost"
+                type="button"
+                :disabled="saving || reportForm.loading || app.readonly"
+                @click="resetReportTemplateOverride"
+              >
+                恢复内置默认
+              </button>
+            </div>
+            <div class="editor-foot-actions">
+              <button class="qxc-btn qxc-btn-ghost" type="button" @click="reportForm = null">取消</button>
+              <button
+                class="qxc-btn qxc-btn-primary"
+                type="button"
+                :disabled="saving || reportForm.loading || app.readonly"
+                @click="saveReportTemplate"
+              >{{ saving ? '保存中…' : '保存并生效' }}</button>
+            </div>
           </template>
         </div>
       </div>
@@ -461,21 +561,50 @@ const reportKeyHint = computed(() => {
   return ''
 })
 
-function openReportTemplate(tpl) {
+function textStats(text) {
+  const s = String(text || '')
+  const lines = s ? s.split(/\r?\n/).length : 0
+  return `${s.trim().length} 字 · ${lines} 行`
+}
+
+async function openReportTemplate(tpl) {
   formError.value = ''
   formErrorDetail.value = null
   if (!tpl) {
     reportForm.value = {
-      editing: false, readonly: false, source: 'user', plugin_id: '',
-      key: '', title: '', pack_kind: 'prematch', needs_pack: true, description: '', body: '',
+      editing: false, readonly: false, is_builtin: false, customized: false, loading: false,
+      source: 'user', plugin_id: '', key: '', title: '', pack_kind: 'prematch', needs_pack: true,
+      description: '', body: '',
     }
     return
   }
-  const readonly = Boolean(tpl.readonly || !tpl.editable || tpl.source !== 'user')
+  const source = tpl.source || 'builtin'
+  if (source === 'plugin') {
+    reportForm.value = {
+      editing: true,
+      readonly: true,
+      is_builtin: false,
+      customized: false,
+      loading: false,
+      source: 'plugin',
+      plugin_id: tpl.plugin_id || '',
+      key: tpl.key || '',
+      title: tpl.title || tpl.key || '',
+      pack_kind: PACK_KIND_LABELS[tpl.pack_kind] ? tpl.pack_kind : 'prematch',
+      needs_pack: tpl.needs_pack !== undefined ? Boolean(tpl.needs_pack) : true,
+      description: tpl.description || '',
+      body: tpl.body || '',
+    }
+    return
+  }
+  const isBuiltin = source === 'builtin'
   reportForm.value = {
     editing: true,
-    readonly,
-    source: tpl.source || 'builtin',
+    readonly: isBuiltin ? false : Boolean(tpl.readonly || !tpl.editable),
+    is_builtin: isBuiltin,
+    customized: Boolean(tpl.customized),
+    loading: isBuiltin,
+    source,
     plugin_id: tpl.plugin_id || '',
     key: tpl.key || '',
     title: tpl.title || tpl.key || '',
@@ -483,6 +612,26 @@ function openReportTemplate(tpl) {
     needs_pack: tpl.needs_pack !== undefined ? Boolean(tpl.needs_pack) : true,
     description: tpl.description || '',
     body: tpl.body || '',
+  }
+  if (!isBuiltin) return
+  try {
+    const detail = await api.get(`/api/workshop/overrides/detail?kind=report_template&key=${encodeURIComponent(tpl.key)}`)
+    if (!reportForm.value || reportForm.value.key !== tpl.key) return
+    reportForm.value = {
+      ...reportForm.value,
+      loading: false,
+      customized: Boolean(detail?.customized),
+      title: detail?.title ?? reportForm.value.title,
+      pack_kind: PACK_KIND_LABELS[detail?.pack_kind] ? detail.pack_kind : reportForm.value.pack_kind,
+      needs_pack: detail?.needs_pack !== undefined ? Boolean(detail.needs_pack) : reportForm.value.needs_pack,
+      description: detail?.description ?? reportForm.value.description,
+      body: detail?.body ?? reportForm.value.body,
+    }
+  } catch (e) {
+    if (!reportForm.value || reportForm.value.key !== tpl.key) return
+    reportForm.value.loading = false
+    formError.value = e?.msg || '读取报告模板详情失败'
+    formErrorDetail.value = e?.type ? e : null
   }
 }
 
@@ -494,6 +643,9 @@ function cloneReportTemplate(tpl) {
   reportForm.value = {
     editing: false,
     readonly: false,
+    is_builtin: false,
+    customized: false,
+    loading: false,
     source: 'user',
     plugin_id: '',
     key: `${baseKey}-custom`.slice(0, 64),
@@ -534,17 +686,55 @@ async function saveReportTemplate() {
   }
   saving.value = true
   try {
-    await api.put(`/api/report/templates/${encodeURIComponent(key)}`, {
-      title,
-      description: (f.description || '').trim(),
-      needs_pack: Boolean(f.needs_pack),
-      pack_kind: f.pack_kind || 'prematch',
-      body,
-    })
+    if (f.is_builtin) {
+      await api.put('/api/workshop/overrides', {
+        kind: 'report_template',
+        key,
+        title,
+        description: (f.description || '').trim(),
+        needs_pack: Boolean(f.needs_pack),
+        pack_kind: f.pack_kind || 'prematch',
+        body,
+      })
+    } else {
+      await api.put(`/api/report/templates/${encodeURIComponent(key)}`, {
+        title,
+        description: (f.description || '').trim(),
+        needs_pack: Boolean(f.needs_pack),
+        pack_kind: f.pack_kind || 'prematch',
+        body,
+      })
+    }
     reportForm.value = null
     await loadReportTemplates(true)
   } catch (e) {
     formError.value = e?.msg || '保存报告模板失败'
+    formErrorDetail.value = e?.type ? e : null
+  } finally {
+    saving.value = false
+  }
+}
+
+async function resetReportTemplateOverride() {
+  const f = reportForm.value
+  if (!f || !f.is_builtin || app.readonly) return
+  saving.value = true
+  formError.value = ''
+  formErrorDetail.value = null
+  try {
+    const res = await api.del(`/api/workshop/overrides?kind=report_template&key=${encodeURIComponent(f.key)}`)
+    reportForm.value = {
+      ...f,
+      customized: false,
+      title: res?.title ?? f.title,
+      pack_kind: PACK_KIND_LABELS[res?.pack_kind] ? res.pack_kind : f.pack_kind,
+      needs_pack: res?.needs_pack !== undefined ? Boolean(res.needs_pack) : f.needs_pack,
+      description: res?.description ?? f.description,
+      body: res?.body ?? f.body,
+    }
+    await loadReportTemplates(true)
+  } catch (e) {
+    formError.value = e?.msg || '恢复内置默认失败'
     formErrorDetail.value = e?.type ? e : null
   } finally {
     saving.value = false
@@ -577,33 +767,105 @@ async function confirmRemoveReportTemplate() {
 }
 
 // ---- 快捷 Prompt ----
-function openPrompt(p) {
+async function openPrompt(p) {
   formError.value = ''
   formErrorDetail.value = null
-  editingPrompt.value = p ? { id: p.id, name: p.name, content: p.content } : { id: null, name: '', content: '' }
+  if (!p) {
+    editingPrompt.value = {
+      id: null,
+      key: '',
+      is_builtin: false,
+      customized: false,
+      loading: false,
+      name: '',
+      content: '',
+    }
+    return
+  }
+  const isBuiltin = p.source === 'builtin' && Boolean(p.builtin_key)
+  const key = p.builtin_key || String(p.id || '')
+  editingPrompt.value = {
+    id: p.id,
+    key,
+    is_builtin: isBuiltin,
+    customized: Boolean(p.customized),
+    loading: isBuiltin,
+    name: p.name || '',
+    content: p.content || '',
+  }
+  if (!isBuiltin) return
+  try {
+    const detail = await api.get(`/api/workshop/overrides/detail?kind=prompt&key=${encodeURIComponent(key)}`)
+    if (!editingPrompt.value || editingPrompt.value.key !== key) return
+    editingPrompt.value = {
+      ...editingPrompt.value,
+      loading: false,
+      customized: Boolean(detail?.customized),
+      name: detail?.name ?? editingPrompt.value.name,
+      content: detail?.content ?? editingPrompt.value.content,
+    }
+  } catch (err) {
+    if (!editingPrompt.value || editingPrompt.value.key !== key) return
+    editingPrompt.value.loading = false
+    formError.value = err?.msg || '读取快捷指令详情失败'
+    formErrorDetail.value = err?.type ? err : null
+  }
 }
 
 async function usePrompt(p) {
   chat.setDraft((p.content || '').trim())
   await router.push('/chat')
-  if (!chat.currentId) await chat.createSession()
+  if (!chat.currentId) await chat.createSession({ mode: 'agent' })
 }
 
 async function savePrompt() {
   const e = editingPrompt.value
-  if (!e) return
+  if (!e || app.readonly) return
   saving.value = true
   formError.value = ''
   formErrorDetail.value = null
-  const body = { name: e.name, content: e.content }
   try {
-    if (e.id) await api.put(`/api/workshop/prompts/${e.id}`, body)
-    else await api.post('/api/workshop/prompts', body)
+    if (e.is_builtin) {
+      await api.put('/api/workshop/overrides', {
+        kind: 'prompt',
+        key: e.key,
+        name: e.name,
+        content: e.content,
+      })
+    } else {
+      const body = { name: e.name, content: e.content }
+      if (e.id) await api.put(`/api/workshop/prompts/${e.id}`, body)
+      else await api.post('/api/workshop/prompts', body)
+    }
     editingPrompt.value = null
     const rows = await api.get('/api/workshop/prompts')
     prompts.value = Array.isArray(rows) ? rows : []
   } catch (err) {
     formError.value = err?.msg || '保存 Prompt 失败'
+    formErrorDetail.value = err?.type ? err : null
+  } finally {
+    saving.value = false
+  }
+}
+
+async function resetPromptOverride() {
+  const e = editingPrompt.value
+  if (!e || !e.is_builtin || app.readonly) return
+  saving.value = true
+  formError.value = ''
+  formErrorDetail.value = null
+  try {
+    const res = await api.del(`/api/workshop/overrides?kind=prompt&key=${encodeURIComponent(e.key)}`)
+    editingPrompt.value = {
+      ...e,
+      customized: false,
+      name: res?.name ?? e.name,
+      content: res?.content ?? e.content,
+    }
+    const rows = await api.get('/api/workshop/prompts')
+    prompts.value = Array.isArray(rows) ? rows : []
+  } catch (err) {
+    formError.value = err?.msg || '恢复内置默认失败'
     formErrorDetail.value = err?.type ? err : null
   } finally {
     saving.value = false
@@ -733,10 +995,17 @@ onMounted(() => {
   border-top: 1px dashed var(--hairline);
 }
 
-/* 弹窗内部布局 */
+/* 弹窗内部布局与高颜值编辑器 */
 .modal-sm { max-width: 460px; }
 .modal-md { max-width: 560px; }
 .modal-lg { max-width: 700px; }
+.modal-editor {
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgba(15, 23, 42, 0.2);
+}
+.modal-editor-md { max-width: 720px; }
+.modal-editor-lg { max-width: 840px; }
 .modal-head {
   display: flex;
   align-items: center;
@@ -744,6 +1013,45 @@ onMounted(() => {
   gap: 12px;
   padding: 16px 20px;
   border-bottom: 1px solid var(--hairline);
+}
+.editor-head {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.08) 0%, rgba(59, 130, 246, 0.05) 100%);
+  padding: 16px 22px;
+}
+.editor-head-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.editor-icon-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--surface, #fff);
+  border: 1px solid rgba(16, 185, 129, 0.22);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 2px 8px rgba(16, 185, 129, 0.08);
+}
+.editor-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.editor-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.editor-sub {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-3);
 }
 .modal-title-row {
   display: flex;
@@ -764,6 +1072,54 @@ onMounted(() => {
   flex-direction: column;
   gap: 14px;
 }
+.editor-body {
+  padding: 18px 22px;
+}
+.editor-loading {
+  padding: 36px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+.override-banner {
+  padding: 10px 14px;
+  border-radius: var(--r-md);
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(16, 185, 129, 0.22);
+  color: var(--emerald-700, #047857);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.editor-codearea-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.codearea-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.codearea-stats {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.editor-codearea {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.65;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface-tint);
+  border: 1px solid var(--hairline);
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.editor-codearea:focus {
+  background: var(--surface, #fff);
+  border-color: var(--emerald-500, #10b981);
+}
 .modal-foot {
   display: flex;
   justify-content: flex-end;
@@ -771,6 +1127,17 @@ onMounted(() => {
   padding: 14px 20px;
   background: var(--surface-tint);
   border-top: 1px solid var(--hairline);
+}
+.editor-foot {
+  justify-content: space-between;
+  align-items: center;
+  padding: 14px 22px;
+}
+.editor-foot-left,
+.editor-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .field {

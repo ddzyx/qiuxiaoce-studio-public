@@ -220,16 +220,6 @@
       "ai_note": "登录与云同步里展示的设备名，留空用主机名。"
     },
     {
-      "key": "QXC_LEDGER_EXTRA_GLOBS",
-      "class": "A",
-      "secret": false,
-      "readers": [
-        "ledger/sync.py"
-      ],
-      "example": "/path/to/sessions/*/*/session.v4.jsonl.zstd",
-      "ai_note": "冒号分隔的 glob，向用量账本追加额外的会话日志来源。不设置时只统计本工作台自己的会话。"
-    },
-    {
       "key": "QXC_SETTLE_INTERVAL_MINUTES",
       "class": "A",
       "secret": false,
@@ -330,6 +320,25 @@
         "engine-assets/plugins/builtin-demo/mcp/server.py"
       ],
       "ai_note": "内置资产根目录，默认仓库内 engine-assets/。测试必须指向临时副本，否则会改写真实内置资产。只能由真实环境变量设置。"
+    },
+    {
+      "key": "QXC_FORCE_FULL_DEPS",
+      "class": "ENV",
+      "secret": false,
+      "readers": [
+        "scripts/launcher_check.py"
+      ],
+      "ai_note": "设为 1/true/yes 时，启动与更新脚本（start.sh/update.sh/start.bat/update.bat）忽略已降级的纯 Python 轻量模式标记，强制尝试安装完整版 server/requirements.txt。默认留空，只能由进程环境变量设置。"
+    },
+    {
+      "key": "QXC_LEDGER_EXTRA_GLOBS",
+      "class": "ENV",
+      "secret": false,
+      "description": "用量账本额外会话日志扫描路径通配符（冒号分隔）",
+      "readers": [
+        "ledger/sync.py"
+      ],
+      "ai_note": "冒号分隔的会话日志 glob 通配符，向用量账本追加额外的会话日志来源（扫描时自动跳过符号链接与非普通文件）。只能由进程真实环境变量设置，写进 .env 不会随 ledger/sync.py 独立进程自动生效；未设置时只统计本工作台自身的会话。"
     },
     {
       "key": "QXC_AUTH_TOKENS",

@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 HELPER = SCRIPTS / "launcher_check.py"
 BUILDER = SCRIPTS / "build_release_zip.py"
-EXPECTED_VERSION = "1.0.0"
+EXPECTED_VERSION = "1.0.1"
 
 # 发行包里绝不允许出现的路径（凭据、运行数据、私有资料、依赖与构建杂物）
 FORBIDDEN_DIRS = {"data", "local", "docs", ".dsh", ".zcode", ".agents", ".git", "node_modules",
@@ -163,22 +163,64 @@ def test_helper_commands():
         log_file = Path(log.stdout.strip())
         assert log_file.parent.is_dir(), "log-path 应创建 logs 目录"
         assert re.fullmatch(r"server-\d{8}\.log", log_file.name), log_file.name
-    print("launcher_check.py：端口探测 / 依赖指纹 / 日志路径 通过")
+    with tempfile.TemporaryDirectory(prefix="qxc-reqplan-") as td:
+        hfile = Path(td) / ".qxc-req-hash"
+        plan1 = subprocess.run(
+            [python, str(HELPER), "req-plan", "--root", str(ROOT), "--hash-file", str(hfile), "--json"],
+            capture_output=True, text=True,
+        )
+        assert plan1.returncode == 0, plan1.stderr
+        import json as _json
+        p1 = _json.loads(plan1.stdout)
+        assert p1["req_key"].startswith(p1["req_name"] + ":") and p1["up_to_date"] is False, p1
+
+        # 模拟降级为轻量模式写入标准指纹后，再次运行 start/update 的 req-plan 必须保持 core 且 up_to_date=True
+        if p1["fallback_key"]:
+            hfile.write_text(p1["fallback_key"] + "\n", encoding="utf-8")
+            plan2 = subprocess.run(
+                [python, str(HELPER), "req-plan", "--root", str(ROOT), "--hash-file", str(hfile), "--json"],
+                capture_output=True, text=True,
+            )
+            assert plan2.returncode == 0, plan2.stderr
+            p2 = _json.loads(plan2.stdout)
+            assert p2["mode"] == "core" and p2["reason"] == "keep_downgraded_core" and p2["up_to_date"] is True, p2
+    print("launcher_check.py：端口探测 / 依赖指纹 / req-plan 降级保持 / 日志路径 通过")
 
 
 def test_build_release_zip():
-    """在临时目录对当前 HEAD 打包：含 VERSION 与页面、无禁止路径、sha256 一致。"""
+    """在临时目录对当前 HEAD 打包：校验防混版门禁、ref 版本一致性、无禁止路径与 sha256。"""
     python = sys.executable
+    # 获取 HEAD 真实版本号，绝不允许把工作树版本贴到旧 ref 源码上
+    head_ver_res = subprocess.run(
+        ["git", "show", "HEAD:VERSION"], cwd=str(ROOT), capture_output=True, text=True,
+    )
+    assert head_ver_res.returncode == 0, head_ver_res.stderr
+    head_version = head_ver_res.stdout.strip()
+
+    dirty_res = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=no"], cwd=str(ROOT), capture_output=True, text=True,
+    )
     with tempfile.TemporaryDirectory(prefix="qxc-release-test-") as out_dir:
+        # 1. 若工作树存在未提交改动，严格模式（不带 --allow-worktree）必须直接阻断防止混版
+        if dirty_res.stdout.strip():
+            strict = subprocess.run(
+                [python, str(BUILDER), "--ref", "HEAD", "--dist", "web/dist", "--out-dir", out_dir],
+                capture_output=True, text=True,
+            )
+            assert strict.returncode != 0, "工作树有未提交改动时严格模式应拒绝打包，却意外通过"
+
+        # 2. 本地测试加 --allow-worktree --dist web/dist 时，产出包版本号仍必须严格等于 HEAD:VERSION
         result = subprocess.run(
-            [python, str(BUILDER), "--ref", "HEAD", "--out-dir", out_dir, "--allow-worktree"],
+            [python, str(BUILDER), "--ref", "HEAD", "--dist", "web/dist", "--out-dir", out_dir, "--allow-worktree"],
             capture_output=True, text=True,
         )
         assert result.returncode == 0, f"发行包构建失败：\n{result.stdout}\n{result.stderr}"
         zips = list(Path(out_dir).glob("qiuxiaoce-studio-*.zip"))
         assert len(zips) == 1, f"应产出一个 zip，实际 {len(zips)}"
         zip_path = zips[0]
-        assert zip_path.name == f"qiuxiaoce-studio-{EXPECTED_VERSION}.zip", zip_path.name
+        assert zip_path.name == f"qiuxiaoce-studio-{head_version}.zip", (
+            f"发行包名必须与 ref 版本一致（期望 {head_version}，实际 {zip_path.name}）"
+        )
 
         checksum = zip_path.with_suffix(".zip.sha256")
         assert checksum.is_file(), "缺少 .sha256 校验文件"
@@ -190,7 +232,7 @@ def test_build_release_zip():
         with zipfile.ZipFile(zip_path) as zf:
             names = zf.namelist()
             assert "VERSION" in names, "发行包根层缺少 VERSION"
-            assert zf.read("VERSION").decode("utf-8").strip() == EXPECTED_VERSION
+            assert zf.read("VERSION").decode("utf-8").strip() == head_version
             assert "web/dist/index.html" in names, "发行包缺少已构建页面"
             for required in ("start.sh", "start.bat", "update.sh", "update.bat"):
                 assert required in names, f"发行包缺少 {required}"

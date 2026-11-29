@@ -4,7 +4,7 @@
   "name": "内置演示数据源",
   "version": "0.1.0",
   "author": {"name": "球小策 Studio", "account_id": null},
-  "description": "L2 数据源插件（随发行版预装）：读演示数据包 football_demo.db 的 2020/21～2025/26 赛季（比赛日期 2020-08～2026-05），只读、不联网、不计费。",
+  "description": "L2 数据源插件（随发行版预装）：读取内置 100% 虚构赛事演示数据包（2 个虚构联赛、16 支球队、64 场完整赛程/交锋/伤停/阵容/市场参考值与自定义指标），只读离线运行、零点数消耗。",
   "license": {"type": "free", "spdx": "MIT", "price": null},
   "studio": {"min": "0.2.0", "max": null},
   "components": {
@@ -20,6 +20,6 @@
     "network_hosts": [],
     "filesystem": "plugin_dir",
     "secrets": [],
-    "notes": "只读随包分发的演示数据包（engine-assets/data-pack/football_demo.db），不联网、不写文件；不含当前赛季、伤停快照与内部高阶指标。"
+    "notes": "只读随包分发的内置 100% 虚构赛事演示数据包（engine-assets/data-pack/football_demo.db，含 2 个虚构联赛、16 支球队、64 场完整赛程/交锋/伤停/阵容/市场参考值与自定义指标），只读离线运行、不联网、不写文件、零点数消耗。"
   }
 }

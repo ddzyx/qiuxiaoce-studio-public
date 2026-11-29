@@ -6,6 +6,7 @@
  */
 import { defineStore } from 'pinia'
 import { api } from '../api/client'
+import { sanitizeAuthRedirectUrl } from '../utils/safeUrl'
 
 const API = '/api/auth'
 const POLL_INTERVAL = 1000
@@ -58,7 +59,16 @@ export const useAuthStore = defineStore('auth', {
       this.errorDetail = null
       try {
         const { authorize_url } = await api.post(`${API}/login`)
-        window.open(authorize_url, '_blank', 'noopener')
+        const safeUrl = sanitizeAuthRedirectUrl(authorize_url)
+        if (!safeUrl) {
+          this.error = '授权地址协议不受信任，已阻止打开'
+          this.errorDetail = {
+            msg: '授权地址协议不受信任，已阻止打开',
+            fix: '仅允许打开 https:// 或本机回环 http://127.0.0.1 / http://localhost 授权地址，请检查服务端配置。',
+          }
+          return
+        }
+        window.open(safeUrl, '_blank', 'noopener,noreferrer')
       } catch (e) {
         this.error = e?.msg || '登录发起失败，请检查后端服务'
         this.errorDetail = e?.type ? e : null

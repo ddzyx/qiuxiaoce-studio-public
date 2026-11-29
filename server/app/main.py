@@ -24,12 +24,13 @@ qxc_credentials.load_into_environ()
 
 from .contract import QxcError, QxcRoute, handlers as contract_handlers
 from .contract.handlers import error_response
-from .config import DOMAIN_DB_PATH, PORT
+from .config import DOMAIN_DB_PATH, PORT, STUDIO_ROOT, WEB_DIST_DIR
 from .db import init_db
 from .engine.dsh_runner import DshEngineAdapter
 from .engine.ops_dsh_runner import OpsDshAdapter
+from .engine.dev_dsh_runner import DevDshAdapter
 from .plugins import backend_host
-from .routers import auth, creator, data, local_import, materials, ops, plugin_host, plugins, report, review, sessions, settings, sync, system, update, workshop
+from .routers import auth, creator, data, dev, local_import, materials, ops, plugin_host, plugins, report, review, sessions, settings, sync, system, update, workshop
 from .services import remote_config_service, scheduler_service, settings_service, sync_scheduler, update_service
 from .services.builtin_prompts import seed_builtin_prompts
 from .services.material_service import rebuild_material_index
@@ -39,8 +40,14 @@ logger = logging.getLogger("qxc.startup")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """应用生命周期：启动时初始化领域库与引擎适配器；关闭时释放引擎子进程。"""
+    """应用生命周期：启动时初始化领域库、标准足球库与引擎适配器；关闭时释放引擎子进程。"""
     init_db()
+    try:
+        import qxc_football_store
+
+        qxc_football_store.init_football_db()
+    except Exception:  # noqa: BLE001
+        logger.exception("标准足球库初始化失败（不阻塞启动）")
     # 用户自建资产落数据根：旧布局（engine-assets 内带 .qxc-user 的目录）启动即一次性迁移
     from .services import workshop_service
 
@@ -83,6 +90,14 @@ async def lifespan(app: FastAPI):
     except Exception:  # noqa: BLE001
         logger.exception("AI 管家适配器初始化失败（降级为仅应急救援页可用）")
         app.state.ops_engine = None
+    # 二次开发工作台独立适配器（cwd=STUDIO_ROOT，不挂 mcp-football）
+    try:
+        app.state.dev_engine = DevDshAdapter(
+            options_provider=lambda: {"model": settings_service.effective_model()},
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("二开工作台适配器初始化失败（不影响主工作台使用）")
+        app.state.dev_engine = None
     # 轻量定时调度中心（默认开自动结算 + 0 Token 多维回测；可选滚动备份与错单 LLM 提炼）
     scheduler_service.start()
     # 云同步定时自动上传（默认关闭；用户显式设定间隔后才启用）
@@ -99,6 +114,8 @@ async def lifespan(app: FastAPI):
     await update_service.stop()
     await sync_scheduler.stop()
     await scheduler_service.stop()
+    if getattr(app.state, "dev_engine", None) is not None:
+        await app.state.dev_engine.close()
     if getattr(app.state, "ops_engine", None) is not None:
         await app.state.ops_engine.close()
     if app.state.engine is not None:
@@ -107,20 +124,29 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="球小策 AI 工作台",
-    version="1.0.0",
+    version=update_service.current_version(),
     lifespan=lifespan,
 )
 
-# 本地开发：前端 Vite dev server 跨域调用。
-# 同时作为写操作来源校验的白名单（见下方 guard_local_origin）——两处必须一致，
+def _build_allowed_origins(web_dist_dir: Path, port: int) -> list[str]:
+    """按运行模式组装允许的 Origin 白名单。
+
+    - 始终放行本机单端口同源（8620 以及自定义 QXC_PORT 端口）；
+    - 仅在开发期（web/dist/index.html 不存在，未启用单端口静态托管）放行 Vite 5173；
+      生产单端口静态托管模式下不再放行 5173，缩小跨域攻击面。
+    """
+    origins: list[str] = []
+    if not (web_dist_dir / "index.html").is_file():
+        origins += ["http://localhost:5173", "http://127.0.0.1:5173"]
+    origins += ["http://localhost:8620", "http://127.0.0.1:8620"]
+    if port != 8620:
+        origins += [f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
+    return origins
+
+
+# 同时作为 CORS 与写操作来源校验的白名单（见下方 guard_local_origin）——两处必须一致，
 # 否则要么前端被 CORS 拒、要么来源校验形同虚设。
-ALLOWED_ORIGINS = [
-    "http://localhost:5173", "http://127.0.0.1:5173",  # Vite dev server（开发期）
-    "http://localhost:8620", "http://127.0.0.1:8620",  # 单端口静态托管（回环直连）
-]
-# 用 QXC_PORT 换了端口时（多实例、端口被占），本机页面的同源写请求同样放行
-if PORT != 8620:
-    ALLOWED_ORIGINS += [f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"]
+ALLOWED_ORIGINS = _build_allowed_origins(WEB_DIST_DIR, PORT)
 # Host 白名单：本服务只监听回环，但 Host 头由请求方提供。校验 Host 堵住 DNS 重绑定路径。
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
 app.add_middleware(
@@ -147,14 +173,56 @@ def _host_allowed(host_header: str) -> bool:
         return False
 
 
+def _extract_http_origin(raw_url: str) -> str | None:
+    """从 HTTP(S) URL（如 Referer）安全提取规范 Origin 字符串；格式异常或含凭据段时返回 None。"""
+    text = (raw_url or "").strip()
+    if not text or any(c.isspace() for c in text):
+        return None
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port is None or (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        return f"{scheme}://{host_fmt}"
+    return f"{scheme}://{host_fmt}:{port}"
+
+
 async def guard_local_origin(request, call_next):
-    """Host 对所有响应生效；本机非只读请求的 Origin 若存在必须落在白名单内。"""
+    """Host 对所有响应生效；拦截跨站 /api/* 与 /plugins/* 请求，并对写请求校验 Origin 与 Referer。"""
     if not _host_allowed(request.headers.get("host", "")):
         return error_response(QxcError("HOST_FORBIDDEN"))
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
-        origin = request.headers.get("origin")
-        if origin and origin not in ALLOWED_ORIGINS:
+    path = request.url.path
+    fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    is_protected_scope = (
+        path == "/api"
+        or path.startswith("/api/")
+        or path == "/plugins"
+        or path.startswith("/plugins/")
+    )
+    if is_protected_scope and path not in ("/api/health", "/api/auth/callback"):
+        if fetch_site == "cross-site":
             return error_response(QxcError("ORIGIN_FORBIDDEN"))
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if fetch_site == "cross-site":
+            return error_response(QxcError("ORIGIN_FORBIDDEN"))
+        origin = (request.headers.get("origin") or "").strip()
+        if origin:
+            if origin not in ALLOWED_ORIGINS:
+                return error_response(QxcError("ORIGIN_FORBIDDEN"))
+        else:
+            referer = (request.headers.get("referer") or "").strip()
+            if referer:
+                ref_origin = _extract_http_origin(referer)
+                if not ref_origin or ref_origin not in ALLOWED_ORIGINS:
+                    return error_response(QxcError("ORIGIN_FORBIDDEN"))
     return await call_next(request)
 
 
@@ -183,6 +251,7 @@ app.include_router(sync.router)
 app.include_router(system.router)
 app.include_router(update.router)
 app.include_router(ops.router)
+app.include_router(dev.router)
 
 
 @_main_router.get("/api/health")
@@ -233,10 +302,13 @@ app.include_router(_main_router)
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 
-from .config import WEB_DIST_DIR  # noqa: E402
-
 # 插件前端产物：/plugins/<id>/ui/<path>（必须在下方 SPA 兜底路由之前注册，否则被 index.html 吃掉）
 backend_host.register_ui_static(app)
+
+# 公开文档配图只读静态目录：供前端离线指南抽屉安全渲染 README.md 等文档内的配图
+_doc_images_dir = STUDIO_ROOT / "ai-docs" / "images"
+if _doc_images_dir.is_dir():
+    app.mount("/doc-assets/images", StaticFiles(directory=_doc_images_dir), name="doc-assets-images")
 
 
 def _mount_web_dist() -> None:

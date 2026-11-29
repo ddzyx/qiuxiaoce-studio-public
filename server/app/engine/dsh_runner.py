@@ -17,7 +17,7 @@ import time
 from ..config import ASSETS_DIR, DATA_DIR, USER_AGENTS_DIR
 from .adapter import EngineAdapter, EngineResult, EventCallback
 from .events import EngineEvent
-from .rules_loader import DEFAULT_PATCHES, effective_patches
+from .rules_loader import DEFAULT_PATCHES, effective_patches, effective_patches_for_session
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +144,26 @@ def _ensure_asset_links():
     # 扫描根用「技能农场」（DSH_HOME/skills）而非 engine-assets/skills：
     # 农场同时含内置软链与能力商店安装项，商店 Agent 包的角色档案才可达
     # （旧实现只扫内置目录，商店角色包技能可见但角色档案读不到，已复现）。
+    try:
+        from ..services import asset_override_service, asset_routing_service
+
+        disabled_agent_keys = asset_routing_service.disabled_agents()
+        get_agent_override = asset_override_service.agent_override_file
+    except Exception:  # noqa: BLE001
+        disabled_agent_keys = set()
+        get_agent_override = lambda _k: None  # noqa: E731
+
+    def _mirror_needs_sync(src_file, dst_file) -> bool:
+        """幂等判断镜像是否需要更新（内容未变时保持 mtime 不变，重置覆写后内容变了也能精准还原）。"""
+        if not dst_file.exists():
+            return True
+        if src_file.stat().st_mtime > dst_file.stat().st_mtime:
+            return True
+        try:
+            return src_file.read_bytes() != dst_file.read_bytes()
+        except OSError:
+            return True
+
     roles_dst_root = WORKSPACE_ROOT / AGENT_ROLES_DIRNAME
     live_dirs: set[str] = set()
     if skills_root.is_dir():
@@ -151,28 +171,41 @@ def _ensure_asset_links():
             roles_src = skill_dir / "roles"
             if not roles_src.is_dir():
                 continue
+            enabled_pairs: list[tuple[Path, str]] = []
+            for orig_src in sorted(roles_src.glob("*.md")):
+                role_key = f"{skill_dir.name}/{orig_src.stem}"
+                if role_key in disabled_agent_keys:
+                    continue
+                actual_src = get_agent_override(role_key) or orig_src
+                enabled_pairs.append((actual_src, orig_src.name))
+            if not enabled_pairs:
+                continue
             live_dirs.add(skill_dir.name)
             dst_dir = roles_dst_root / skill_dir.name
             dst_dir.mkdir(parents=True, exist_ok=True)
-            live_files = {src.name for src in sorted(roles_src.glob("*.md"))}
-            for src in sorted(roles_src.glob("*.md")):
-                dst = dst_dir / src.name
-                if not dst.exists() or src.stat().st_mtime > dst.stat().st_mtime:
-                    shutil.copy2(src, dst)
-            # 源已删的镜像文件一并清除（含附带的 .qxc-user 等管理文件不动，只清 .md）
+            live_files = {fname for _, fname in enabled_pairs}
+            for actual_src, fname in enabled_pairs:
+                dst = dst_dir / fname
+                if _mirror_needs_sync(actual_src, dst):
+                    shutil.copy2(actual_src, dst)
+            # 源已删或已停用的镜像文件一并清除（含附带的 .qxc-user 等管理文件不动，只清 .md）
             for stale in sorted(dst_dir.glob("*.md")):
                 if stale.name not in live_files:
                     try:
                         stale.unlink()
                     except OSError:
-                        logger.warning("清理已删除角色的镜像失败: %s", stale)
+                        logger.warning("清理已删除或停用角色的镜像失败: %s", stale)
     # 用户自建角色（<数据根>/user-assets/agents/*.md）：与内置角色同一套镜像规则。
     # 它们不在技能农场里（农场只放 Skill 目录），故单独按数据根镜像到
     # agent-roles/user-agents/ —— 宿主 Skill 索引写的就是这个工作区路径。
     from ..services.workshop_service import USER_AGENTS_SKILL
 
     if USER_AGENTS_DIR.is_dir():
-        role_files = sorted(USER_AGENTS_DIR.glob("*.md"))
+        role_files = [
+            src
+            for src in sorted(USER_AGENTS_DIR.glob("*.md"))
+            if f"{USER_AGENTS_SKILL}/{src.stem}" not in disabled_agent_keys
+        ]
         if role_files:
             live_dirs.add(USER_AGENTS_SKILL)
             dst_dir = roles_dst_root / USER_AGENTS_SKILL
@@ -187,7 +220,7 @@ def _ensure_asset_links():
                     try:
                         stale.unlink()
                     except OSError:
-                        logger.warning("清理已删除的自建角色镜像失败: %s", stale)
+                        logger.warning("清理已删除或停用的自建角色镜像失败: %s", stale)
 
     # 整个 roles/ 目录都没了的 Skill（或自建角色已全部删除），其镜像目录一并清除
     if roles_dst_root.is_dir():
@@ -253,13 +286,23 @@ def _llm_provider() -> str:
     """引擎 provider 名（E3 多供应商）。
 
     默认 deepseek-official（base_url/api_key 覆盖到任意 OpenAI 兼容端点）；
-    指定其它 provider 时，其 profile 必须已注册在 patch 的 llm-pi-ai providers 里
-    （见 engine-assets/patches/qiuxiaoce.patch.yml），provider 自带的 baseURL/headers
-    也随 patch 生效——这是给需要额外请求头的网关（如 OpenCode）用的正规途径。
+    若用户在 llm.json 配了自定义网关（hostname 非 opencode.ai）且未显式指定
+    provider，不再回退环境变量 QXC_LLM_PROVIDER=opencode，避免把第三方兼容网关
+    锁死在 opencode profile 的内置模型清单里。
     """
+    from urllib.parse import urlsplit
+
+    file_cfg = _llm_file_config()
+    explicit = str(file_cfg.get("provider") or "").strip()
+    if explicit:
+        return explicit
+    base_url = str(file_cfg.get("base_url") or "").strip()
+    if base_url:
+        host = (urlsplit(base_url).hostname or "").lower()
+        if host and host != "opencode.ai" and not host.endswith(".opencode.ai"):
+            return DEFAULT_LLM_PROVIDER
     return (
-        _llm_file_config().get("provider")
-        or os.environ.get("QXC_LLM_PROVIDER")
+        os.environ.get("QXC_LLM_PROVIDER")
         or DEFAULT_LLM_PROVIDER
     ).strip()
 
@@ -322,12 +365,32 @@ _NOISE_TYPES = {
 }
 
 
+def _scrub_text(text: str) -> str:
+    """延迟调用 ops_dsh_runner.scrub_secrets（避免与 ops_dsh_runner 顶层互引成环）。"""
+    from .ops_dsh_runner import scrub_secrets
+
+    return scrub_secrets(text)
+
+
+def _scrub_obj(value):
+    """延迟调用 ops_dsh_runner.scrub_obj 递归脱敏事件载荷。"""
+    from .ops_dsh_runner import scrub_obj
+
+    return scrub_obj(value)
+
+
 def _format_notice(payload: dict) -> list[EngineEvent]:
-    """把 SDK 通知 payload 转为结构化事件列表，过滤底层调试噪音。
+    """把 SDK 通知 payload 转为结构化事件列表，过滤底层调试噪音并对事件载荷做递归脱敏。
 
     返回列表：一条 assistant/message 可能携带多个 tool_calls，
     此前只取首个，其余工具调用被静默丢弃（时间线缺口），现在逐个展开。
     """
+    events = _format_notice_raw(payload)
+    return [EngineEvent(type=ev.type, data=_scrub_obj(ev.data)) for ev in events]
+
+
+def _format_notice_raw(payload: dict) -> list[EngineEvent]:
+    """把 SDK 通知 payload 解析成未脱敏的结构化事件列表（由 _format_notice 统一脱敏后输出）。"""
     events: list[EngineEvent] = []
     event = payload.get("event")
     if not isinstance(event, dict):
@@ -501,10 +564,34 @@ def _last_text(events: list) -> str:
     return ""
 
 
+def _resolve_wb_session_id(dsh_session_id: str) -> int | None:
+    """根据内部 dsh_session_id 反查工作台 wb_sessions.id，用于注入会话级 MCP 归因参数。"""
+    sid_str = str(dsh_session_id or "").strip()
+    if not sid_str:
+        return None
+    try:
+        from ..db import db
+
+        with db() as conn:
+            row = conn.execute(
+                "SELECT id FROM wb_sessions WHERE dsh_session_id = ? LIMIT 1",
+                (sid_str,),
+            ).fetchone()
+        return int(row["id"]) if row and row["id"] else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 class _HarnessHolder:
     """单个 DeepSeekHarness 子进程持有器（线程锁保护，同步调用）。"""
 
-    def __init__(self, max_tokens: int = 32768, timeout: float = 600.0, model_override: str | None = None):
+    def __init__(
+        self,
+        max_tokens: int = 32768,
+        timeout: float = 600.0,
+        model_override: str | None = None,
+        wb_session_id: int | None = None,
+    ):
         from deepseek_harness import DeepSeekHarness
 
         base_url, api_key, model = _load_llm_config(model_override)
@@ -533,7 +620,7 @@ class _HarnessHolder:
             api_key=api_key,
             max_tokens=max_tokens,
             request_timeout_seconds=timeout,
-            patches=effective_patches(),
+            patches=effective_patches_for_session(wb_session_id) if wb_session_id else effective_patches(),
             env=_engine_env(),
         )
         self.harness.start()
@@ -660,6 +747,19 @@ class _HarnessHolder:
             notifications=notifications,
         )
 
+    def inject(self, session_id: str, prompt: str) -> bool:
+        """向进行中的会话回合中途注入补充指令（不获取 self._lock，避免与运行阻塞互斥）。"""
+        if self.closed or not self.busy:
+            return False
+        from deepseek_harness.api import normalize_input
+
+        try:
+            self.harness.client.session_prompt(session_id, normalize_input(prompt))
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("会话 %s 中途注入指令失败：%s", session_id, _scrub_text(str(exc)))
+            return False
+
     def close(self):
         """关闭子进程，异常吞掉仅记日志。"""
         self.closed = True
@@ -717,9 +817,11 @@ class DshEngineAdapter(EngineAdapter):
             holder = self._holders.get(session_id)
             if holder is None:
                 opts = self._options_provider() if self._options_provider else {}
+                wb_sid = _resolve_wb_session_id(session_id)
                 holder = _HarnessHolder(
                     self._max_tokens, self._timeout,
                     model_override=(model_override or "").strip() or (opts or {}).get("model"),
+                    wb_session_id=wb_sid,
                 )
                 self._holders[session_id] = holder
             elif model_override and model_override.strip() and model_override.strip() != holder.model:
@@ -846,21 +948,23 @@ class DshEngineAdapter(EngineAdapter):
                                     if isinstance(val, bool) or not isinstance(val, (int, float)):
                                         continue
                                     run_state["notice_usage"][key] = run_state["notice_usage"].get(key, 0) + val
-                            # 流式：思考过程与正文各自逐块下发，前端边收边渲染
+                            # 流式：思考过程与正文各自逐块脱敏后下发，前端边收边渲染
                             reason_parts, text_parts = _assistant_blocks(ev)
                             if not is_root:
                                 reason_parts, text_parts = [], []
                             for part in reason_parts:
-                                run_state["reasoning_blocks"].append(part)
+                                clean_part = _scrub_text(part)
+                                run_state["reasoning_blocks"].append(clean_part)
                                 if on_event:
-                                    on_event(EngineEvent(type="reasoning_delta", data={"text": part}))
+                                    on_event(EngineEvent(type="reasoning_delta", data={"text": clean_part}))
                             for block in text_parts:
-                                run_state["text_blocks"].append(block)
+                                clean_block = _scrub_text(block)
+                                run_state["text_blocks"].append(clean_block)
                                 if on_event:
-                                    on_event(EngineEvent(type="text_delta", data={"text": block}))
+                                    on_event(EngineEvent(type="text_delta", data={"text": clean_block}))
                     if on_event:
                         for ev2 in _format_notice(payload):
-                            on_event(ev2)
+                            on_event(EngineEvent(type=ev2.type, data=_scrub_obj(ev2.data)))
             except Exception:  # noqa: BLE001
                 logger.exception("事件回调处理失败")
 
@@ -883,7 +987,7 @@ class DshEngineAdapter(EngineAdapter):
             except EngineStopped as e:
                 # 领取后、开始前被 stop/LRU 关闭：不重试、不掩盖
                 logger.info("会话 %s 的运行在开始前已被停止/回收", session_id)
-                raise RuntimeError(str(e)) from e
+                raise RuntimeError(_scrub_text(str(e))) from e
             except Exception as e:  # noqa: BLE001
                 self._discard(session_id)
                 # 2026-10-05 实测：dsh 的 session/prompt 是"创建"语义——新建的 harness 实例
@@ -896,8 +1000,9 @@ class DshEngineAdapter(EngineAdapter):
                     raise EngineSessionConflict(
                         "该会话原先所属的引擎实例已被回收（或引擎重启过），已切换到新的引擎会话续接。"
                     ) from e
-                logger.exception("引擎运行失败: %s", e)
-                raise RuntimeError(f"引擎运行失败: {e}") from e
+                clean_err = _scrub_text(str(e))
+                logger.error("引擎运行失败: %s", clean_err)
+                raise RuntimeError(f"引擎运行失败: {clean_err}") from e
         finally:
             holder.release()
             # 运行期间改过配置（如关闭遥测）的实例：本轮结束即销毁，下轮按新配置重建
@@ -913,7 +1018,7 @@ class DshEngineAdapter(EngineAdapter):
             self._discard(session_id)
             raise RuntimeError("引擎运行时返回空结果（模型不可用或协议不兼容）")
 
-        final = (result.final_response or "").strip()
+        final = _scrub_text((result.final_response or "").strip())
         if not final:
             reason = result.finish_reason or "unknown"
             raise RuntimeError(
@@ -929,7 +1034,7 @@ class DshEngineAdapter(EngineAdapter):
                 payload = ev.get("event") if isinstance(ev, dict) else None
                 if isinstance(payload, dict) and payload.get("type") == "assistant/message":
                     _, text_parts = _assistant_blocks(payload)
-                    blocks.extend(text_parts)
+                    blocks.extend(_scrub_text(t) for t in text_parts)
             blocks = [b.strip() for b in blocks if b and b.strip()]
         # 委派子 Agent 后，主 Agent 会被「子 Agent 消息」与「子 Agent 完成通知」各唤起一次，
         # 两次回合常给出相同的汇总：相同正文块只保留首次出现
@@ -939,7 +1044,7 @@ class DshEngineAdapter(EngineAdapter):
                 unique.append(block)
         streamed = "\n\n".join(unique).strip()
         if streamed:
-            final = streamed
+            final = _scrub_text(streamed)
 
         events: list[EngineEvent] = []
         # 思考过程：整轮拼成一条（不按块存，避免事件快照膨胀），历史里渲染成可折叠块
@@ -995,6 +1100,14 @@ class DshEngineAdapter(EngineAdapter):
     async def stop(self, session_id: str) -> None:
         """中止会话当前运行：销毁其专属 harness 实例（杀子进程即中止，不波及其他会话）。"""
         await asyncio.to_thread(self._discard, session_id)
+
+    async def inject(self, session_id: str, prompt: str) -> bool:
+        """向正在运行中的 dsh 会话注入用户补充指令，不打断当前推理与子 Agent 树。"""
+        with self._guard:
+            holder = self._holders.get(session_id)
+        if holder is None or not holder.busy:
+            return False
+        return await asyncio.to_thread(holder.inject, session_id, prompt)
 
     async def close(self) -> None:
         """关闭全部 harness 子进程。"""

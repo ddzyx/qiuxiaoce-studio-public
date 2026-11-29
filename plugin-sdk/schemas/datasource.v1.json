@@ -20,7 +20,9 @@
     "get_fixture_odds",
     "get_odds_movements",
     "get_match_pack",
-    "get_standings"
+    "get_standings",
+    "get_league_topscorers",
+    "get_league_topassists"
   ],
   "conventions": {
     "transport": "stdio（由 football-data 门面以子进程方式拉起，日志只能写 stderr，stdout 只跑 JSON-RPC）",
@@ -327,6 +329,34 @@
         "required": ["league_id"],
         "additionalProperties": false
       }
+    },
+    "get_league_topscorers": {
+      "group": "optional",
+      "summary": "联赛射手榜（按赛季）。没有该赛季球员统计时 coverage=empty，不要凭记忆补进球榜。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "league_id": { "$ref": "#/$defs/entity_id" },
+          "season": { "type": ["string", "null"], "description": "如 2025，为空取最新已统计赛季" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+        },
+        "required": ["league_id"],
+        "additionalProperties": false
+      }
+    },
+    "get_league_topassists": {
+      "group": "optional",
+      "summary": "联赛助攻榜（按赛季）。没有该赛季球员统计时 coverage=empty，不要凭记忆补助攻榜。",
+      "params": {
+        "type": "object",
+        "properties": {
+          "league_id": { "$ref": "#/$defs/entity_id" },
+          "season": { "type": ["string", "null"], "description": "如 2025，为空取最新已统计赛季" },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+        },
+        "required": ["league_id"],
+        "additionalProperties": false
+      }
     }
   },
   "$defs": {
@@ -439,6 +469,11 @@
             "type": "array",
             "items": { "type": "string" },
             "description": "明确不支持的可选工具（门面不会调用它们）"
+          },
+          "free_tools": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "计费源（metered=true）中明确不扣费的工具名列表，门面单轮计费熔断器对这些工具豁免"
           },
           "leagues": {
             "type": "array",

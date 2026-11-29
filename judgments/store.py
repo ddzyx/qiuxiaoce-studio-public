@@ -34,7 +34,29 @@ import json
 import os
 import sqlite3
 import time
+from datetime import datetime, timezone
 from typing import Any, Optional
+
+
+def _coerce_unix_ts(val: Any) -> Optional[int]:
+    """把 int/float/数字串/ISO8601 字符串统一规整为 Unix 秒级整数，无法解析返回 None。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return int(val)
+    text = str(val).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        return None
 
 HARNESS_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 运行库落点：显式 QXC_DATA_DIR 时随数据目录迁移（冻结打包与测试隔离必需），
@@ -128,6 +150,7 @@ def freeze(
         raise ValueError(f"direction 必须是 {VALID_DIRECTIONS} 之一")
     if direction in ("over", "under") and line is None:
         raise ValueError("over/under 必须提供 line（盘口线）")
+    kickoff_ts = _coerce_unix_ts(kickoff_ts)
     if kickoff_ts is not None and kickoff_ts <= int(time.time()):
         raise ValueError("比赛已开赛，禁止补记判断：冻结必须在开赛前完成（防事后诸葛/数据穿越）")
     # 无数据快照的判断只能算探索分析，据此标记（复盘统计默认排除缺快照条目）。

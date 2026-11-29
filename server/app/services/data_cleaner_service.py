@@ -939,24 +939,35 @@ def _extract_json_object(raw_text: str) -> Optional[dict[str, Any]]:
     return obj if isinstance(obj, dict) else None
 
 
-_RECIPE_LLM_SYSTEM = """你是足球数据清洗配方推断器。只输出一个 JSON 对象，不要解释、不要多余文字。
-你只能使用以下白名单算子（严禁输出任何 Python 代码或表达式）：
+_RECIPE_LLM_SYSTEM = """你是球小策 Studio 的足球数据清洗配方推断器。只输出一个严格合法的 JSON 对象，不要解释、不要 Markdown 代码块、不要多余文字。
+你必须综合 `headers`、`sample_rows` 与 `hint` 语义，把任意中英文足球表格准确映射为白名单算子序列。
+
+【核心规则（必须严格遵守）】
+1. 严禁输出任何 Python 代码、表达式或未登记算子；每条 action 的 `col` 必须逐字等于输入 `headers` 中的原始列名。
+2. 先判模式：`target_mode="wide"`（含主客对阵、比分或主客双方统计的宽表，固定 `target_table="fixtures"`）；仅当明显是纯单一标准表（如 `leagues`、`teams`、`injuries`、`squads`、`odds`、`fixture_stats`）且无宽表主客并列特征时，用 `target_mode="table"` 与对应 `target_table`。
+3. 复合列优先拆解：
+   - 看到「对阵/比赛双方/对决/Matchup/Fixture/Match」且样本形如「A vs B」「A — B」「A - B」「A 对 B」时，**必须**用 `split_matchup`，禁止强行 `map_alias`；
+   - 看到「比分/全场比分/赛果/Score/Result/FT Score」且样本形如「2-1」「2:1」「未开赛」时，**必须**用 `split_score`（执行器会自动兼容状态词）。
+4. 日期与时间归一：看到比赛日期/开球时间（中文「2026年8月15日 19:30」、斜杠「2026/08/22」、ISO 或时间戳）一律用 `normalize_datetime`（同时提供 `target_date` 与 `target_ts`）。
+5. 中英文常见缩写精准识别：
+   - 主客与赛事：`Div`/`League`/`Competition`/`联赛`→`fixtures.league_name`，`HomeTeam`/`主队`→`fixtures.home_team`，`AwayTeam`/`客队`→`fixtures.away_team`，`Referee`/`裁判`→`fixtures.referee`，`Venue`/`球场`→`fixtures.venue_name`，`Round`/`轮次`→`fixtures.round`，`Season`/`赛季`→`fixtures.season`，`LotteryCode`/`竞彩编号`→`fixtures.lottery_code`；
+   - 比分与状态：`FTHG`/`HomeGoals`/`主队进球`→`fixtures.home_goals`（`parse_float`），`FTAG`/`AwayGoals`/`客队进球`→`fixtures.away_goals`（`parse_float`），`HTHG`/`半场主进球`→`fixtures.halftime_home`（`parse_float`），`HTAG`/`半场客进球`→`fixtures.halftime_away`（`parse_float`），`Status`/`比赛状态`→`fixtures.status`（`normalize_enum`）；
+   - 宽表技术统计：`Home xG`/`主队xG`/`主队预期进球`→`fixture_stats.home_xg`，`Away xG`/`客队xG`→`fixture_stats.away_xg`，`HS`/`HomeShots`/`主队射门`→`fixture_stats.home_shots`，`AS`/`AwayShots`/`客队射门`→`fixture_stats.away_shots`（均用 `parse_float`）；`HomePossession`/`主队控球率`/`客队控球率`→`fixture_stats.home_possession` / `fixture_stats.away_possession`（均用 `parse_percent`）。
+6. 扩展列口径提炼（`declare_custom_field`）：
+   - 无法归入标准底座的业务列（如战意分、体能/天气标签、机构热度、主客特别指标）**必须**用 `declare_custom_field` 保留，不要静默丢弃；
+   - 列名括号内若自带英文键（如 `主队战意分(motivation_home)`），直接沿用该键；否则生成语义明确的 snake_case 英文 `key`（严格匹配 `^[a-z][a-z0-9_]{1,47}$` 且不可重复）；
+   - 结合 `sample_rows` 准确判定 `field_type`（`number`/`percent`/`tag`/`text`）与 `unit`（如 `分`/`%`/`℃`/`次`），并结合 `hint` 写出一句供后续足球研究 AI 直接引用的清晰 `ai_note`；
+   - `label` 与 `ai_note` 禁止使用涉彩违禁俗称（市场参考列统一称「市场参考值/指数/让步/水位」）。
+
+【白名单算子（仅允许以下 8 种）】
 1. map_alias: {"col":"原始列名","op":"map_alias","target":"目标字段"}
-   常用标准 target：leagues.league_id, fixtures.league_name, leagues.season, leagues.country,
-   fixtures.fixture_id, fixtures.date, fixtures.kickoff_ts, fixtures.round, fixtures.season,
-   fixtures.home_team_id, fixtures.away_team_id, fixtures.home_team, fixtures.away_team,
-   fixtures.home_goals, fixtures.away_goals, fixtures.halftime_home, fixtures.halftime_away,
-   fixtures.status, fixtures.venue_name, fixtures.referee, fixtures.lottery_code,
-   fixture_stats.home_xg, fixture_stats.away_xg, fixture_stats.home_shots, fixture_stats.away_shots,
-   fixture_stats.home_possession, fixture_stats.away_possession
-2. split_matchup: {"col":"原始列名","op":"split_matchup","separators":["vs","VS","—","-","对"]}
+2. split_matchup: {"col":"原始列名","op":"split_matchup","separators":["vs.","vs","VS","Vs","对阵","迎战","—","-","对"]}
 3. split_score: {"col":"原始列名","op":"split_score","separators":["-",":","："]}
 4. normalize_datetime: {"col":"原始列名","op":"normalize_datetime","target_date":"fixtures.date","target_ts":"fixtures.kickoff_ts"}
 5. parse_float: {"col":"原始列名","op":"parse_float","target":"目标字段"}
 6. parse_percent: {"col":"原始列名","op":"parse_percent","target":"目标字段"}
 7. normalize_enum: {"col":"原始列名","op":"normalize_enum","target":"fixtures.status"}
 8. declare_custom_field: {"col":"原始列名","op":"declare_custom_field","key":"英文snake_case","label":"中文展示名","field_type":"number|percent|tag|text","unit":"单位","ai_note":"一句话口径说明","target_table":"fixtures"}
-   注意：key 必须匹配 ^[a-z][a-z0-9_]{1,47}$。
 
 输出格式：
 {"target_mode":"wide","target_table":"fixtures","actions":[...]}"""

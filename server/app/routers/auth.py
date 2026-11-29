@@ -20,9 +20,11 @@ import os
 import platform
 import time
 import uuid
-from urllib.parse import urlencode
+from typing import Literal
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter
+from pydantic import BaseModel
 
 from ..auth import (
     LoopbackCallback, TokenError, TokenTransientError, bind_epoch_getter, challenge_from_verifier,
@@ -318,6 +320,13 @@ async def status():
             # 首次绑定/换号/状态残留：回写 WP 用户 ID 与绑定态到本地身份文件
             identity = save_identity(identity_type="wp_linked", auth_status="linked",
                                      wp_user_id=me.get("wp_user_id"))
+        if me.get("creator_credits") is not None:
+            from ..services import creator_service
+
+            creator_service.sync_cached_credits(
+                me.get("creator_credits"),
+                tier=me.get("creator_tier"),
+            )
         return _status_payload(
             linked=True,
             status="linked",
@@ -422,3 +431,135 @@ async def logout_others():
     else:
         msg = "没有其他在线设备需要退出"
     return ok({"revoked": revoked, "failed": failed}, msg=msg)
+
+
+class WebJumpBody(BaseModel):
+    """官网免登跳转请求体（仅允许白名单目标别名）。"""
+
+    target: Literal["recharge", "portal", "docs"] = "recharge"
+
+
+def _safe_jump_url(candidate: object, issuer_host: str, default_url: str) -> str:
+    """校验跳转地址：必须满足 endpoints.is_acceptable 且与 issuer_host 同主机，否则回退默认安全地址。"""
+    raw = str(candidate or "").strip()
+    if not raw or not issuer_host or not endpoints.is_acceptable(raw):
+        return default_url
+    try:
+        target_host = (urlsplit(raw).netloc or "").lower()
+    except ValueError:
+        return default_url
+    return raw if target_host == issuer_host else default_url
+
+
+@router.post("/web-jump")
+async def web_jump(body: WebJumpBody | None = None):
+    """生成官网充值/用户中心直达链接；已登录时优先签发一次性免登 SSO 地址，失败平滑降级静态链接。"""
+    target = (body.target if body else "recharge") or "recharge"
+    creator_st = creator_service.status()
+    base_auth = issuer().rstrip("/")
+    issuer_host = (urlsplit(base_auth).netloc or "").lower()
+    fallback_map = {
+        "recharge": _safe_jump_url(creator_st.get("recharge_url"), issuer_host, f"{base_auth}/data-service/"),
+        "portal": _safe_jump_url(creator_st.get("portal_url"), issuer_host, f"{base_auth}/data-account/"),
+        "docs": f"{base_auth}/data-docs/",
+    }
+    fallback_url = str(fallback_map[target])
+
+    if not load_tokens():
+        return ok(
+            {
+                "url": fallback_url,
+                "sso": False,
+                "expires_in": 0,
+                "fallback_url": fallback_url,
+                "reason": "not_logged_in",
+            },
+            msg="已返回官网直达链接",
+        )
+
+    try:
+        access = await ensure_access(base_auth, CLIENT_ID)
+    except TokenError:
+        return ok(
+            {
+                "url": fallback_url,
+                "sso": False,
+                "expires_in": 0,
+                "fallback_url": fallback_url,
+                "reason": "token_unavailable",
+            },
+            msg="已返回官网直达链接",
+        )
+
+    try:
+        resp = await endpoints.request(
+            "auth",
+            "POST",
+            "/wp-json/abv2-auth/v1/web-ticket",
+            base=base_auth,
+            json={"target": target},
+            headers={"X-ABV2-Token": access},
+            timeout=6.0,
+        )
+    except endpoints.EndpointUnreachable:
+        return ok(
+            {
+                "url": fallback_url,
+                "sso": False,
+                "expires_in": 0,
+                "fallback_url": fallback_url,
+                "reason": "upstream_unreachable",
+            },
+            msg="已返回官网直达链接",
+        )
+
+    if resp.status_code != 200:
+        return ok(
+            {
+                "url": fallback_url,
+                "sso": False,
+                "expires_in": 0,
+                "fallback_url": fallback_url,
+                "reason": f"http_{resp.status_code}",
+            },
+            msg="已返回官网直达链接",
+        )
+
+    try:
+        payload = resp.json()
+    except Exception:  # noqa: BLE001
+        payload = {}
+
+    login_url = str(payload.get("login_url") or "").strip() if isinstance(payload, dict) else ""
+    try:
+        login_parts = urlsplit(login_url) if login_url else None
+    except ValueError:
+        login_parts = None
+    if (
+        login_url
+        and issuer_host
+        and login_parts is not None
+        and (login_parts.netloc or "").lower() == issuer_host
+        and endpoints.is_acceptable(login_url)
+    ):
+        expires_in = int(payload.get("expires_in") or 60)
+        return ok(
+            {
+                "url": login_url,
+                "sso": True,
+                "expires_in": expires_in,
+                "fallback_url": fallback_url,
+            },
+            msg="已签发一次性免登跳转链接",
+        )
+
+    return ok(
+        {
+            "url": fallback_url,
+            "sso": False,
+            "expires_in": 0,
+            "fallback_url": fallback_url,
+            "reason": "invalid_login_url",
+        },
+        msg="已返回官网直达链接",
+    )

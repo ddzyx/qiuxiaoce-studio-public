@@ -63,6 +63,10 @@ ENV_FILE = SERVER_DIR / ".env"
 # 领域库（业务层自有数据；判断库/账本库复用 engine-assets 既有 SQLite，不在此列）
 DOMAIN_DB_PATH = DATA_DIR / "workbench.db"
 
+# 统一本地标准足球库与缓存更新策略配置（qxc 云端落库缓存与 local 本地导入镜像共用）
+FOOTBALL_DB_PATH = DATA_DIR / "football.db"
+CACHE_POLICY_FILE = DATA_DIR / "config" / "cache_policy.json"
+
 # 隐私四开关（D10）：运行态用户状态，落数据目录——冻结打包后安装目录只读，
 # 历史上放 engine-assets/privacy/ 会写坏安装包（2026-10-06 打包地基修正）。
 # 文件缺失时全部读者按默认全关回退，故无需随包分发默认文件。

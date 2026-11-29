@@ -19,12 +19,13 @@ NOTES = {
         "data.options 按 id 给出每个源的 name/kind/available/ready/reason/metered/restarts/prefix/tools。"
         "ready 为 false 时 data.options[id].reason 写清真实原因（缺密钥、插件被停用、目录缺失、运行故障）。"
         "data.cloud 是开放平台账号状态（api_key_mask 与 credits_remaining，不含密钥原文）；"
+        "data.runtime_policy 给出当前自动匹配的 AI 取数策略预设（id/title/badge/summary/web_search_enabled），已同步注入会话 Prompt；"
         "data.env_forced 非空表示实际生效的源被环境变量 QXC_DATASOURCE 覆盖，界面配置此时不生效。"
         "当前赛季数据只有 builtin-qxc-cloud 能提供，演示包只含 2020/21～2025/26 赛季（比赛日期 2020-08～2026-05）。"
     ),
     "put_datasource": (
         "提交 {sources:[{id, enabled}], strategy} 保存数据源设置（两个字段都可单独提交）；"
-        "顺序即路由顺序，第一个启用的是主源。data 是保存后的完整配置（结构同 GET）。"
+        "顺序即路由顺序，第一个启用的是主源。data 是保存后的完整配置（结构同 GET，含更新后的 runtime_policy 预设摘要）。"
         "启用计费源 builtin-qxc-cloud 前要求本机已有账号数据密钥，缺密钥返回 "
         "SETTINGS_DATASOURCE_CLOUD_NOT_READY（409），不会偷偷回退演示数据；"
         "一个源都不启用返回 SETTINGS_DATASOURCE_EMPTY（400）。保存后无需重启，门面每次调用即时读取。"
@@ -46,6 +47,18 @@ NOTES = {
         "input_all、output_all 与 cost_cny。按最后调用时间倒序、最多 limit 个会话；"
         "时间戳是 epoch 毫秒。需要单次调用明细时改调 GET /api/settings/ledger/records。"
     ),
+    "credits_summary": (
+        "data 返回球小策开放平台 API 点数消耗统计：today（今日实扣 credits_charged、缓存省点 credits_saved、总调用 total_calls、扣点次数 paid_calls、缓存命中 cache_hits、涉及会话 session_count）、"
+        "range（所选周期汇总）、by_session（按会话与非会话调用来源聚合排行）、by_tool（按接口统计）与 daily_trend（日趋势）。"
+        "纯本地读取 workbench.db wb_credit_logs，不产生外部联网消费；窗口内无调用记录时各计数值为 0、数组为空列表。"
+        "要查看逐次接口调用流水请调 GET /api/settings/credits/logs，查看单个会话明细请调 GET /api/sessions/{session_id}/credits。"
+    ),
+    "credits_logs": (
+        "data 返回 {list, total} 分页结构，每条流水含 id、created_at、day_cn、session_id、session_title、caller、caller_label、"
+        "tool_name、tool_label、endpoint、target_id、target_label、credits_charged、credits_saved、cache_hit、dedup_hit、refunded、exact、billing_rule、billing_rule_label。"
+        "支持按 days / today_only / session_id / caller / paid_only / limit / offset 过滤；没有命中记录时 list 为空数组、total=0，属正常空态。"
+        "所有记录来自本机门面真实取数落库，绝不含 API Key 等凭据；需聚合排行改调 GET /api/settings/credits/summary。"
+    ),
     "get_workbench": (
         "data 是工作台键值设置（键 -> 字符串值），用户可写的是 default_model 与 settle_interval_minutes，"
         "wallpaper_path 等内部键也会出现但不可经接口写入。"
@@ -62,6 +75,11 @@ NOTES = {
         "data 是保存后的工作台设置（含 wallpaper_path 与 updated_at）。只接受 jpg/jpeg/png/webp 且 ≤8MB，"
         "超类型返回 SETTINGS_WALLPAPER_TYPE_UNSUPPORTED(415)、超大小返回 SETTINGS_WALLPAPER_TOO_LARGE(413)。"
         "同名旧壁纸会被新文件替换，其他扩展名的历史壁纸会被清理；上传成功后用 GET /api/settings/wallpaper 取图。"
+    ),
+    "get_wallpaper_meta": (
+        "data 固定返回 {exists, url}（HTTP 200）：exists 表示本机是否存在有效壁纸文件，"
+        "可用时 url 为 /api/settings/wallpaper，不可用时为 null。前端初始化背景或设置卡探测状态应调本接口，"
+        "仅在 exists=true 时再请求 /api/settings/wallpaper，禁止直接 GET /wallpaper 触发无意义 404。"
     ),
     "get_wallpaper": (
         "成功时直接返回图片字节流（Content-Type 为图片类型），不走 JSON 外壳，也不含 ai_note。"
@@ -84,15 +102,17 @@ NOTES = {
         "文件名不存在返回 NOT_FOUND。删除不可恢复，删除前先读 data.files 确认对象。"
     ),
     "get_llm": (
-        "data 含 base_url、model_main、model_env_default、api_key_masked（脱敏）、has_key、config_file 与 "
-        "settle_interval_minutes。密钥永不回传原文：has_key=false 表示本机还没有可用密钥，"
-        "api_key_masked 显示「未配置」。模型标识来源是工作台默认模型优先、环境变量兜底。"
+        "data 含 base_url、model_main、model_env_default、api_key_masked（脱敏）、has_key、config_file、"
+        "web_search_enabled、extra_body、max_tokens 与 settle_interval_minutes。密钥永不回传原文："
+        "has_key=false 表示本机还没有可用密钥，api_key_masked 显示「未配置」；web_search_enabled 默认开启，"
+        "若显式置为 false 表示提问不会主动联网核实临场伤停。模型标识来源是工作台默认模型优先、环境变量兜底。"
         "要修改用 PUT /api/settings/llm，连通性用 POST /api/settings/llm/test。"
     ),
     "get_llm_presets": (
-        "data 含 default_preset_id（推荐默认 deepseek）与 presets 数组（7 个 OpenAI 兼容模型网关预设，"
-        "含名称、base_url、推荐最新模型列表、领 Key 引导步骤、默认直连参数及 24h 内本机已缓存的在线模型 cached_models，不含任何真实密钥）。"
-        "本接口不泄露凭据，始终有返回。选定预设后可调 POST /api/settings/llm/discover-models 拉取官网最新模型，"
+        "data 含 default_preset_id（推荐默认 deepseek）、presets 数组（8 个 OpenAI 兼容模型网关预设，"
+        "含名称、base_url、推荐最新模型列表、领 Key 引导步骤、联网能力分级 web_search_support/badge/hint、"
+        "默认联网参数及 24h 内本机已缓存的在线模型 cached_models）与 web_search_templates（9 个按模型/厂商区分的一键联网参数模板），"
+        "不含任何真实密钥。本接口不泄露凭据，始终有返回。选定预设后可调 POST /api/settings/llm/discover-models 拉取官网最新模型，"
         "再用 PUT /api/settings/llm 与 PUT /api/settings/workbench 写入配置并调 POST /api/settings/llm/test 验证。"
     ),
     "discover_llm_models": (

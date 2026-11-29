@@ -72,9 +72,14 @@ export const useOpsStore = defineStore('ops', {
     },
 
     async setMode(mode) {
-      const data = await api.put('/api/ops/settings', { mode })
-      if (data?.mode) this.status.mode = data.mode
-      return data
+      try {
+        const data = await api.put('/api/ops/settings', { mode })
+        if (data?.mode) this.status.mode = data.mode
+        return data
+      } catch (err) {
+        this.lastError = err
+        return null
+      }
     },
 
     async loadSessions() {
@@ -93,58 +98,87 @@ export const useOpsStore = defineStore('ops', {
     },
 
     async selectSession(sessionId) {
-      if (!sessionId) return
-      const data = await api.get(`/api/ops/sessions/${sessionId}`)
-      this.currentSessionId = data.id
-      this.currentMessages = Array.isArray(data.messages) ? data.messages : []
+      if (!sessionId) return null
+      try {
+        const data = await api.get(`/api/ops/sessions/${sessionId}`)
+        this.currentSessionId = data.id
+        this.currentMessages = Array.isArray(data.messages) ? data.messages : []
+        return data
+      } catch (err) {
+        this.lastError = err
+        return null
+      }
     },
 
     async createNewSession(title = '') {
-      const data = await api.post('/api/ops/sessions', {
-        title,
-        mode: this.status.mode || 'auto_fix',
-      })
-      this.currentSessionId = data.id
-      this.currentMessages = []
-      await this.loadSessions()
-      return data
+      try {
+        const data = await api.post('/api/ops/sessions', {
+          title,
+          mode: this.status.mode || 'auto_fix',
+        })
+        this.currentSessionId = data.id
+        this.currentMessages = []
+        await this.loadSessions()
+        return data
+      } catch (err) {
+        this.lastError = err
+        return null
+      }
     },
 
     async removeSession(sessionId) {
-      await api.delete(`/api/ops/sessions/${sessionId}`)
-      if (this.currentSessionId === sessionId) {
-        this.currentSessionId = ''
-        this.currentMessages = []
+      if (!sessionId) return false
+      try {
+        await api.del(`/api/ops/sessions/${sessionId}`)
+        if (this.currentSessionId === sessionId) {
+          this.currentSessionId = ''
+          this.currentMessages = []
+        }
+        await this.loadSessions()
+        return true
+      } catch (err) {
+        this.lastError = err
+        return false
       }
-      await this.loadSessions()
     },
 
+    /**
+     * 发送运维消息（若无激活会话则在 try/catch 内自动创建会话）；
+     * 返回布尔值表示请求是否已成功提交，失败时记录 lastError 供视图层恢复用户草稿。
+     * @param {string} content 用户输入文本
+     * @returns {Promise<boolean>}
+     */
     async sendMessage(content) {
       const text = String(content || '').trim()
-      if (!text || this.sending) return
+      if (!text || this.sending) return false
       this.lastError = null
-
-      if (!this.currentSessionId) {
-        await this.createNewSession(text.slice(0, 28))
-      }
-
-      const sid = this.currentSessionId
-      this.currentMessages.push({
-        id: `local-u-${Date.now()}`,
-        role: 'user',
-        content: text,
-        reasoning: '',
-        events: [],
-        snapshot_id: '',
-        created_at: Math.floor(Date.now() / 1000),
-      })
-
       this.sending = true
       this.streamState = { reasoning: '', text: '', tools: [], snapshotId: '' }
       const ctrl = new AbortController()
       this._abortCtrl = ctrl
+      let sid = this.currentSessionId
+      let localUserId = ''
 
       try {
+        if (!sid) {
+          const created = await this.createNewSession(text.slice(0, 28))
+          sid = created?.id || ''
+          if (!sid) {
+            return false
+          }
+        }
+
+        localUserId = `local-u-${Date.now()}`
+        this.currentMessages.push({
+          id: localUserId,
+          role: 'user',
+          content: text,
+          reasoning: '',
+          events: [],
+          snapshot_id: '',
+          created_at: Math.floor(Date.now() / 1000),
+        })
+
         await postSse(
           `/api/ops/sessions/${sid}/messages`,
           { content: text, mode: this.status.mode || 'auto_fix' },
@@ -176,10 +210,16 @@ export const useOpsStore = defineStore('ops', {
         await this.selectSession(sid)
         await this.refreshStatus()
         await this.loadSessions()
+        return true
       } catch (err) {
-        if (err?.name !== 'AbortError') {
-          this.lastError = err
+        if (err?.name === 'AbortError') {
+          return true
         }
+        this.lastError = err
+        if (localUserId) {
+          this.currentMessages = this.currentMessages.filter((m) => m.id !== localUserId)
+        }
+        return false
       } finally {
         this.sending = false
         this._abortCtrl = null
@@ -205,20 +245,25 @@ export const useOpsStore = defineStore('ops', {
      * 未配置大模型或后端不可达时，自动切到「外部 AI 兜底」标签页避免死循环。
      */
     async diagnoseError(errorObj, extra = {}) {
-      await this.refreshStatus()
-      if (!this.status.engine_configured) {
-        this.openDrawer('external', { externalTab: 'troubleshoot' })
-        return
+      try {
+        await this.refreshStatus()
+        if (!this.status.engine_configured) {
+          this.openDrawer('external', { externalTab: 'troubleshoot' })
+          return
+        }
+        this.openDrawer('chat')
+        const reportText = buildErrorReport(errorObj, extra)
+        const prompt = [
+          '我在使用球小策 Studio 时遇到以下报错，请先检索内置知识库再结合源码和日志帮我定位并修复：',
+          '',
+          reportText,
+        ].join('\n')
+        const created = await this.createNewSession(`诊断：${String(errorObj?.type || errorObj?.msg || '页面报错').slice(0, 24)}`)
+        if (!created?.id) return
+        await this.sendMessage(prompt)
+      } catch (err) {
+        this.lastError = err
       }
-      this.openDrawer('chat')
-      const reportText = buildErrorReport(errorObj, extra)
-      const prompt = [
-        '我在使用球小策 Studio 时遇到以下报错，请先检索内置知识库再结合源码和日志帮我定位并修复：',
-        '',
-        reportText,
-      ].join('\n')
-      await this.createNewSession(`诊断：${String(errorObj?.type || errorObj?.msg || '页面报错').slice(0, 24)}`)
-      await this.sendMessage(prompt)
     },
   },
 })

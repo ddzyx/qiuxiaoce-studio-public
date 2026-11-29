@@ -15,6 +15,7 @@
 import { defineStore } from 'pinia'
 import { postSse, getSse } from '../utils/sse'
 import { api, ApiError } from '../api/client'
+import { useAppStore } from './app'
 
 const API = '/api/sessions'
 
@@ -178,12 +179,26 @@ export const useChatStore = defineStore('chat', {
     pendingMaterialIds: [],
     /** 无会话（欢迎页）时预选的复盘校准卡开关 */
     pendingUseCalibration: false,
+    /** 无会话（欢迎页）时预选的推演模式（默认 agent 深度推演） */
+    pendingMode: 'agent',
+    /** 工坊技能 / 角色清单与默认绑定（供输入框一键选择与启停过滤） */
+    skills: [],
+    agents: [],
+    routing: null,
+    assetsLoaded: false,
+    /** 输入框手动指定的新一轮 Skill / Agent 角色（优先级高于场景默认绑定） */
+    selectedSkillKey: '',
+    selectedAgentKey: '',
     /** 直挂材料保存状态与错误 */
     materialsSaving: false,
     materialsError: '',
     materialsErrorDetail: null,
     /** 复盘校准卡开关保存状态 */
     calibrationSaving: false,
+    /** 当前会话的球小策 API 点数消耗汇总与明细 */
+    sessionCredits: null,
+    /** 会话点数明细加载中 */
+    sessionCreditsLoading: false,
     /**
      * 选比赛弹窗状态：{open, template, resend}。
      * template 有值=菜单触发的「先选比赛再发模板」；resend 有值=后端 409 REPORT_PACK_REQUIRED
@@ -210,6 +225,10 @@ export const useChatStore = defineStore('chat', {
     },
     /** 会话模式切换在途（防连点） */
     modeSaving: false,
+    /** 按会话隔离的待发消息队列：{[sessionId]: [{id, content, created_at}]} */
+    queuedBySession: {},
+    /** 运行中途插话请求在途（防连点） */
+    injecting: false,
     /** 发送/续传中止控制器 */
     _aborter: null,
     /** 已消费的最大事件 seq（续传位点） */
@@ -237,14 +256,14 @@ export const useChatStore = defineStore('chat', {
     _consumedSeqs: null,
     /** 本轮开始时间（epoch ms）：界面「工作中 N 秒」秒表用 */
     runStartedAt: 0,
-    /** 思考过程全文（按块累加；落为消息时汇总进 reasoning 事件） */
+    /** 思考过程全文（按增量累计，收尾时以服务端汇总的 reasoning 为准） */
     reasoningText: '',
     /** 流式正文全文（按块累加；终帧到达后以终帧为准） */
     streamText: '',
     /**
-     * text_delta 片段之间的连接方式：引擎通路每片是一个「块」（自带段落语义），
+     * text_delta / reasoning_delta 片段之间的连接方式：引擎通路每片是一个「块」（自带段落语义），
      * 直连通路每片是模型输出的半个句子（OpenAI 流式碎片）。用 \n\n 拼碎片会出现
-     * 「一句话被劈成两段」的假空行，所以按会话模式决定。
+     * 「一句话/思考被劈成两段」的假空行，所以按会话模式决定。
      */
     _deltaGlue: '\n\n',
     /** 已揭示到第几个字符（匀速揭示，避免整段突然弹出） */
@@ -260,14 +279,19 @@ export const useChatStore = defineStore('chat', {
     current(state) {
       return state.sessions.find((s) => s.id === state.currentId) || null
     },
+    /** 当前会话的待发消息队列 */
+    currentQueue(state) {
+      return state.currentId ? state.queuedBySession[state.currentId] || [] : []
+    },
     /** 当前应显示的流式正文（已揭示部分） */
     streamDisplay(state) {
       return state.streamText.slice(0, state.streamShown)
     },
-    /** 当前会话运行模式（direct=直连模型出报告，agent=引擎深度研究）；缺省按 direct */
+    /** 当前会话运行模式（agent=深度推演默认，direct=直接问答）；未建会话时读取欢迎页预选模式 */
     currentMode(state) {
+      if (!state.currentId) return state.pendingMode === 'direct' ? 'direct' : 'agent'
       const s = state.sessions.find((x) => x.id === state.currentId)
-      return s?.mode === 'agent' ? 'agent' : 'direct'
+      return s?.mode === 'direct' ? 'direct' : 'agent'
     },
     /** 当前会话是否注入个人复盘校准卡 */
     currentUseCalibration(state) {
@@ -280,12 +304,25 @@ export const useChatStore = defineStore('chat', {
       if (!state.currentId) return state.pendingMaterialIds
       return state.sessionMaterials.map((m) => m.id)
     },
-    /** 会话按天分组 [{label, items}]：今天/昨天/具体日期 */
+    /** 已置顶的活跃会话（按置顶时间倒序） */
+    pinnedSessions(state) {
+      return state.sessions
+        .filter((s) => !s.archived && s.status !== 'archived' && s.pinned)
+        .sort((a, b) => (b.pinned_at || 0) - (a.pinned_at || 0) || (b.updated_at || 0) - (a.updated_at || 0))
+    },
+    /** 已归档会话（按最近活跃倒序） */
+    archivedSessions(state) {
+      return state.sessions
+        .filter((s) => Boolean(s.archived || s.status === 'archived'))
+        .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
+    },
+    /** 活跃且未置顶会话按天分组 [{label, items}]：今天/昨天/具体日期 */
     groupedSessions(state) {
       const day = 86400
       const todayStart = new Date().setHours(0, 0, 0, 0) / 1000
       const groups = new Map()
       for (const s of state.sessions) {
+        if (s.archived || s.status === 'archived' || s.pinned) continue
         const label =
           s.updated_at >= todayStart
             ? '今天'
@@ -314,16 +351,66 @@ export const useChatStore = defineStore('chat', {
       }
     },
 
-    /** 新建推演会话并选中。 */
-    async createSession() {
+    /** 设置欢迎页（未建会话时）的预选推演模式。 */
+    setPendingMode(mode) {
+      this.pendingMode = mode === 'direct' ? 'direct' : 'agent'
+    },
+
+    /** 拉取已启用 Skill、Agent 角色及默认绑定配置。 */
+    async loadWorkshopAssets(force = false) {
+      if (this.assetsLoaded && !force) return
+      try {
+        const [skills, agents, routing] = await Promise.all([
+          api.get('/api/workshop/skills'),
+          api.get('/api/workshop/agents'),
+          api.get('/api/workshop/routing'),
+        ])
+        this.skills = Array.isArray(skills) ? skills : []
+        this.agents = Array.isArray(agents) ? agents : []
+        this.routing = routing || null
+        this.assetsLoaded = true
+        // 若当前选中项已被停用或删除，自动清理
+        if (this.selectedSkillKey) {
+          const hit = this.skills.find((s) => s.key === this.selectedSkillKey && s.enabled !== false)
+          if (!hit) this.selectedSkillKey = ''
+        }
+        if (this.selectedAgentKey) {
+          const hit = this.agents.find((a) => a.key === this.selectedAgentKey && a.enabled !== false)
+          if (!hit) this.selectedAgentKey = ''
+        }
+      } catch (e) {
+        // 加载失败不阻塞聊天主流程
+      }
+    },
+
+    setSelectedSkill(key) {
+      this.selectedSkillKey = String(key || '').trim()
+    },
+
+    setSelectedAgent(key) {
+      this.selectedAgentKey = String(key || '').trim()
+    },
+
+    clearAssetSelection() {
+      this.selectedSkillKey = ''
+      this.selectedAgentKey = ''
+    },
+
+    /** 新建推演会话并选中（默认 mode=agent 深度推演）。 */
+    async createSession(opts = {}) {
+      const reqMode = (opts?.mode ?? this.pendingMode ?? 'agent') === 'direct' ? 'direct' : 'agent'
       let session
       try {
-        session = await api.post(API, { title: '' })
+        session = await api.post(API, { title: '', mode: reqMode })
         this.listError = ''
         this.listErrorDetail = null
       } catch (e) {
         this._setListError(e, '新建会话失败')
         return
+      }
+      this.pendingMode = 'agent'
+      if (!opts?.keepSelection) {
+        this.clearAssetSelection()
       }
       const pendingMats = [...this.pendingMaterialIds]
       const pendingCal = Boolean(this.pendingUseCalibration)
@@ -341,14 +428,15 @@ export const useChatStore = defineStore('chat', {
       }
     },
 
-    /** 选中会话：切离旧流（如有），加载历史消息，清空实时态。 */
+    /** 选中会话：切离旧流（如有），加载历史快照；若目标会话仍在后台运行则自动重挂实时流。 */
     async selectSession(id) {
       // 重复点击「正在运行的当前会话」：不得重载历史——那会清空实时事件卡，
       // 而事件素材已归入即将落地的助手消息（已复现）。直接忽略即可。
       if (this.currentId === id && this._streamSessionId === id && this.running) return
       if (this._streamSessionId !== null && this._streamSessionId !== id) {
-        // 切离进行中的会话：作废旧流回调并中止本地消费；
-        // 引擎不受影响，跑完照常落库，切回时以历史快照恢复。
+        // 切离进行中的会话：先在侧栏保留该会话的后台「推演中」标记，再中止本地消费；
+        // 引擎不受影响，跑完照常落库，切回时以 /stream 或历史快照完整恢复。
+        this._markSessionRunning(this._streamSessionId, true)
         this._runToken += 1
         this._aborter?.abort()
         this._aborter = null
@@ -366,27 +454,167 @@ export const useChatStore = defineStore('chat', {
       this.sessionMaterials = []
       this.materialsError = ''
       this.materialsErrorDetail = null
+      this.sessionCredits = null
       const selectToken = ++this._selectToken
       // 记录在途历史请求：send 会等它落地后再追加，避免迟到的历史快照覆盖新消息
       const pending = this._loadMessages(id, () => this._selectToken === selectToken)
       this._historyPromise = pending
-      // 已挂数据包与直挂材料并行拉取
+      // 会话运行态详情、已挂数据包、直挂材料与会话点数明细并行拉取
+      const detailPending = this._loadSessionDetail(id, () => this._selectToken === selectToken)
       const packsPending = this._loadPacks(id, () => this._selectToken === selectToken)
       this._packsPromise = packsPending
       const matsPending = this._loadSessionMaterials(id, () => this._selectToken === selectToken)
+      const creditsPending = this._loadSessionCredits(id, () => this._selectToken === selectToken)
       try {
-        await pending
-        await packsPending
-        await matsPending
+        const [, detail] = await Promise.all([pending, detailPending, packsPending, matsPending, creditsPending])
+        if (this._selectToken !== selectToken || this.currentId !== id) return
+        if (detail?.running) {
+          this._attachRunningStream(id, {
+            startedAt: detail.run_started_at,
+            mode: detail.mode,
+            selectToken,
+          })
+        } else if (detail) {
+          this._markSessionRunning(id, false)
+        }
       } finally {
         if (this._historyPromise === pending) this._historyPromise = null
         if (this._packsPromise === packsPending) this._packsPromise = null
       }
     },
 
+    /** 局部更新内存中某个会话的后台运行标记。 */
+    _markSessionRunning(sessionId, running) {
+      const target = this.sessions.find((s) => s.id === sessionId)
+      if (target) target.running = Boolean(running)
+    },
+
+    /** 拉取单个会话元信息与运行态（失败静默返回 null，不阻塞历史加载）。 */
+    async _loadSessionDetail(sessionId, stillValid) {
+      try {
+        const detail = await api.get(`${API}/${sessionId}`)
+        if (!stillValid() || !detail || typeof detail !== 'object') return null
+        const idx = this.sessions.findIndex((s) => s.id === sessionId)
+        if (idx >= 0) {
+          this.sessions.splice(idx, 1, { ...this.sessions[idx], ...detail })
+        }
+        return detail
+      } catch {
+        return null
+      }
+    },
+
+    /** 切回正在后台推演的会话时，从 seq=0 重挂实时事件流并在收尾后正常落库对齐。 */
+    _attachRunningStream(sessionId, { startedAt = null, mode = '', selectToken = 0 } = {}) {
+      if (this._selectToken !== selectToken || this.currentId !== sessionId) return
+      if (this.running && this._streamSessionId === sessionId) return
+      const token = ++this._runToken
+      this._streamSessionId = sessionId
+      this._markSessionRunning(sessionId, true)
+      this.error = ''
+      this.errorDetail = null
+      this.running = true
+      this.runStartedAt = startedAt ? Number(startedAt) * 1000 : Date.now()
+      this.liveEvents = []
+      this._resetStream()
+      this._lastSeq = 0
+      this._gotEvents = false
+      this._gotTerminal = false
+      this._consumedSeqs = new Set()
+      this._aborter = new AbortController()
+      const effMode = mode || this.currentMode
+      this._deltaGlue = effMode === 'direct' ? '' : '\n\n'
+      let hadError = false
+
+      this._consume(
+        () =>
+          getSse(
+            `${API}/${sessionId}/stream?last_seq=0`,
+            (seq, payload) => this._onEvent(seq, payload, token),
+            this._aborter.signal,
+          ),
+        sessionId,
+        token,
+        { firstIsPost: false },
+      )
+        .catch((e) => {
+          if (this._runToken !== token) return
+          if (e?.name !== 'AbortError') {
+            hadError = true
+            this._setError(e, '重连实时推演流失败')
+          }
+        })
+        .finally(() => {
+          if (this._runToken !== token) return
+          this.running = false
+          this._aborter = null
+          this._streamSessionId = null
+          this._markSessionRunning(sessionId, false)
+          const hasQueued = (this.queuedBySession[sessionId] || []).length > 0
+          const canAutoDrain = !hadError && !this.error && hasQueued && this.currentId === sessionId
+          if (this.streamText && (!this.streamDone || canAutoDrain)) {
+            this.streamDone = true
+            if (canAutoDrain) {
+              this.streamShown = this.streamText.length
+              this._finalizeStream()
+            } else {
+              this._flushStream()
+            }
+          } else if (!this.streamText) {
+            this.liveEvents = []
+            this.reasoningText = ''
+          }
+          if (canAutoDrain) {
+            queueMicrotask(() => this._drainNextQueued(sessionId))
+          }
+        })
+    },
+
     /** 预填输入草稿（工坊「使用 Prompt」/材料「开始研究」入口共用）。 */
     setDraft(text) {
       this.draft = text || ''
+    },
+
+    /** 局部更新会话元信息（重命名 / 置顶 / 归档）；失败时在侧栏提示并保持原状。 */
+    async updateSession(id, patch) {
+      let updated
+      try {
+        updated = await api.patch(`${API}/${id}`, patch)
+        this.listError = ''
+        this.listErrorDetail = null
+      } catch (e) {
+        this._setListError(e, '更新会话失败')
+        return null
+      }
+      if (updated && typeof updated === 'object') {
+        const idx = this.sessions.findIndex((s) => s.id === id)
+        if (idx >= 0) {
+          this.sessions.splice(idx, 1, { ...this.sessions[idx], ...updated })
+        }
+      }
+      return updated
+    },
+
+    /** 修改会话名称（裁剪首尾空白，空串直接忽略）。 */
+    async renameSession(id, title) {
+      const clean = String(title ?? '').trim()
+      if (!clean) return null
+      return this.updateSession(id, { title: clean })
+    },
+
+    /** 切换会话置顶状态（置顶已归档会话时后端自动恢复为活跃）。 */
+    async togglePinSession(id) {
+      const target = this.sessions.find((s) => s.id === id)
+      if (!target) return null
+      return this.updateSession(id, { pinned: !target.pinned })
+    },
+
+    /** 切换会话归档状态（归档时后端自动取消置顶）。 */
+    async toggleArchiveSession(id) {
+      const target = this.sessions.find((s) => s.id === id)
+      if (!target) return null
+      const nextArchived = !(target.archived || target.status === 'archived')
+      return this.updateSession(id, { archived: nextArchived })
     },
 
     /** 删除会话；删除当前会话时清空选中。服务端失败时不改本地列表。 */
@@ -400,6 +628,7 @@ export const useChatStore = defineStore('chat', {
         return
       }
       this.sessions = this.sessions.filter((s) => s.id !== id)
+      delete this.queuedBySession[id]
       // 作废一切与该会话相关的在途异步：否则运行态/流控制器留着，迟到的历史
       // 响应还会把已删会话的消息重新填回界面（已复现）。
       this._selectToken += 1
@@ -420,6 +649,7 @@ export const useChatStore = defineStore('chat', {
         this.liveEvents = []
         this.packs = []
         this.sessionMaterials = []
+        this.sessionCredits = null
       }
     },
 
@@ -452,6 +682,12 @@ export const useChatStore = defineStore('chat', {
       }
       const token = ++this._runToken
       this._streamSessionId = sessionId
+      this._markSessionRunning(sessionId, true)
+      const targetSession = this.sessions.find((s) => s.id === sessionId)
+      if (targetSession && (targetSession.archived || targetSession.status === 'archived')) {
+        targetSession.archived = false
+        targetSession.status = 'active'
+      }
       this.error = ''
       this.errorDetail = null
       this.running = true
@@ -465,12 +701,21 @@ export const useChatStore = defineStore('chat', {
       this._aborter = new AbortController()
       // 记下本轮请求参数：候选卡片点选后要「以上一条用户消息重新请求」，模板也要沿用
       this._lastUserContent = text
-      this._lastRequestOpts = { template: opts.template || '', fixture_id: opts.fixture_id || '' }
+      const useSkill = opts.skill_key !== undefined ? opts.skill_key : this.selectedSkillKey
+      const useAgent = opts.agent_key !== undefined ? opts.agent_key : this.selectedAgentKey
+      this._lastRequestOpts = {
+        template: opts.template || '',
+        fixture_id: opts.fixture_id || '',
+        skill_key: useSkill || '',
+        agent_key: useAgent || '',
+      }
       // 直连模式按碎片刻拼接，引擎模式按块拼接（见 _deltaGlue 说明）
       this._deltaGlue = this.currentMode === 'agent' ? '\n\n' : ''
       const body = { content: text }
       if (opts.template) body.template = opts.template
       if (opts.fixture_id) body.fixture_id = opts.fixture_id
+      if (useSkill) body.skill_key = useSkill
+      if (useAgent) body.agent_key = useAgent
       if (Array.isArray(opts.material_ids)) {
         body.material_ids = opts.material_ids
       } else if (this.sessionMaterials.length) {
@@ -489,6 +734,7 @@ export const useChatStore = defineStore('chat', {
         created_at: Math.floor(Date.now() / 1000),
       })
       let accepted = true
+      let hadError = false
       try {
         await this._consume(
           () =>
@@ -507,6 +753,7 @@ export const useChatStore = defineStore('chat', {
         if (this._runToken !== token) return false
         accepted = false
         if (e.name !== 'AbortError') {
+          hadError = true
           this._setError(e, '发送失败')
           // 服务端未受理（忙 409 / 校验 422 / 后端异常）且没有任何事件到达：
           // 用户消息未落库，回滚乐观消息，避免刷新后「凭空多一条没跑过的提问」
@@ -519,7 +766,12 @@ export const useChatStore = defineStore('chat', {
             this.picker = {
               open: true,
               template: null,
-              resend: { content: text, template: opts.template || '' },
+              resend: {
+                content: text,
+                template: opts.template || '',
+                skill_key: useSkill || '',
+                agent_key: useAgent || '',
+              },
             }
           }
         }
@@ -529,14 +781,154 @@ export const useChatStore = defineStore('chat', {
           this.running = false
           this._aborter = null
           this._streamSessionId = null
-          // 没收到终帧就结束了（异常/被拒）：已到的部分正文收尾显示，别让光标一直闪
-          if (this.streamText && !this.streamDone) {
+          this._markSessionRunning(sessionId, false)
+          const hasQueued = (this.queuedBySession[sessionId] || []).length > 0
+          const canAutoDrain = !hadError && !this.error && hasQueued && this.currentId === sessionId
+          // 没收到终帧就结束了（异常/被拒）：已到的部分正文收尾显示；若无正文则清空残留实时事件卡
+          if (this.streamText && (!this.streamDone || canAutoDrain)) {
             this.streamDone = true
-            this._flushStream()
+            if (canAutoDrain) {
+              this.streamShown = this.streamText.length
+              this._finalizeStream()
+            } else {
+              this._flushStream()
+            }
+          } else if (!this.streamText) {
+            this.liveEvents = []
+            this.reasoningText = ''
+          }
+          if (canAutoDrain) {
+            queueMicrotask(() => this._drainNextQueued(sessionId))
           }
         }
       }
       return accepted
+    },
+
+    /**
+     * 将一条内容排入指定会话的待发队列，待当前轮次正常完成后按序发送。
+     * @param {string} content 待发文本
+     * @param {number|null} [sessionId] 归属会话 ID
+     * @returns {boolean} 是否成功入队
+     */
+    enqueueMessage(content, sessionId = this.currentId) {
+      const text = String(content || '').trim()
+      if (!text || !sessionId) return false
+      const list = this.queuedBySession[sessionId] ? [...this.queuedBySession[sessionId]] : []
+      list.push({
+        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        content: text,
+        created_at: Math.floor(Date.now() / 1000),
+      })
+      this.queuedBySession[sessionId] = list
+      return true
+    },
+
+    /** 从待发队列移除指定条目（清理空列表键）。 */
+    removeQueuedMessage(qid, sessionId = this.currentId) {
+      if (!sessionId || !this.queuedBySession[sessionId]) return
+      const next = this.queuedBySession[sessionId].filter((item) => item.id !== qid)
+      if (next.length) this.queuedBySession[sessionId] = next
+      else delete this.queuedBySession[sessionId]
+    },
+
+    /** 将待发条目弹回草稿框继续编辑。 */
+    popQueuedToDraft(qid, sessionId = this.currentId) {
+      if (!sessionId || !this.queuedBySession[sessionId]) return
+      const target = this.queuedBySession[sessionId].find((item) => item.id === qid)
+      if (!target) return
+      this.removeQueuedMessage(qid, sessionId)
+      const cur = (this.draft || '').trim()
+      this.draft = cur ? `${cur}\n${target.content}` : target.content
+    },
+
+    /**
+     * 运行中途插入补充指令：agent 模式走 /inject 原生注入当前回合，
+     * 若本轮刚好结束（SESSION_NO_ACTIVE_RUN）则平滑退化为普通 send()；direct 模式转入待发队列。
+     * @param {string} content 补充文本
+     * @returns {Promise<{ok: boolean, injected?: boolean, queued?: boolean, fallback?: boolean}>}
+     */
+    async injectMessage(content) {
+      const text = String(content || '').trim()
+      const sid = this.currentId
+      if (!text || !sid || this.injecting) return { ok: false }
+      if (!this.running) {
+        const ok = await this.send(text)
+        return { ok, fallback: true }
+      }
+      if (this.currentMode === 'direct') {
+        this.enqueueMessage(text, sid)
+        return { ok: true, queued: true }
+      }
+      this.injecting = true
+      this.error = ''
+      this.errorDetail = null
+      try {
+        const data = await api.post(`${API}/${sid}/inject`, { content: text })
+        if (this.currentId === sid && data?.message_id && !this.messages.some((m) => m.id === data.message_id)) {
+          this.messages.push({
+            id: data.message_id,
+            role: 'user',
+            content: data.content || text,
+            events: [],
+            created_at: data.created_at || Math.floor(Date.now() / 1000),
+          })
+        }
+        return { ok: true, injected: true }
+      } catch (e) {
+        if (e?.type === 'SESSION_NO_ACTIVE_RUN') {
+          if (!this.running) {
+            const ok = await this.send(text)
+            return { ok, fallback: true }
+          }
+          this.enqueueMessage(text, sid)
+          return { ok: true, queued: true }
+        }
+        if (e?.type === 'SESSION_INJECT_UNSUPPORTED') {
+          this.enqueueMessage(text, sid)
+          return { ok: true, queued: true }
+        }
+        this._setError(e, '中途插话失败')
+        return { ok: false }
+      } finally {
+        this.injecting = false
+      }
+    },
+
+    /** 立即处理队列中某一条：agent 运行中直接插话；direct 运行中先停止本轮再发送；空闲直接发送。 */
+    async sendQueuedNow(qid) {
+      const sid = this.currentId
+      if (!sid) return false
+      const list = this.queuedBySession[sid] || []
+      const item = list.find((x) => x.id === qid)
+      if (!item) return false
+      this.removeQueuedMessage(qid, sid)
+      if (!this.running) {
+        return this.send(item.content)
+      }
+      if (this.currentMode === 'agent') {
+        const res = await this.injectMessage(item.content)
+        if (!res?.ok) {
+          this.queuedBySession[sid] = [item, ...(this.queuedBySession[sid] || [])]
+          return false
+        }
+        return true
+      }
+      await this.stop()
+      return this.send(item.content)
+    },
+
+    /** 本轮正常结束后，从指定会话队列取出第一条自动发出。 */
+    _drainNextQueued(sessionId) {
+      if (!sessionId || this.currentId !== sessionId || this.running) return
+      const list = this.queuedBySession[sessionId]
+      if (!Array.isArray(list) || !list.length) return
+      const [next, ...rest] = list
+      if (rest.length) this.queuedBySession[sessionId] = rest
+      else delete this.queuedBySession[sessionId]
+      if (next?.content) {
+        this.send(next.content)
+      }
     },
 
     /** 启动揭示定时器：匀速把 streamText 揭示出来，积压越多揭示越快。 */
@@ -566,7 +958,14 @@ export const useChatStore = defineStore('chat', {
       if (this.reasoningText.trim() && !events.some((e) => e.type === 'reasoning')) {
         events.push({ type: 'reasoning', data: { text: this.reasoningText } })
       }
-      if (text.trim()) {
+      const prev = this.messages[this.messages.length - 1]
+      const alreadyPersisted = Boolean(
+        prev
+        && prev.role === 'assistant'
+        && !isTempMessageId(prev.id)
+        && String(prev.content || '').trim() === text.trim(),
+      )
+      if (!alreadyPersisted && text.trim()) {
         this.messages.push({
           id: `tmp-a-${Date.now()}`,
           role: 'assistant',
@@ -575,7 +974,7 @@ export const useChatStore = defineStore('chat', {
           created_at: Math.floor(Date.now() / 1000),
         })
         this._refreshSessionList()
-      } else if (events.some((e) => REPORT_CARD_EVENTS.has(e.type))) {
+      } else if (!alreadyPersisted && events.some((e) => REPORT_CARD_EVENTS.has(e.type))) {
         // 直连通路偶有「只回候选/只挂包不写正文」的一轮（如候选澄清）：这类过程卡
         // 本身就是结果，不能随 liveEvents 一起丢掉，否则用户点完什么也看不到。
         this.messages.push({
@@ -585,6 +984,8 @@ export const useChatStore = defineStore('chat', {
           events,
           created_at: Math.floor(Date.now() / 1000),
         })
+      } else if (alreadyPersisted) {
+        this._refreshSessionList()
       }
       this.streamText = ''
       this.streamShown = 0
@@ -594,7 +995,11 @@ export const useChatStore = defineStore('chat', {
       // 落库 id 对齐：流式落地的是临时 id，冻结判断与后续按 id 定位都要真实 message_id。
       // 后台补齐即可（失败静默），用户点按钮前通常已完成，点按时还会再兜一次。
       const owner = this.messagesSessionId
-      if (owner != null && this.currentId === owner) this._syncMessageIds(owner)
+      if (owner != null && this.currentId === owner) {
+        this._syncMessageIds(owner)
+        this.loadSessionCredits(owner)
+        useAppStore().refreshMetrics().catch(() => {})
+      }
     },
 
     /** 立即揭示剩余文本（停止/出错时收尾，避免用户看着半截光标卡住）。 */
@@ -792,9 +1197,9 @@ export const useChatStore = defineStore('chat', {
     async setMode(mode) {
       const id = this.currentId
       if (!id || this.modeSaving) return false
-      const next = mode === 'agent' ? 'agent' : 'direct'
+      const next = mode === 'direct' ? 'direct' : 'agent'
       const session = this.sessions.find((s) => s.id === id)
-      const prev = session?.mode === 'agent' ? 'agent' : 'direct'
+      const prev = session?.mode === 'direct' ? 'direct' : 'agent'
       if (prev === next) return true
       this.modeSaving = true
       this.error = ''
@@ -807,7 +1212,7 @@ export const useChatStore = defineStore('chat', {
         return true
       } catch (e) {
         if (session) session.mode = prev
-        this._setError(e, '切换深度研究模式失败')
+        this._setError(e, '切换推演模式失败')
         return false
       } finally {
         this.modeSaving = false
@@ -942,10 +1347,13 @@ export const useChatStore = defineStore('chat', {
       await this.loadAvailableMaterials()
       if (!this.currentId) {
         this.pendingMaterialIds = cleanIds
-        await this.createSession()
+        await this.createSession({ mode: 'agent' })
       } else {
         const merged = [...new Set([...this.attachedMaterialIds, ...cleanIds])]
         await this.setSessionMaterials(merged)
+        if (!this.running && this.currentMode !== 'agent') {
+          await this.setMode('agent')
+        }
       }
     },
 
@@ -1007,6 +1415,8 @@ export const useChatStore = defineStore('chat', {
         if (pack) this._upsertPack(pack)
         this.packsError = ''
         this.packsErrorDetail = null
+        this.loadSessionCredits(id)
+        useAppStore().refreshMetrics().catch(() => {})
         return { ok: true, pack }
       } catch (e) {
         return { ok: false, error: e }
@@ -1098,10 +1508,56 @@ export const useChatStore = defineStore('chat', {
         const ok = await this.send(pending.resend.content, {
           fixture_id: fixture.fixture_id,
           template: pending.resend.template || undefined,
+          skill_key: pending.resend.skill_key || undefined,
+          agent_key: pending.resend.agent_key || undefined,
         })
         return { ok, pack: res.pack }
       }
       return { ok: true, pack: res.pack }
+    },
+
+    /**
+     * 解析最近一条用户提问正文（优先内存缓存，刷新后回溯当前消息列表）。
+     * @returns {string} 最近一条用户提问
+     */
+    _resolveLastUserContent() {
+      const cached = (this._lastUserContent || '').trim()
+      if (cached) return cached
+      for (let i = this.messages.length - 1; i >= 0; i -= 1) {
+        const m = this.messages[i]
+        if (m?.role === 'user' && String(m.content || '').trim()) {
+          return String(m.content).trim()
+        }
+      }
+      return ''
+    },
+
+    /**
+     * 未挂包回答下的一键「选场次 · 拉数据包」入口：选完比赛即挂载数据包并重发上一条问题。
+     */
+    openPickerForLastQuestion() {
+      if (this.running || !this.currentId) return
+      const content = this._resolveLastUserContent()
+      this.picker = {
+        open: true,
+        template: null,
+        resend: content ? { content, template: this._lastRequestOpts?.template || '' } : null,
+      }
+    },
+
+    /**
+     * 未挂包回答下的一键「切深度 Agent 自动查数」入口：切到深度研究模式并重发上一条问题。
+     * @returns {Promise<boolean>} 是否成功发起
+     */
+    async retryInAgentMode() {
+      if (this.running || this.modeSaving || !this.currentId) return false
+      const content = this._resolveLastUserContent()
+      if (this.currentMode !== 'agent') {
+        const ok = await this.setMode('agent')
+        if (!ok) return false
+      }
+      if (!content) return true
+      return this.send(content)
     },
 
     /**
@@ -1116,14 +1572,16 @@ export const useChatStore = defineStore('chat', {
         this._setError(res.error, '挂载候选比赛的数据失败')
         return false
       }
-      const content = this._lastUserContent
+      const content = this._resolveLastUserContent()
       if (!content) {
-        // 没有上下文可重发（例如历史会话里点的旧候选）：只挂包，让用户自己继续提问
+        // 没有上下文可重发：只挂包，让用户自己继续提问
         return true
       }
       return this.send(content, {
         fixture_id: candidate.fixture_id,
         template: this._lastRequestOpts?.template || undefined,
+        skill_key: this._lastRequestOpts?.skill_key || undefined,
+        agent_key: this._lastRequestOpts?.agent_key || undefined,
       })
     },
 
@@ -1290,10 +1748,22 @@ export const useChatStore = defineStore('chat', {
      */
     _onEvent(seq, payload, token) {
       if (token !== this._runToken) return
-      // 思考过程增量：直接累积展示（不做匀速揭示，避免拖慢正文出现）
+      // 所有带 seq 的帧（含增量流碎片）必须先做重放去重与位点推进，防止重连后正文重复拼接
+      if (seq != null) {
+        if (!this._consumedSeqs) this._consumedSeqs = new Set()
+        if (this._consumedSeqs.has(seq)) return
+        this._consumedSeqs.add(seq)
+        this._lastSeq = Math.max(this._lastSeq, seq)
+      }
+      const firstInTurn = !this._gotEvents
+      this._gotEvents = true
+      if (firstInTurn && !(this.current?.title || '').trim()) {
+        this._refreshSessionList()
+      }
+      // 思考过程增量：按当前通路胶水直接累积（直连碎片直拼，引擎按块分段）
       if (payload.type === 'reasoning_delta') {
         const part = payload.data?.text || ''
-        if (part) this.reasoningText += this.reasoningText ? '\n\n' + part : part
+        if (part) this.reasoningText += this.reasoningText ? this._deltaGlue + part : part
         return
       }
       // 用量帧：只记不看（直连通路会单独发 usage 事件，用量已并入 done 展示）
@@ -1310,15 +1780,6 @@ export const useChatStore = defineStore('chat', {
         }
         return
       }
-      // 同 seq 重放去重（复验反例5）：续传重放可能重复投递已消费事件，
-      // 重复终帧此前会生成两条助手消息。无 seq 的事件（理论不应出现）跳过去重。
-      if (seq != null) {
-        if (!this._consumedSeqs) this._consumedSeqs = new Set()
-        if (this._consumedSeqs.has(seq)) return
-        this._consumedSeqs.add(seq)
-        this._lastSeq = Math.max(this._lastSeq, seq)
-      }
-      this._gotEvents = true
       const { type, data } = payload
       if (type === 'text') {
         if (this._gotTerminal) return // 终帧已处理（无 seq 场景兜底）
@@ -1363,10 +1824,37 @@ export const useChatStore = defineStore('chat', {
           this.liveEvents.push(evt)
           this._ensureStreamTicker()
         }
+      } else if (type === 'user_injected') {
+        const msgId = data?.id ?? `tmp-u-inj-${seq ?? Date.now()}`
+        const text = String(data?.content || '').trim()
+        if (text && !this.messages.some((m) => m.id === msgId)) {
+          this.messages.push({
+            id: msgId,
+            role: 'user',
+            content: text,
+            events: [],
+            created_at: data?.created_at || Math.floor(Date.now() / 1000),
+          })
+        }
+      } else if (type === 'credits_usage') {
+        const evt = { seq, type, data }
+        const last = this.messages[this.messages.length - 1]
+        if (!this.streamText && last?.role === 'assistant') {
+          last.events = [...(last.events || []), evt]
+        } else {
+          this.liveEvents.push(evt)
+        }
+        if (this.currentId === (this._streamSessionId ?? this.currentId)) {
+          this.loadSessionCredits(this.currentId)
+          useAppStore().refreshMetrics().catch(() => {})
+        }
       } else {
         // tool_call / agent_spawn / agent_message / plan / notification / pack_loaded /
-        // web_search / match_candidates / 引擎通路 done
+        // reasoning / web_search / match_candidates / 引擎通路 done
         if (type === 'pack_loaded') this._upsertPack(data)
+        if (type === 'reasoning' && typeof data?.text === 'string' && data.text.trim()) {
+          this.reasoningText = data.text
+        }
         this.liveEvents.push({ seq, type, data })
       }
     },
@@ -1408,6 +1896,39 @@ export const useChatStore = defineStore('chat', {
       try {
         this.sessions = await api.get(API)
       } catch (e) { /* 静默：列表刷新失败不打扰用户，下次动作会重试 */ }
+    },
+
+    /** 内部加载会话点数汇总与明细（带竞态守卫）。 */
+    async _loadSessionCredits(sessionId, stillValid) {
+      if (!sessionId) return null
+      this.sessionCreditsLoading = true
+      try {
+        const data = await api.get(`${API}/${sessionId}/credits`)
+        if (stillValid && !stillValid()) return null
+        if (data && typeof data === 'object') {
+          this.sessionCredits = data
+          const target = this.sessions.find((s) => s.id === sessionId)
+          if (target) {
+            target.credits_used = Number(data.credits_charged || 0)
+            target.cloud_calls = Number(data.total_calls || 0)
+            target.cache_hits = Number(data.cache_hits || 0)
+          }
+          return data
+        }
+        return null
+      } catch {
+        return null
+      } finally {
+        if (!stillValid || stillValid()) {
+          this.sessionCreditsLoading = false
+        }
+      }
+    },
+
+    /** 公开刷新指定会话的点数汇总与明细（默认当前会话）。 */
+    async loadSessionCredits(sessionId = this.currentId) {
+      if (!sessionId) return null
+      return this._loadSessionCredits(sessionId, () => this.currentId === sessionId)
     },
 
     /**

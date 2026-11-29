@@ -15,7 +15,7 @@
       <div class="card-head-row">
         <QxcIcon name="studio-time" mount="tinted" size="18" />
         <h3>轻量定时调度中心</h3>
-        <span class="qxc-pill emerald">4 个本地周期任务</span>
+        <span class="qxc-pill emerald">{{ jobs.length || 5 }} 个本地周期任务</span>
         <span class="spacer" />
         <button class="qxc-btn qxc-btn-ghost qxc-btn-sm" type="button" :disabled="loading" @click="loadScheduler">
           <QxcIcon name="ui-refresh" size="14" />
@@ -38,7 +38,10 @@
           <div class="job-head">
             <div class="job-title-wrap">
               <b>{{ job.title || job.job_name }}</b>
-              <span v-if="job.zero_token" class="qxc-pill emerald">0 Token</span>
+              <span v-if="job.metered_credits" class="qxc-pill gold">
+                点数预算 · 今日 {{ job.credits_used_today ?? 0 }}/{{ job.daily_credit_limit ?? 300 }} 点
+              </span>
+              <span v-else-if="job.zero_token" class="qxc-pill emerald">0 Token</span>
               <span v-else class="qxc-pill gold">
                 消耗 LLM · 今日 {{ job.budget_used_today ?? 0 }}/{{ job.daily_budget ?? 3 }}
               </span>
@@ -96,6 +99,13 @@
           </div>
           <p v-if="job.last_summary" class="job-summary">{{ job.last_summary }}</p>
           <p v-if="job.last_error" class="job-err">{{ job.last_error }}</p>
+          <div v-if="job.job_name === 'cloud_prefetch'" class="job-extra-link">
+            <button
+              class="qxc-btn qxc-btn-ghost qxc-btn-sm"
+              type="button"
+              @click="router.push('/data?tab=cache')"
+            >配置订阅联赛、赛前补拉与缓存频率 →</button>
+          </div>
         </article>
       </div>
       <p v-else-if="!loading && !errorDetail" class="hint">暂无调度任务配置</p>
@@ -153,11 +163,13 @@
  * 轻量定时调度中心卡片组件，对接 /api/system/scheduler*。
  */
 import { onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import { api } from '../../api/client'
 import { useAppStore } from '../../stores/app'
 import QxcIcon from '../common/QxcIcon.vue'
 import ErrorNotice from '../common/ErrorNotice.vue'
 
+const router = useRouter()
 const app = useAppStore()
 const loading = ref(false)
 const busyJob = ref('')

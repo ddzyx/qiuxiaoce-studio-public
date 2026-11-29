@@ -79,36 +79,55 @@ if not defined PYEXE goto :no_python
 rem ---- 1.5 自动检测操作系统与架构 ----
 %PYEXE% "%HELPER%" env-detect --root "%ROOT%"
 
-rem ---- 2. 虚拟环境与依赖（指纹变化才重装）----
+rem ---- 2. 虚拟环境与依赖（四脚本统一 req-plan 选型、指纹 <文件名>:<sha256> 与降级）----
 if not exist "%VENVPY%" (
     echo 首次启动：创建虚拟环境 server\.venv ...
     %PYEXE% -m venv "%VENV%"
     if errorlevel 1 goto :venv_fail
 )
 
+set "PLAN_MODE="
+set "PLAN_REASON="
 set "REQ_FILE=%REQ%"
-set "REQ_HASH="
-for /f "usebackq delims=" %%H in (`%PYEXE% "%HELPER%" req-hash --file "%REQ_FILE%"`) do set "REQ_HASH=%%H"
-if not defined REQ_HASH goto :hash_fail
+set "REQ_KEY="
+set "FALLBACK_FILE="
+set "FALLBACK_KEY="
+set "UP_TO_DATE=0"
+for /f "usebackq tokens=1,* delims==" %%A in (`%PYEXE% "%HELPER%" req-plan --root "%ROOT%" --hash-file "%HASHFILE%"`) do (
+    if /i "%%A"=="MODE" set "PLAN_MODE=%%B"
+    if /i "%%A"=="REASON" set "PLAN_REASON=%%B"
+    if /i "%%A"=="REQ_FILE" set "REQ_FILE=%%B"
+    if /i "%%A"=="REQ_KEY" set "REQ_KEY=%%B"
+    if /i "%%A"=="FALLBACK_FILE" set "FALLBACK_FILE=%%B"
+    if /i "%%A"=="FALLBACK_KEY" set "FALLBACK_KEY=%%B"
+    if /i "%%A"=="UP_TO_DATE" set "UP_TO_DATE=%%B"
+)
+if not defined REQ_KEY goto :hash_fail
 
-set "OLD_HASH="
-if exist "%HASHFILE%" set /p OLD_HASH=<"%HASHFILE%"
-if /i "%REQ_HASH%"=="%OLD_HASH%" (
+if /i "%PLAN_MODE%"=="core" (
+    if /i "%PLAN_REASON%"=="keep_downgraded_core" (
+        echo 检测到当前环境已启用纯 Python 轻量模式，沿用轻量依赖清单（如需强切完整版可先 set QXC_FORCE_FULL_DEPS=1）。
+    ) else (
+        echo 已自动切换纯 Python 轻量依赖清单（适配当前架构/系统，支持直出报告与数据复盘全部核心功能）。
+    )
+)
+
+if "%UP_TO_DATE%"=="1" (
     echo 后端依赖已是最新（指纹未变），跳过安装。
 ) else (
+    set "FINAL_KEY=%REQ_KEY%"
     call :install_deps "%REQ_FILE%"
     if errorlevel 1 (
-        if exist "%REQ_CORE%" (
+        if defined FALLBACK_FILE if exist "%FALLBACK_FILE%" (
             echo 完整版 dsh 运行时安装失败，自动降级为纯 Python 轻量模式...
-            set "REQ_FILE=%REQ_CORE%"
-            for /f "usebackq delims=" %%H in (`%PYEXE% "%HELPER%" req-hash --file "%REQ_CORE%"`) do set "REQ_HASH=%%H"
-            call :install_deps "%REQ_CORE%"
+            call :install_deps "%FALLBACK_FILE%"
             if errorlevel 1 goto :deps_fail
+            set "FINAL_KEY=%FALLBACK_KEY%"
         ) else (
             goto :deps_fail
         )
     )
-    > "%HASHFILE%" echo %REQ_HASH%
+    > "%HASHFILE%" echo !FINAL_KEY!
     echo 后端依赖就绪。
 )
 
@@ -152,10 +171,22 @@ rem 后台等健康检查通过再开浏览器；前台留给服务进程，关�
 start "qxc-health" /b %PYEXE% "%HELPER%" wait-and-open --port %PORT% --host %PROBE_HOST% --timeout 60 --quiet
 %PYEXE% "%HELPER%" run-with-log --log "%LOG_FILE%" "%VENVPY%" "%ROOT%\server\entry.py"
 set "ENTRY_RC=%ERRORLEVEL%"
-if not "%ENTRY_RC%"=="0" echo 服务已退出（退出码 %ENTRY_RC%）。排障线索见日志：%LOG_FILE%
+if not "%ENTRY_RC%"=="0" (
+    echo 服务已退出（退出码 %ENTRY_RC%）。排障线索见日志：%LOG_FILE%
+    call :show_rescue
+)
 endlocal & exit /b %ENTRY_RC%
 
 rem ========================== 子过程 ==========================
+:show_rescue
+echo 提示：可双击打开本目录的零依赖离线急救页（无需 Python/Node）：
+echo   %ROOT%\rescue.html
+echo       打开后可一键复制脱敏求救指令给 WorkBuddy / 豆包工作台 / 千问工作台 / Codex 排查。
+if not "%QXC_NO_BROWSER%"=="1" if exist "%ROOT%\rescue.html" (
+    start "" "%ROOT%\rescue.html" >nul 2>&1
+)
+exit /b 0
+
 :install_deps
 set "CUR_REQ=%~1"
 echo 安装后端依赖（%CUR_REQ%）...
@@ -176,6 +207,7 @@ echo   https://www.python.org/downloads/windows/
 echo 安装时务必勾选 Add python.exe to PATH（或安装 py 启动器）。
 echo 国内镜像下载：https://mirrors.huaweicloud.com/python/
 echo.
+call :show_rescue
 pause
 endlocal & exit /b 1
 
@@ -184,6 +216,7 @@ echo.
 echo 安装包不完整：缺少 scripts\launcher_check.py，请重新下载完整的发行版 zip。
 echo 发布页：%RELEASE_URL%
 echo.
+call :show_rescue
 pause
 endlocal & exit /b 1
 
@@ -191,6 +224,7 @@ endlocal & exit /b 1
 echo.
 echo 创建虚拟环境失败（server\.venv）。请确认 Python 安装完整后重试。
 echo.
+call :show_rescue
 pause
 endlocal & exit /b 1
 
@@ -198,6 +232,7 @@ endlocal & exit /b 1
 echo.
 echo 无法计算依赖指纹（%REQ%），安装包可能不完整。
 echo.
+call :show_rescue
 pause
 endlocal & exit /b 1
 
@@ -205,6 +240,7 @@ endlocal & exit /b 1
 echo.
 echo 后端依赖安装失败，请检查网络后重试；国内网络可先设置 PIP_INDEX_URL=%MIRROR%
 echo.
+call :show_rescue
 pause
 endlocal & exit /b 1
 
@@ -214,6 +250,7 @@ echo 未找到构建好的页面（web\dist），且本机没有 Node.js 与 npm
 echo 请下载发行版 zip（已含页面）：%RELEASE_URL%
 echo 解压后双击本脚本即可，发行版 zip 不需要 Node.js。
 echo.
+call :show_rescue
 pause
 endlocal & exit /b 1
 
@@ -222,6 +259,7 @@ echo.
 echo 前端构建失败。可先删掉 web\node_modules\.vite 缓存后重试，
 echo 或直接下载已含页面的发行版 zip：%RELEASE_URL%
 echo.
+call :show_rescue
 pause
 endlocal & exit /b 1
 
@@ -229,6 +267,7 @@ endlocal & exit /b 1
 echo.
 echo 无法准备日志目录：%DATA_DIR%\logs
 echo.
+call :show_rescue
 pause
 endlocal & exit /b 1
 
@@ -239,5 +278,6 @@ endlocal & exit /b 0
 
 :fail
 echo.
+call :show_rescue
 pause
 endlocal & exit /b 1

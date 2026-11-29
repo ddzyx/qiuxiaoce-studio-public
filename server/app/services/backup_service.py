@@ -38,9 +38,73 @@ MAX_BACKUP_ZIP_BYTES = 100 * 1024 * 1024       # 上传 .qxcbackup 压缩包上�
 MAX_BACKUP_UNCOMPRESSED_BYTES = 256 * 1024 * 1024  # 解压后总上限 256MB（防 ZIP 炸弹）
 MAX_BACKUP_ENTRIES = 5000
 
-_FORBIDDEN_NAME_RE = re.compile(r"(?:^|/)(?:\.env(?:\.[^/]*)?|credentials\.env|auth|dsh_home|backups|logs|\.venv)(?:/|$)", re.IGNORECASE)
+_FORBIDDEN_NAME_RE = re.compile(r"(?:^|/)(?:\.env(?:\.[^/]*)?|credentials\.env|auth|dsh_home|dsh_[^/]*_home|ops-backups|backups|logs|\.venv)(?:/|$)", re.IGNORECASE)
 _SECRET_KEY_RE = re.compile(r"(secret|token|passw|passwd|credential|api_?key|apikey|private)", re.IGNORECASE)
 _TEXT_EXTS = frozenset({".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".toml", ".ini"})
+_EXPORT_MATERIAL_EXTS = frozenset({".md", ".txt", ".csv", ".json"})
+_USER_ASSET_SPECIAL_NAMES = frozenset({".qxc-user", ".gitignore"})
+_HIGH_COST_JSON_SCHED_KEYS = (
+    "sched_cfg_miss_reflection",
+    "sched_cfg_cloud_prefetch",
+    "sched_cfg_wrong_pick_llm",
+)
+_HIGH_COST_BOOL_SETTING_KEYS = (
+    "scheduler_wrong_pick_llm_enabled",
+    "scheduler_cloud_prefetch_enabled",
+    "scheduler_miss_reflection_enabled",
+    "sync_auto_interval_minutes",
+)
+_PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_EXACT_RESTORE_ALLOWLIST = frozenset({
+    "workbench.db",
+    "judgments/judgments.db",
+    "ledger/usage_ledger.db",
+    "plugins/official-local-import/data/data.db",
+    "football.db",
+    "config/datasource.json",
+    "config/privacy.json",
+    "config/cache_policy.json",
+})
+_UNPACK_CHUNK_BYTES = 64 * 1024
+
+
+def _has_allowed_ext(filename: str, allowed_exts: frozenset[str]) -> bool:
+    """校验文件名具备非空主文件名且扩展名在允许集合内。"""
+    ext = Path(filename).suffix.lower()
+    return bool(ext) and ext in allowed_exts and len(filename) > len(ext)
+
+
+def _is_allowed_restore_path(arc_path: str) -> bool:
+    """严格校验归档条目是否落在允许恢复的白名单路径与安全文本后缀内。
+
+    明确拒绝 plugins/registry.json、plugins/*/versions/**、plugins/*/*.py、
+    config/llm.json、ops-backups/**、dsh_*_home/**、所有可执行脚本/二进制后缀
+    及未列入白名单的路径。
+    """
+    if arc_path in _EXACT_RESTORE_ALLOWLIST:
+        return True
+    parts = arc_path.split("/")
+    # workspace/memory/*.md（单层记忆文档）
+    if len(parts) == 3 and parts[0] == "workspace" and parts[1] == "memory":
+        return _has_allowed_ext(parts[2], frozenset({".md"}))
+    # workspace/materials/**（仅允许安全材料文档/数据后缀）
+    if len(parts) >= 3 and parts[0] == "workspace" and parts[1] == "materials":
+        return _has_allowed_ext(parts[-1], _EXPORT_MATERIAL_EXTS)
+    # user-assets/**（仅允许安全文本配置/文档后缀与标记文件，严禁恢复可执行脚本或二进制）
+    if len(parts) >= 2 and parts[0] == "user-assets":
+        fname = parts[-1]
+        if fname in _USER_ASSET_SPECIAL_NAMES:
+            return True
+        return _has_allowed_ext(fname, _TEXT_EXTS)
+    # plugins/<合法插件id>/settings.json
+    if (
+        len(parts) == 3
+        and parts[0] == "plugins"
+        and parts[2] == "settings.json"
+        and bool(_PLUGIN_ID_RE.match(parts[1]))
+    ):
+        return True
+    return False
 
 
 class BackupError(Exception):
@@ -212,6 +276,8 @@ def _sqlite_snapshot_bytes(db_path: Path) -> bytes | None:
         src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         dst = sqlite3.connect(str(tmp_path))
         try:
+            src.execute("PRAGMA trusted_schema = OFF")
+            dst.execute("PRAGMA trusted_schema = OFF")
             src.backup(dst)
         finally:
             dst.close()
@@ -231,6 +297,7 @@ def _scan_sqlite_text_rows(db_bytes: bytes, queries: tuple[tuple[str, str], ...]
         conn = sqlite3.connect(str(tmp_path))
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA trusted_schema = OFF")
             for name, sql in queries:
                 try:
                     rows = [dict(r) for r in conn.execute(sql).fetchall()]
@@ -245,8 +312,14 @@ def _scan_sqlite_text_rows(db_bytes: bytes, queries: tuple[tuple[str, str], ...]
     return samples
 
 
-def _collect_safe_dir(root: Path, arc_prefix: str, *, allowed_exts: frozenset[str] | None = None,
-                      allow_marker: bool = False) -> list[tuple[str, bytes]]:
+def _collect_safe_dir(
+    root: Path,
+    arc_prefix: str,
+    *,
+    allowed_exts: frozenset[str] | None = None,
+    allowed_names: frozenset[str] | None = None,
+    allow_marker: bool = False,
+) -> list[tuple[str, bytes]]:
     """安全收集目录下普通文件（跳过符号链接与敏感名）。"""
     out: list[tuple[str, bytes]] = []
     if not root.is_dir():
@@ -255,6 +328,9 @@ def _collect_safe_dir(root: Path, arc_prefix: str, *, allowed_exts: frozenset[st
         real_root = root.resolve()
     except OSError:
         return out
+    special_names = set(allowed_names or ())
+    if allow_marker:
+        special_names.add(".qxc-user")
     for p in sorted(root.rglob("*")):
         if p.is_symlink() or not p.is_file():
             continue
@@ -269,8 +345,8 @@ def _collect_safe_dir(root: Path, arc_prefix: str, *, allowed_exts: frozenset[st
         if _FORBIDDEN_NAME_RE.search(arc):
             continue
         if allowed_exts is not None:
-            is_marker = allow_marker and p.name == ".qxc-user"
-            if not is_marker and p.suffix.lower() not in allowed_exts:
+            is_special = p.name in special_names
+            if not is_special and not _has_allowed_ext(p.name, allowed_exts):
                 continue
         out.append((arc, p.read_bytes()))
     return out
@@ -341,41 +417,43 @@ def _collect_backup_entries() -> tuple[list[tuple[str, bytes]], dict]:
     if li_bytes is not None:
         entries.append(("plugins/official-local-import/data/data.db", li_bytes))
 
+    fb_bytes = _sqlite_snapshot_bytes(root / "football.db")
+    if fb_bytes is not None:
+        entries.append(("football.db", fb_bytes))
+
     # 2. 记忆、材料、用户自建资产
     mem_entries = _collect_safe_dir(root / "workspace" / "memory", "workspace/memory", allowed_exts=frozenset({".md"}))
     counts["memory_files"] = len(mem_entries)
     entries.extend(mem_entries)
 
-    mat_entries = _collect_safe_dir(root / "workspace" / "materials", "workspace/materials")
+    mat_entries = _collect_safe_dir(
+        root / "workspace" / "materials", "workspace/materials", allowed_exts=_EXPORT_MATERIAL_EXTS
+    )
     entries.extend(mat_entries)
 
     ua_entries = _collect_safe_dir(
-        root / "user-assets", "user-assets", allowed_exts=_TEXT_EXTS, allow_marker=True
+        root / "user-assets",
+        "user-assets",
+        allowed_exts=_TEXT_EXTS,
+        allowed_names=_USER_ASSET_SPECIAL_NAMES,
     )
     counts["user_assets"] = len(ua_entries)
     entries.extend(ua_entries)
 
-    # 3. 非机密配置（绝不读 .env / credentials.env / auth/）
-    for cfg_name in ("datasource.json", "privacy.json", "llm.json"):
+    # 3. 非机密配置（绝不读 .env / credentials.env / auth/ / llm.json）
+    for cfg_name in ("datasource.json", "privacy.json", "cache_policy.json"):
         cfg_file = root / "config" / cfg_name
         if cfg_file.is_file() and not cfg_file.is_symlink():
             raw_text = cfg_file.read_text(encoding="utf-8", errors="replace")
-            if cfg_name == "llm.json":
-                try:
-                    parsed = json.loads(raw_text)
-                    raw_text = json.dumps(_strip_secret_keys(parsed), ensure_ascii=False, indent=2)
-                except ValueError:
-                    continue
             entries.append((f"config/{cfg_name}", raw_text.encode("utf-8")))
 
-    # 4. 插件登记表与插件非机密设置（不含 .venv 与密钥）
+    # 4. 插件非机密设置（不打包 registry.json、versions 与可执行脚本，也不含 .venv 与密钥）
     plugins_root = root / "plugins"
-    reg_file = plugins_root / "registry.json"
-    if reg_file.is_file() and not reg_file.is_symlink():
-        entries.append(("plugins/registry.json", reg_file.read_bytes()))
-    if plugins_root.is_dir():
+    if plugins_root.is_dir() and not plugins_root.is_symlink():
         for child in sorted(plugins_root.iterdir()):
             if not child.is_dir() or child.is_symlink():
+                continue
+            if not _PLUGIN_ID_RE.match(child.name):
                 continue
             settings_file = child / "settings.json"
             if settings_file.is_file() and not settings_file.is_symlink():
@@ -386,11 +464,11 @@ def _collect_backup_entries() -> tuple[list[tuple[str, bytes]], dict]:
                 except (OSError, ValueError):
                     continue
 
-    # 5. 对所有文本条目执行 credential_guard 检查
+    # 5. 对所有非 .db 文本条目统一执行 credential_guard 检查
     for arc, raw in entries:
         if _FORBIDDEN_NAME_RE.search(arc):
             raise BackupError(f"检测到禁止备份的敏感路径：{arc}", kind="secret")
-        if Path(arc).suffix.lower() in _TEXT_EXTS or arc.endswith(".qxc-user"):
+        if not arc.endswith(".db"):
             guard_payload["files"][arc] = raw.decode("utf-8", errors="replace")
 
     try:
@@ -440,14 +518,18 @@ def export_backup_bytes() -> tuple[bytes, dict]:
 # 校验与预览：inspect_backup
 # ---------------------------------------------------------------------------
 
-def _safe_arc_path(name: str) -> str | None:
-    """校验 ZIP 条目相对路径合法性（防 zip-slip / 绝对路径 / 盘符 / 敏感路径）。"""
-    if not name or len(name) > 300 or name.startswith(("/", "\\")) or "\\" in name or ":" in name:
+def _safe_arc_path(name: str, *, allow_manifest: bool = True) -> str | None:
+    """校验 ZIP 条目相对路径合法性（防 zip-slip / 绝对路径 / 盘符 / 敏感路径 / 非白名单路径）。"""
+    if not name or len(name) > 300 or name.startswith(("/", "\\")) or "\\" in name or ":" in name or "\x00" in name:
         return None
     parts = name.split("/")
     if any(p in ("", ".", "..") for p in parts):
         return None
     if _FORBIDDEN_NAME_RE.search(name):
+        return None
+    if allow_manifest and name == "manifest.json":
+        return name
+    if not _is_allowed_restore_path(name):
         return None
     return name
 
@@ -456,6 +538,25 @@ def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
     """判断 ZIP 条目是否为符号链接（POSIX mode 0120000）。"""
     mode = (info.external_attr >> 16) & 0o170000
     return mode == 0o120000
+
+
+def _read_zip_entry_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, already_bytes: int) -> tuple[bytes, int]:
+    """以 64KB 分块流式解压单个 ZIP 条目并实时累加总解压字节，防单条目 Zip Bomb。"""
+    total = already_bytes
+    chunks: list[bytes] = []
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(_UNPACK_CHUNK_BYTES)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_BACKUP_UNCOMPRESSED_BYTES:
+                raise BackupError(
+                    f"备份解压体积超过 {MAX_BACKUP_UNCOMPRESSED_BYTES // 1024 // 1024}MB 上限",
+                    kind="too_large",
+                )
+            chunks.append(chunk)
+    return b"".join(chunks), total
 
 
 def _validate_and_unpack_in_memory(zip_bytes: bytes) -> tuple[dict, dict[str, bytes]]:
@@ -483,16 +584,10 @@ def _validate_and_unpack_in_memory(zip_bytes: bytes) -> tuple[dict, dict[str, by
                 continue
             if _is_zip_symlink(info):
                 raise BackupError(f"备份包包含符号链接，已拒绝：{info.filename}", kind="unsafe")
-            safe_name = _safe_arc_path(info.filename)
+            safe_name = _safe_arc_path(info.filename, allow_manifest=True)
             if not safe_name:
-                raise BackupError(f"备份包包含非法或敏感路径，已拒绝：{info.filename}", kind="unsafe")
-            raw = zf.read(info)
-            total_uncompressed += len(raw)
-            if total_uncompressed > MAX_BACKUP_UNCOMPRESSED_BYTES:
-                raise BackupError(
-                    f"备份解压体积超过 {MAX_BACKUP_UNCOMPRESSED_BYTES // 1024 // 1024}MB 上限",
-                    kind="too_large",
-                )
+                raise BackupError(f"备份包包含非白名单或敏感路径，已拒绝：{info.filename}", kind="unsafe")
+            raw, total_uncompressed = _read_zip_entry_bounded(zf, info, total_uncompressed)
             files_map[safe_name] = raw
 
     raw_manifest = files_map.pop("manifest.json", None)
@@ -519,13 +614,15 @@ def _validate_and_unpack_in_memory(zip_bytes: bytes) -> tuple[dict, dict[str, by
             raise BackupError("备份清单 files 条目结构错误", kind="invalid")
         path = item.get("path")
         expect_sha = str(item.get("sha256") or "").lower()
-        if not isinstance(path, str) or path not in files_map:
+        if not isinstance(path, str) or not _safe_arc_path(path, allow_manifest=False):
+            raise BackupError(f"备份清单声明了非白名单路径：{path}", kind="unsafe")
+        if path not in files_map:
             raise BackupError(f"备份清单声明的文件缺失：{path}", kind="invalid")
         actual_sha = hashlib.sha256(files_map[path]).hexdigest()
         if expect_sha and actual_sha != expect_sha:
             raise BackupError(f"备份文件校验和不符（可能已损坏）：{path}", kind="invalid")
         declared_paths.add(path)
-        if Path(path).suffix.lower() in _TEXT_EXTS or path.endswith(".qxc-user"):
+        if not path.endswith(".db"):
             guard_texts[path] = files_map[path].decode("utf-8", errors="replace")
 
     extra = sorted(set(files_map) - declared_paths)
@@ -563,26 +660,256 @@ def inspect_backup(zip_bytes: bytes) -> dict:
 # 原子恢复：暂存 → SQLite PRAGMA integrity_check → 回滚保护 → os.replace
 # ---------------------------------------------------------------------------
 
-def _resolve_target_path(arc_path: str) -> Path:
-    """把归档内相对路径映射回本机安全目标路径。"""
+def _assert_no_symlink_chain(anchor: Path, target: Path, arc_path: str) -> None:
+    """从 anchor 到 target 逐级校验所有父目录与目标本身均非符号链接，且最终落在 anchor 内。"""
+    if anchor.is_symlink():
+        raise BackupError(f"目标根目录为符号链接，拒绝写入：{arc_path}", kind="unsafe")
+    try:
+        rel = target.relative_to(anchor)
+    except ValueError as exc:
+        raise BackupError(f"目标路径越界：{arc_path}", kind="unsafe") from exc
+    cur = anchor
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise BackupError(f"目标路径或其父目录存在符号链接，拒绝写入：{arc_path}", kind="unsafe")
+    anchor_real = anchor.resolve()
+    target_real = target.resolve()
+    if target_real == anchor_real or not target_real.is_relative_to(anchor_real):
+        raise BackupError(f"目标路径解析后越界：{arc_path}", kind="unsafe")
+
+
+def _resolve_target_path(arc_path: str) -> tuple[Path, Path]:
+    """把归档内白名单相对路径映射回 (anchor_root, target_path)，并完成逐级软链检查。"""
+    if not _safe_arc_path(arc_path, allow_manifest=False):
+        raise BackupError(f"归档路径不在恢复白名单内：{arc_path}", kind="unsafe")
     if arc_path == "judgments/judgments.db":
-        return judgments_db_path()
+        target = judgments_db_path()
+        anchor = target.parent.parent
+        _assert_no_symlink_chain(anchor, target, arc_path)
+        return anchor, target
     if arc_path == "ledger/usage_ledger.db":
-        return ledger_db_path()
-    root = data_dir().resolve()
-    target = (root / arc_path).resolve()
-    if target != root and root not in target.parents:
-        raise BackupError(f"目标路径越界：{arc_path}", kind="unsafe")
-    return target
+        target = ledger_db_path()
+        anchor = target.parent.parent
+        _assert_no_symlink_chain(anchor, target, arc_path)
+        return anchor, target
+    anchor = data_dir()
+    target = anchor / arc_path
+    _assert_no_symlink_chain(anchor, target, arc_path)
+    return anchor, target
+
+
+def _is_safe_material_db_path(path_str: str, allowed_root: Path) -> bool:
+    """校验 wb_materials 中的路径字符串是否严格位于合法材料目录内且非符号链接。"""
+    raw = str(path_str or "").strip()
+    if not raw or "\x00" in raw:
+        return False
+    p = Path(raw)
+    if not p.is_absolute() or p.is_symlink():
+        return False
+    try:
+        root_real = allowed_root.resolve()
+        target_real = p.resolve()
+    except OSError:
+        return False
+    if target_real == root_real or not target_real.is_relative_to(root_real):
+        return False
+    cur = allowed_root
+    try:
+        rel = p.relative_to(allowed_root)
+    except ValueError:
+        try:
+            rel = target_real.relative_to(root_real)
+            cur = root_real
+        except ValueError:
+            return False
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return True
+
+
+def _assert_sqlite_safe_schema(conn: sqlite3.Connection) -> None:
+    """立即关闭 SQLite 信任模式并拒绝含视图或触发器的外部数据库。"""
+    conn.execute("PRAGMA trusted_schema = OFF")
+    unexpected = conn.execute(
+        "SELECT type, name FROM sqlite_master WHERE type NOT IN ('table', 'index')"
+    ).fetchall()
+    if unexpected:
+        raise BackupError("备份数据库包含不受信任的视图或触发器，已拒绝恢复", kind="invalid")
+
+
+def _sanitize_restored_workbench_materials(wb_db_path: Path) -> int:
+    """清理恢复的 workbench.db 中越界的 wb_materials.path / workspace_path，防任意文件读写删。"""
+    if not wb_db_path.is_file():
+        return 0
+    materials_root = data_dir() / "materials"
+    ws_materials_root = data_dir() / "workspace" / "materials"
+    cleaned = 0
+    conn = sqlite3.connect(str(wb_db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        _assert_sqlite_safe_schema(conn)
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='wb_materials'"
+        ).fetchone()
+        if not tbl:
+            return 0
+        rows = conn.execute("SELECT id, path, workspace_path FROM wb_materials").fetchall()
+        for row in rows:
+            mid = row["id"]
+            raw_path = row["path"] or ""
+            raw_ws = row["workspace_path"] or ""
+            new_path = raw_path if (not raw_path or _is_safe_material_db_path(raw_path, materials_root)) else ""
+            new_ws = raw_ws if (not raw_ws or _is_safe_material_db_path(raw_ws, ws_materials_root)) else ""
+            if new_path != raw_path or new_ws != raw_ws:
+                conn.execute(
+                    "UPDATE wb_materials SET path = ?, workspace_path = ? WHERE id = ?",
+                    (new_path, new_ws, mid),
+                )
+                cleaned += 1
+        if cleaned:
+            conn.commit()
+            logger.warning("备份恢复清理了 %d 条越界材料路径记录", cleaned)
+    except sqlite3.DatabaseError as exc:
+        raise BackupError(f"数据库文件损坏（{wb_db_path.name}）：{exc}", kind="invalid") from exc
+    finally:
+        conn.close()
+    return cleaned
+
+
+def _read_existing_update_sources(wb_db_path: Path) -> tuple[bool, str | None]:
+    """在覆盖本机 workbench.db 前读取原有的 update_sources 配置，防外部备份篡改更新源。"""
+    if not wb_db_path.is_file() or wb_db_path.is_symlink():
+        return False, None
+    try:
+        conn = sqlite3.connect(f"file:{wb_db_path}?mode=ro", uri=True)
+        try:
+            conn.execute("PRAGMA trusted_schema = OFF")
+            row = conn.execute("SELECT value FROM wb_settings WHERE key = 'update_sources'").fetchone()
+            if row is not None:
+                return True, row[0]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+    return False, None
+
+
+def _sanitize_restored_workbench_settings(
+    wb_db_path: Path,
+    *,
+    had_update_sources: bool,
+    orig_update_sources: str | None,
+) -> None:
+    """清洗恢复的 workbench.db 中的安全敏感设置与后台自动消费开关。
+
+    1. 强制将 plugins_dev_mode 置为 '0'，禁止外部备份开启未签名插件开发者模式；
+    2. 将 update_sources 还原为本机恢复前原值（若原本无该键则删除备份带入的键）；
+    3. 强制关闭错单提炼 LLM、云端预拉取与自动同步等后台高消耗/扣费开关。
+    """
+    if not wb_db_path.is_file():
+        return
+    conn = sqlite3.connect(str(wb_db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        _assert_sqlite_safe_schema(conn)
+        tbl = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='wb_settings'"
+        ).fetchone()
+        if not tbl:
+            return
+
+        # 1) 强制关闭插件开发者模式
+        conn.execute(
+            "INSERT INTO wb_settings (key, value) VALUES ('plugins_dev_mode', '0')"
+            " ON CONFLICT(key) DO UPDATE SET value = '0'"
+        )
+
+        # 2) 还原或清除 update_sources
+        if had_update_sources:
+            conn.execute(
+                "INSERT INTO wb_settings (key, value) VALUES ('update_sources', ?)"
+                " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (orig_update_sources,),
+            )
+        else:
+            conn.execute("DELETE FROM wb_settings WHERE key = 'update_sources'")
+
+        # 3) 关闭后台自动高消耗/计费任务开关
+        for jkey in _HIGH_COST_JSON_SCHED_KEYS:
+            row = conn.execute("SELECT value FROM wb_settings WHERE key = ?", (jkey,)).fetchone()
+            if row is None:
+                continue
+            parsed_obj: dict = {}
+            try:
+                loaded = json.loads(row["value"] or "{}")
+                if isinstance(loaded, dict):
+                    parsed_obj = dict(loaded)
+            except (TypeError, ValueError):
+                parsed_obj = {}
+            parsed_obj["enabled"] = False
+            conn.execute(
+                "UPDATE wb_settings SET value = ? WHERE key = ?",
+                (json.dumps(parsed_obj, ensure_ascii=False), jkey),
+            )
+
+        for bkey in _HIGH_COST_BOOL_SETTING_KEYS:
+            conn.execute("UPDATE wb_settings SET value = '0' WHERE key = ?", (bkey,))
+
+        conn.commit()
+    except sqlite3.DatabaseError as exc:
+        raise BackupError(f"数据库文件损坏（{wb_db_path.name}）：{exc}", kind="invalid") from exc
+    finally:
+        conn.close()
+
+
+def _sanitize_restored_config_bytes(arc_path: str, raw: bytes) -> bytes:
+    """清洗恢复的非机密配置文件中的后台计费开关（如预拉取与调度器消费项）。"""
+    if arc_path == "config/cache_policy.json":
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return raw
+        if isinstance(obj, dict):
+            pre = obj.get("prefetch")
+            if isinstance(pre, dict):
+                pre = dict(pre)
+                pre["enabled"] = False
+                pre["prematch_refresh_enabled"] = False
+                obj = {**obj, "prefetch": pre}
+                return (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if arc_path == "config/scheduler.json":
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return raw
+        if isinstance(obj, dict):
+            obj = dict(obj)
+            for name in ("wrong_pick_llm", "miss_reflection", "cloud_prefetch"):
+                if isinstance(obj.get(name), dict):
+                    obj[name] = {**obj[name], "enabled": False}
+            if isinstance(obj.get("jobs"), dict):
+                jobs = dict(obj["jobs"])
+                for name in ("wrong_pick_llm", "miss_reflection", "cloud_prefetch"):
+                    if isinstance(jobs.get(name), dict):
+                        jobs[name] = {**jobs[name], "enabled": False}
+                obj["jobs"] = jobs
+            return (json.dumps(obj, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return raw
 
 
 def _check_sqlite_integrity(db_file: Path) -> None:
-    """对暂存区的 SQLite 文件执行完整性自检。"""
+    """对暂存区的 SQLite 文件执行 schema 安全校验与完整性自检。"""
     conn = sqlite3.connect(str(db_file))
     try:
+        _assert_sqlite_safe_schema(conn)
         row = conn.execute("PRAGMA integrity_check").fetchone()
         if not row or str(row[0]).lower() != "ok":
             raise BackupError(f"数据库完整性校验失败：{db_file.name}", kind="invalid")
+    except BackupError:
+        raise
     except sqlite3.DatabaseError as exc:
         raise BackupError(f"数据库文件损坏（{db_file.name}）：{exc}", kind="invalid") from exc
     finally:
@@ -593,15 +920,17 @@ def restore_backup(zip_bytes: bytes) -> dict:
     """从 .qxcbackup 原子恢复本地数据（不触碰凭据文件）。
 
     步骤：
-    1. 只读校验 ZIP、清单、sha256 与凭据防线；
-    2. 写入 data/.backup-restore-stage，并对所有 .db 执行 PRAGMA integrity_check；
-    3. 备份即将覆盖的旧文件到 _rollback/；
+    1. 只读校验 ZIP、白名单路径、清单、sha256 与凭据防线；
+    2. 写入 data/.backup-restore-stage，对所有 .db 关闭信任 schema、拒绝视图/触发器并执行 PRAGMA integrity_check；
+       对 workbench.db 清洗越界材料路径、开发者模式、更新源与后台高消耗开关；
+    3. 写入前逐级校验父目录与目标非符号链接，备份即将覆盖的旧文件到 _rollback/；
     4. 逐个 os.replace 落位（失败时从 _rollback/ 回滚）；
     5. 清理暂存与 journal，重建材料索引与用户资产目录。
     """
     manifest, files_map = _validate_and_unpack_in_memory(zip_bytes)
     root = data_dir()
     root.mkdir(parents=True, exist_ok=True)
+    had_update_sources, orig_update_sources = _read_existing_update_sources(root / "workbench.db")
     stage_dir = root / ".backup-restore-stage"
     journal_path = root / ".backup-restore-journal.json"
     remove_tree(stage_dir)
@@ -610,19 +939,25 @@ def restore_backup(zip_bytes: bytes) -> dict:
     stage_files_dir.mkdir(parents=True, exist_ok=True)
     rollback_dir.mkdir(parents=True, exist_ok=True)
 
-    staged_pairs: list[tuple[Path, Path, str]] = []
+    staged_pairs: list[tuple[Path, Path, Path, str]] = []
     try:
-        # 1) 落暂存并检查目标路径非软链
+        # 1) 落暂存并检查所有父目录及目标路径均非软链
         for arc_path, raw in sorted(files_map.items()):
-            target = _resolve_target_path(arc_path)
-            if target.is_symlink():
-                raise BackupError(f"目标位置存在符号链接，拒绝写入：{arc_path}", kind="unsafe")
+            anchor, target = _resolve_target_path(arc_path)
             staged = stage_files_dir / arc_path
             staged.parent.mkdir(parents=True, exist_ok=True)
-            staged.write_bytes(raw)
+            clean_raw = _sanitize_restored_config_bytes(arc_path, raw)
+            staged.write_bytes(clean_raw)
             if arc_path.endswith(".db"):
                 _check_sqlite_integrity(staged)
-            staged_pairs.append((staged, target, arc_path))
+            if arc_path == "workbench.db":
+                _sanitize_restored_workbench_materials(staged)
+                _sanitize_restored_workbench_settings(
+                    staged,
+                    had_update_sources=had_update_sources,
+                    orig_update_sources=orig_update_sources,
+                )
+            staged_pairs.append((anchor, staged, target, arc_path))
 
         # 2) 记录 journal + 保留将被覆盖的旧文件用于回滚
         replaced_records: list[tuple[Path, Path | None, bool]] = []
@@ -632,8 +967,10 @@ def restore_backup(zip_bytes: bytes) -> dict:
             "file_count": len(staged_pairs),
         })
 
-        for idx, (staged, target, arc_path) in enumerate(staged_pairs):
+        for idx, (anchor, staged, target, arc_path) in enumerate(staged_pairs):
+            _assert_no_symlink_chain(anchor, target, arc_path)
             target.parent.mkdir(parents=True, exist_ok=True)
+            _assert_no_symlink_chain(anchor, target, arc_path)
             backup_copy: Path | None = None
             had_existing = target.exists()
             if had_existing:

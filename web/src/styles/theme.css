@@ -675,6 +675,7 @@ textarea::placeholder {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
   margin-bottom: 14px;
   min-height: 28px;
 }
@@ -683,9 +684,18 @@ textarea::placeholder {
   font-size: 15px;
   font-weight: 800;
   color: var(--ink-1);
+  min-width: 0;
 }
 .card-head-row .spacer {
   flex: 1;
+  min-width: 8px;
+}
+
+.table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .kv-list {
@@ -856,6 +866,42 @@ textarea::placeholder {
   font-variant-numeric: tabular-nums;
 }
 
+/* 可点击本地工作区/项目文件路径胶囊（DSH / Antigravity 产物点击体验） */
+.qxc-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 8px;
+  margin: 0 2px;
+  border-radius: 7px;
+  border: 1px solid rgba(5, 150, 105, 0.28);
+  background: var(--pitch-50);
+  color: var(--pitch-800);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.86em;
+  font-weight: 600;
+  line-height: 1.45;
+  vertical-align: baseline;
+  cursor: pointer;
+  text-decoration: none;
+  transition: all var(--qxc-motion);
+}
+.qxc-file-chip:hover {
+  border-color: var(--pitch-600);
+  background: #d1fae5;
+  color: var(--pitch-900);
+  box-shadow: 0 2px 8px rgba(5, 150, 105, 0.14);
+}
+.qxc-file-chip-ico {
+  flex-shrink: 0;
+  color: var(--pitch-600);
+}
+.qxc-file-chip-label {
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
 @media (max-width: 767px) {
   .qxc-page-shell {
     padding: 14px 14px 28px;
@@ -869,5 +915,11 @@ textarea::placeholder {
   .page-head > div:first-child {
     flex: 1 1 100%;
     min-width: 0;
+  }
+  .card-head-row h3 {
+    flex: 1 1 auto;
+  }
+  .card-head-row .spacer {
+    display: none;
   }
 }

@@ -57,7 +57,7 @@
           </button>
         </div>
 
-        <div class="league-filter">
+        <div ref="leagueBoxEl" class="league-filter" @keydown.esc.stop="dismissLeagueDropdown">
           <div class="search-wrap">
             <QxcIcon name="ui-search" :size="14" class="search-ico" />
             <input
@@ -68,7 +68,7 @@
             />
           </div>
           <ul v-if="leagueOpts.length" class="opts">
-            <li v-for="l in leagueOpts" :key="l.league_id" @click="pickLeague(l)">
+            <li v-for="l in leagueOpts" :key="l.league_id" @mousedown.prevent="pickLeague(l)">
               <span>{{ l.name_zh || l.name }}</span>
               <em>{{ l.country }}</em>
             </li>
@@ -464,6 +464,7 @@ const loading = ref(false)
 const queriedOnce = ref(false)
 const error = ref('')
 const errorDetail = ref(null)
+const leagueBoxEl = ref(null)
 const league = ref(null)
 const leagueKw = ref('')
 const leagueOpts = ref([])
@@ -541,24 +542,29 @@ const fixtureGroups = computed(() => {
 })
 
 let fixtureReq = 0
+let lastInflightKey = ''
 async function loadFixtures() {
   const day = String(date.value || '').trim()
   if (!DATE_RE.test(day) || Number.isNaN(new Date(`${day}T00:00:00`).getTime())) {
     fixtureReq += 1
+    lastInflightKey = ''
     loading.value = false
     error.value = ''
     errorDetail.value = null
     fixtures.value = []
     return
   }
+  const query = { date: day, limit: 200 }
+  if (league.value) query.league_id = league.value.league_id
+  const reqKey = JSON.stringify(query)
+  if (loading.value && reqKey === lastInflightKey) return
+  lastInflightKey = reqKey
   const req = ++fixtureReq
   queriedOnce.value = true
   loading.value = true
   error.value = ''
   errorDetail.value = null
   try {
-    const query = { date: day, limit: 200 }
-    if (league.value) query.league_id = league.value.league_id
     const rows = await api.get(`${API}/fixtures`, { query })
     if (req !== fixtureReq) return
     fixtures.value = Array.isArray(rows) ? rows : []
@@ -569,7 +575,10 @@ async function loadFixtures() {
     errorDetail.value = e?.type ? e : null
     fixtures.value = []
   } finally {
-    if (req === fixtureReq) loading.value = false
+    if (req === fixtureReq) {
+      loading.value = false
+      lastInflightKey = ''
+    }
   }
 }
 
@@ -589,9 +598,17 @@ function goToday() {
 }
 
 let leagueReq = 0
+/** 收起联赛候选浮层并作废未落地的防抖与在途检索结果。 */
+function dismissLeagueDropdown() {
+  clearTimeout(leagueTimer)
+  leagueReq++
+  leagueOpts.value = []
+}
+
 function onLeagueInput() {
   clearTimeout(leagueTimer)
   if (!leagueKw.value.trim()) {
+    leagueReq++
     leagueOpts.value = []
     return
   }
@@ -600,7 +617,9 @@ function onLeagueInput() {
   leagueTimer = setTimeout(async () => {
     try {
       const rows = await api.get(`${API}/leagues/search`, { query: { keyword: kw } })
-      if (req === leagueReq) leagueOpts.value = Array.isArray(rows) ? rows : []
+      if (req === leagueReq && kw.trim() === leagueKw.value.trim()) {
+        leagueOpts.value = Array.isArray(rows) ? rows : []
+      }
     } catch {
       if (req === leagueReq) leagueOpts.value = []
     }
@@ -608,13 +627,14 @@ function onLeagueInput() {
 }
 
 function pickLeague(l) {
+  dismissLeagueDropdown()
   league.value = l
   leagueKw.value = ''
-  leagueOpts.value = []
   loadFixtures()
 }
 
 function clearLeague() {
+  dismissLeagueDropdown()
   league.value = null
   loadFixtures()
 }
@@ -623,7 +643,8 @@ async function goAnalyzeFixture(f) {
   if (!f?.fixture_id || app.readonly) return
   startingId.value = f.fixture_id
   try {
-    if (!chat.currentId) await chat.createSession()
+    if (!chat.currentId) await chat.createSession({ mode: 'agent' })
+    else if (!chat.running && chat.currentMode !== 'agent') await chat.setMode('agent')
     if (chat.currentId) {
       await chat.attachPack(f.fixture_id)
     }
@@ -707,7 +728,16 @@ async function loadTeam(id) {
   }
 }
 
+/** 点击联赛筛选容器外部时收起候选浮层。 */
+function onDocMouseDown(e) {
+  if (!leagueOpts.value.length) return
+  if (leagueBoxEl.value && !leagueBoxEl.value.contains(e.target)) {
+    dismissLeagueDropdown()
+  }
+}
+
 onMounted(() => {
+  document.addEventListener('mousedown', onDocMouseDown)
   loadFieldDefs()
   if (!props.isMetered) loadFixtures()
 })
@@ -715,6 +745,7 @@ onMounted(() => {
 onUnmounted(() => {
   clearTimeout(leagueTimer)
   clearTimeout(teamTimer)
+  document.removeEventListener('mousedown', onDocMouseDown)
 })
 </script>
 
@@ -1255,6 +1286,23 @@ onUnmounted(() => {
   }
   .kw-input.wide {
     min-width: 220px;
+  }
+}
+
+@media (max-width: 640px) {
+  .team-item {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+  .t-name {
+    min-width: 0;
+  }
+  .t-en {
+    flex: 1 1 100%;
+    padding-left: 26px;
+  }
+  .t-country {
+    margin-left: 26px;
   }
 }
 </style>

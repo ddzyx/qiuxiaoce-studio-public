@@ -347,7 +347,12 @@ class _FakeMeteredProc:
     state = "ok"
     last_error = ""
     prefix = "fm"
-    capabilities = {"source_name": "fake_cloud", "metered": True, "tools": ["get_team"]}
+    capabilities = {
+        "source_name": "fake_cloud",
+        "metered": True,
+        "tools": ["get_team", "get_standings"],
+        "free_tools": ["get_standings"],
+    }
 
     def alive(self) -> bool:
         return True
@@ -375,6 +380,10 @@ check("metered 源在上限 3 次内正常放行、第 4 次硬熔断返回 METE
       and (r4.get("error") or {}).get("type") == "METERED_BUDGET_EXCEEDED"
       and r4.get("data") is None,
       str(r4)[:220])
+r_free = dsr._invoke(fake_proc, "get_standings", {"league_id": "fm:39"})  # type: ignore[arg-type]
+check("free_tools（如 get_standings）不受单轮计费熔断上限拦截",
+      not r_free.get("error"),
+      str(r_free)[:160])
 dsr.reset_metered_budget()
 r5 = dsr._invoke(fake_proc, "get_team", {"team_id": "fm:5"})  # type: ignore[arg-type]
 check("reset_metered_budget() 重置后可继续调用", not r5.get("error"), str(r5)[:160])

@@ -514,6 +514,91 @@ def cmd_req_hash(args) -> int:
     return EXIT_OK
 
 
+def resolve_req_plan(
+    root: Path,
+    hash_file: Path,
+    *,
+    force_full: bool = False,
+    env_info: dict = None,
+) -> dict:
+    """统一计算四个启动/更新脚本的依赖选型、标准指纹与降级目标。
+
+    规则（start.sh / update.sh / start.bat / update.bat 100% 共用）：
+    1. 指纹格式统一为 `<文件名>:<sha256>`（如 `requirements.txt:<hex>` 或 `requirements-core.txt:<hex>`）；
+    2. 平台检测推荐轻量模式，或当前已降级为轻量模式（.qxc-req-hash 记录了 requirements-core.txt）
+       且未显式设 force_full 时，一律保持轻量模式，不再反复试装完整版；
+    3. 仅当目标指纹与已有指纹精确一致时判定 up_to_date=True。
+    """
+    full_req = (root / "server" / "requirements.txt").resolve()
+    core_req = (root / "server" / "requirements-core.txt").resolve()
+    if not full_req.is_file():
+        raise FileNotFoundError(f"缺少依赖清单：{full_req}")
+
+    full_hash = hashlib.sha256(full_req.read_bytes()).hexdigest()
+    full_key = f"{full_req.name}:{full_hash}"
+
+    has_core = core_req.is_file()
+    core_hash = hashlib.sha256(core_req.read_bytes()).hexdigest() if has_core else ""
+    core_key = f"{core_req.name}:{core_hash}" if has_core else ""
+
+    old_raw = _read_text_safe(hash_file).strip()
+    prev_is_core = bool(
+        has_core
+        and (
+            old_raw.startswith(f"{core_req.name}:")
+            or (old_raw and old_raw == core_hash)
+        )
+    )
+
+    info = env_info if isinstance(env_info, dict) else detect_environment(root)
+    rec_rel = str(info.get("recommended_req_file") or "server/requirements.txt")
+
+    if has_core and rec_rel == "server/requirements-core.txt":
+        target_req, target_key, mode, reason = core_req, core_key, "core", "platform_recommended"
+    elif has_core and prev_is_core and not force_full:
+        target_req, target_key, mode, reason = core_req, core_key, "core", "keep_downgraded_core"
+    else:
+        target_req, target_key, mode, reason = full_req, full_key, "full", "default_full"
+
+    fallback_file = str(core_req) if (mode == "full" and has_core) else ""
+    fallback_key = core_key if (mode == "full" and has_core) else ""
+    up_to_date = bool(old_raw and old_raw == target_key)
+    return {
+        "mode": mode,
+        "reason": reason,
+        "req_file": str(target_req),
+        "req_name": target_req.name,
+        "req_key": target_key,
+        "fallback_file": fallback_file,
+        "fallback_key": fallback_key,
+        "up_to_date": up_to_date,
+    }
+
+
+def cmd_req_plan(args) -> int:
+    """输出统一的依赖选型与指纹计划（支持 --json 与行式 kv，供 sh/bat 共用）。"""
+    root = Path(args.root).expanduser().resolve()
+    hash_file = Path(args.hash_file).expanduser()
+    force_full = bool(args.force_full or (os.environ.get("QXC_FORCE_FULL_DEPS") or "").strip() in ("1", "true", "yes"))
+    try:
+        plan = resolve_req_plan(root, hash_file, force_full=force_full)
+    except Exception as exc:  # noqa: BLE001
+        warn(f"错误：无法计算依赖安装计划（{exc}）")
+        return EXIT_FAIL
+    if getattr(args, "json", False):
+        say(json.dumps(plan, ensure_ascii=False))
+        return EXIT_OK
+    say(f"MODE={plan['mode']}")
+    say(f"REASON={plan['reason']}")
+    say(f"REQ_FILE={plan['req_file']}")
+    say(f"REQ_NAME={plan['req_name']}")
+    say(f"REQ_KEY={plan['req_key']}")
+    say(f"FALLBACK_FILE={plan['fallback_file']}")
+    say(f"FALLBACK_KEY={plan['fallback_key']}")
+    say(f"UP_TO_DATE={'1' if plan['up_to_date'] else '0'}")
+    return EXIT_OK
+
+
 def cmd_log_path(args) -> int:
     """打印当天日志的绝对路径，并确保其父目录存在。"""
     data_dir = Path(args.data_dir).expanduser()
@@ -570,6 +655,13 @@ def build_parser() -> argparse.ArgumentParser:
     hasher = sub.add_parser("req-hash", help="打印依赖文件 sha256 指纹")
     hasher.add_argument("--file", required=True, help="依赖文件路径，如 server/requirements.txt")
     hasher.set_defaults(func=cmd_req_hash)
+
+    req_plan = sub.add_parser("req-plan", help="计算统一依赖选型、标准指纹与降级目标")
+    req_plan.add_argument("--root", required=True, help="项目根目录")
+    req_plan.add_argument("--hash-file", required=True, help=".qxc-req-hash 文件路径")
+    req_plan.add_argument("--force-full", action="store_true", help="忽略已降级轻量状态，强制尝试完整版")
+    req_plan.add_argument("--json", action="store_true", help="输出机器可读 JSON")
+    req_plan.set_defaults(func=cmd_req_plan)
 
     log_path = sub.add_parser("log-path", help="打印当天日志路径并建好目录")
     log_path.add_argument("--data-dir", required=True, help="数据根目录，如 <仓库>/data")

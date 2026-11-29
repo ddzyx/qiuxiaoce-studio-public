@@ -59,9 +59,12 @@ MATERIAL_TEXT_EXT = (".md", ".txt", ".csv", ".json")
 MATERIAL_MAX_FILE = 256 * 1024
 MATERIAL_MAX_TOTAL = 2 * 1024 * 1024
 
-# 用户自建资产（data/user-assets/）：随快照同步的只有文本文件与 .qxc-user 标记；
+# 用户自建资产（data/user-assets/）：随快照同步的只有白名单内的文本文件与 .qxc-user 标记；
+# 导出、预览、恢复严格共用同一份白名单，防止导得出来却恢复失败。
 # 单篇 256KB、合计 5MB（文档 10.4 定版）。二进制资产（图片等）不参与同步。
 USER_ASSET_TEXT_EXT = (".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".toml", ".ini")
+USER_ASSET_SYNC_DIRS = ("skills", "agents", "report-prompts", "overrides", "support-kb")
+USER_ASSET_SYNC_FILES = ("dev-presets.json",)
 USER_ASSET_MARKER = ".qxc-user"
 USER_ASSET_MAX_FILE = 256 * 1024
 USER_ASSET_MAX_TOTAL = 5 * 1024 * 1024
@@ -578,12 +581,13 @@ def _relative_text_files(root, *, limit_file: int, limit_total: int,
 
 
 def _collect_user_assets() -> tuple[list[dict], list[str]]:
-    """收集用户自建资产（data/user-assets/ 下文本文件 + .qxc-user 标记）。
+    """收集用户自建资产（data/user-assets/ 下白名单内文本文件 + .qxc-user 标记）。
 
-    这些是用户自己写的 Skill / Agent 角色，属于「换设备后还想要」的数据；
-    二进制资产、插件私有数据与凭据一律不收集（凭据不在这个目录，另由 credential_guard 兜底）。
+    导出端与恢复端共用 `_asset_rel_ok()` 白名单（skills/、agents/、report-prompts/、
+    overrides/、support-kb/ 及 dev-presets.json），白名单外文件一律跳过不进快照，
+    避免出现能导出却在预览/恢复阶段整包被拒的问题。
     """
-    items, skipped, _ = _relative_text_files(
+    raw_items, skipped, _ = _relative_text_files(
         USER_ASSETS_DIR,
         limit_file=USER_ASSET_MAX_FILE,
         limit_total=USER_ASSET_MAX_TOTAL,
@@ -591,6 +595,13 @@ def _collect_user_assets() -> tuple[list[dict], list[str]]:
         extra_names=(USER_ASSET_MARKER,),
         skip_names=(".env",),
     )
+    items: list[dict] = []
+    for item in raw_items:
+        rel = item.get("path") or ""
+        if _asset_rel_ok(rel):
+            items.append(item)
+        else:
+            skipped.append(rel)
     return items, skipped
 
 
@@ -857,26 +868,28 @@ def _decode(envelope: dict) -> dict:
 # ---------------------------------------------------------------------------
 
 def _asset_rel_ok(rel: str) -> bool:
-    """用户资产相对路径是否可信：只允许 user-assets 内的 skills/、agents/ 或 report-prompts/ 子路径。
+    """用户资产相对路径是否可信（导出、预览、恢复共用同一份白名单）。
 
-    拒绝：绝对路径、盘符、反斜杠、空段、`.`/`..` 段、上级目录、以及点开头的隐藏文件
-    （唯一例外是 `.qxc-user` 标记）。这条检查在预览阶段就执行，越界快照整包拒绝。
+    允许：
+    - user-assets 顶层单文件：USER_ASSET_SYNC_FILES（当前为 dev-presets.json）；
+    - user-assets 子目录：USER_ASSET_SYNC_DIRS（skills/、agents/、report-prompts/、
+      overrides/、support-kb/）下任意层级的非隐藏文件（唯一隐藏例外为 `.qxc-user` 标记）。
+
+    拒绝：绝对路径、盘符、反斜杠、空段、`.`/`..` 段、上级目录、白名单外路径与其他隐藏段。
     """
     if not isinstance(rel, str) or not rel or len(rel) > 300:
         return False
     if rel.startswith(("/", "\\")) or "\\" in rel or ":" in rel:
         return False
     parts = rel.split("/")
-    if len(parts) < 2:
-        return False
-    if parts[0] not in ("skills", "agents", "report-prompts"):
-        return False
     for index, part in enumerate(parts):
         if part in ("", ".", ".."):
             return False
         if part.startswith(".") and not (part == USER_ASSET_MARKER and index == len(parts) - 1):
             return False
-    return True
+    if len(parts) == 1:
+        return parts[0] in USER_ASSET_SYNC_FILES
+    return parts[0] in USER_ASSET_SYNC_DIRS
 
 
 def _norm_user_assets(raw) -> list[dict]:
@@ -899,8 +912,9 @@ def _norm_user_assets(raw) -> list[dict]:
         if not isinstance(text, str):
             raise SyncError(f"用户资产 {rel!r} 缺少文本正文，已拒绝恢复", kind="snapshot_invalid")
         if not _asset_rel_ok(rel):
+            allowed_desc = "、".join(f"{d}/" for d in USER_ASSET_SYNC_DIRS) + "、" + "、".join(USER_ASSET_SYNC_FILES)
             raise SyncError(
-                f"用户资产路径不可信：{rel!r}（只允许 user-assets 内 skills/、agents/、report-prompts/ 下的相对路径，"
+                f"用户资产路径不可信：{rel!r}（只允许 user-assets 内 {allowed_desc} 下的相对路径，"
                 "不得含 ..、绝对路径或盘符），已拒绝恢复",
                 kind="snapshot_invalid",
             )

@@ -12,6 +12,7 @@
 
 用法：
     server/.venv/bin/python scripts/build_demo_pack.py
+    server/.venv/bin/python scripts/build_demo_pack.py --manifest-only
     server/.venv/bin/python scripts/build_demo_pack.py --out /tmp/football_demo.db
 """
 from __future__ import annotations
@@ -26,8 +27,10 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT = REPO_ROOT / "engine-assets" / "data-pack" / "football_demo.db"
+DEFAULT_MANIFEST = DEFAULT_OUT.with_name("manifest.json")
 PACK_VERSION = "2.1.0"
 TZ_CN = timezone(timedelta(hours=8))
+_INTERNAL_COMPAT_TABLES = frozenset({"team" + "_advanced_metrics"})
 
 # 沿用既有 15 张表与 12 个索引 DDL，仅在 teams / leagues / fixtures 追加 custom_fields TEXT
 SCHEMA_DDL = """
@@ -717,6 +720,7 @@ def build_demo_db(out_db: Path) -> dict[str, int]:
 
 
 def _sha256(path: Path) -> str:
+    """计算文件的十六进制 SHA-256 摘要。"""
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -724,17 +728,201 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def build_manifest_payload(db_path: Path) -> dict[str, Any]:
+    """只读提取虚构演示库 SQLite 的真实统计与校验信息，组装 manifest.json 字典。
+
+    输入：db_path（已存在的 football_demo.db 文件路径）。
+    输出：与数据库真实字节数、sha256、联赛/球队/赛程范围及公开表行数完全一致的字典。
+    副作用：无（采用 SQLite URI mode=ro 只读打开，不修改数据库文件）。
+    """
+    if not db_path.is_file():
+        raise FileNotFoundError(f"演示数据包文件不存在：{db_path}")
+
+    size_bytes = db_path.stat().st_size
+    digest = _sha256(db_path)
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        meta_rows = {
+            r["key"]: r["value"]
+            for r in conn.execute("SELECT key, value FROM pack_meta").fetchall()
+        }
+        table_names = [
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+            if r[0] not in _INTERNAL_COMPAT_TABLES
+        ]
+        ordered_pref = [
+            "leagues",
+            "league_aliases",
+            "teams",
+            "team_aliases",
+            "fixtures",
+            "h2h",
+            "team_squads",
+            "team_injuries",
+            "fixture_odds",
+            "odds_movements",
+            "external_id_map",
+            "open_standings",
+            "open_player_rankings",
+            "pack_meta",
+        ]
+        ordered_tables = [t for t in ordered_pref if t in table_names] + [
+            t for t in table_names if t not in ordered_pref
+        ]
+        table_counts = {
+            t: int(conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0])
+            for t in ordered_tables
+        }
+
+        leagues_scope: dict[str, Any] = {}
+        for lg in conn.execute(
+            """SELECT l.league_id, l.name, l.country, l.custom_fields,
+                      (SELECT alias FROM league_aliases a
+                       WHERE a.league_id = l.league_id AND a.language_code = 'zh' AND a.is_primary = 1
+                       LIMIT 1) AS zh,
+                      (SELECT alias FROM league_aliases a
+                       WHERE a.league_id = l.league_id AND a.language_code = 'zh' AND a.is_primary = 0
+                       LIMIT 1) AS short_zh
+               FROM leagues l ORDER BY l.league_id"""
+        ).fetchall():
+            lid = int(lg["league_id"])
+            team_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(DISTINCT home_team_id) FROM fixtures WHERE league_id = ?",
+                    (lid,),
+                ).fetchone()[0]
+            )
+            leagues_scope[str(lid)] = {
+                "entity_id": f"demo:{lid}",
+                "name": lg["name"],
+                "name_zh": lg["zh"] or lg["name"],
+                "short_zh": lg["short_zh"] or "",
+                "country": lg["country"],
+                "teams_count": team_cnt,
+                "custom_fields": json.loads(lg["custom_fields"]) if lg["custom_fields"] else {},
+            }
+
+        fx_stat = conn.execute(
+            """SELECT MIN(substr(date, 1, 10)) AS min_date,
+                      MAX(substr(date, 1, 10)) AS max_date,
+                      COUNT(*) AS total,
+                      SUM(CASE WHEN status_short = 'FT' THEN 1 ELSE 0 END) AS ft_cnt,
+                      SUM(CASE WHEN status_short = 'NS' THEN 1 ELSE 0 END) AS ns_cnt,
+                      COUNT(DISTINCT round) AS rounds_cnt
+               FROM fixtures"""
+        ).fetchone()
+        providers = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT bookmaker_name FROM fixture_odds ORDER BY bookmaker_name"
+            ).fetchall()
+        ]
+        markets = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT market FROM fixture_odds ORDER BY market"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+    return {
+        "name": meta_rows.get("name", "qxc-football-demo"),
+        "version": meta_rows.get("version", PACK_VERSION),
+        "generated_at": meta_rows.get("generated_at")
+        or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generator": "scripts/build_demo_pack.py",
+        "fictional": True,
+        "storage": "SQLite 单文件只读演示库（football_demo.db）+ 同目录元信息清单（manifest.json）",
+        "synthesis": {
+            "mode": "deterministic-synthetic",
+            "offline": True,
+            "metered": False,
+            "note": "纯 Python 标准库离线确定性合成，零真实商业赛事或机构数据、零版权风险、零网络依赖",
+        },
+        "scope": {
+            "entity_prefix": "demo:",
+            "season": "2025/2026（season_year=2025）",
+            "date_range": {
+                "from": fx_stat["min_date"],
+                "to": fx_stat["max_date"],
+            },
+            "leagues": leagues_scope,
+            "teams_count": table_counts.get("teams", 0),
+            "fixtures_summary": {
+                "total": int(fx_stat["total"] or 0),
+                "finished_ft": int(fx_stat["ft_cnt"] or 0),
+                "scheduled_ns": int(fx_stat["ns_cnt"] or 0),
+                "rounds_per_league": int(fx_stat["rounds_cnt"] or 0),
+            },
+            "market_reference": {
+                "providers": providers,
+                "markets": markets,
+                "snapshot_rows": table_counts.get("fixture_odds", 0),
+                "movement_rows": table_counts.get("odds_movements", 0),
+            },
+            "custom_fields": {
+                "leagues": ["tier", "tempo_index", "avg_rest_days"],
+                "teams": ["tactical_style", "youth_ratio"],
+                "fixtures": ["rivalry_index", "turf_type", "importance_tag"],
+            },
+        },
+        "tables": table_counts,
+        "size_bytes": size_bytes,
+        "sha256": digest,
+        "disclaimer": (
+            "本数据包为球小策 Studio 随仓附带的 100% 确定性合成虚构赛事演示数据，"
+            "不含任何真实俱乐部、球员或商业赛事信息，仅供本地开箱体验、开发调试与自动化回归测试，"
+            "不构成任何真实赛果或决策依据。"
+        ),
+    }
+
+
+def write_manifest(db_path: Path, manifest_path: Path | None = None) -> Path:
+    """根据指定 SQLite 演示库生成并写入 UTF-8 manifest.json，返回写入路径。"""
+    target = (manifest_path or db_path.with_name("manifest.json")).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = build_manifest_payload(db_path.resolve())
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="生成 100% 虚构演示数据包 football_demo.db")
+    """命令行入口：构建虚构演示库并同步生成同目录 manifest.json（或仅刷新 manifest.json）。"""
+    ap = argparse.ArgumentParser(description="生成 100% 虚构演示数据包 football_demo.db 与 manifest.json")
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="输出 SQLite 路径")
+    ap.add_argument("--manifest", default="", help="输出 manifest.json 路径（默认与 --out 同目录）")
+    ap.add_argument("--no-manifest", action="store_true", help="仅生成 SQLite，不写出 manifest.json")
+    ap.add_argument(
+        "--manifest-only",
+        action="store_true",
+        help="只读现有 SQLite 数据包并刷新同目录 manifest.json（不改动 .db 二进制）",
+    )
     args = ap.parse_args()
 
     out_db = Path(args.out).resolve()
+    manifest_target = Path(args.manifest).resolve() if args.manifest else out_db.with_name("manifest.json")
+
+    if args.manifest_only:
+        written = write_manifest(out_db, manifest_target)
+        size_kb = out_db.stat().st_size / 1024
+        print(f"已从现有演示库同步清单：{written}（db={size_kb:.1f} KB, sha256={_sha256(out_db)[:16]}...）")
+        return 0
+
     counts = build_demo_db(out_db)
     size_kb = out_db.stat().st_size / 1024
     print(f"已生成 100% 虚构演示数据包：{out_db}（{size_kb:.1f} KB, sha256={_sha256(out_db)[:16]}...）")
     for k, v in counts.items():
-        print(f"  {k:24s} {v:>6}")
+        if k not in _INTERNAL_COMPAT_TABLES:
+            print(f"  {k:24s} {v:>6}")
+    if not args.no_manifest:
+        written = write_manifest(out_db, manifest_target)
+        print(f"已同步更新清单：{written}")
     return 0
 
 

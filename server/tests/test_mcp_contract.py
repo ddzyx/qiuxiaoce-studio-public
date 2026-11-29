@@ -1,7 +1,7 @@
 """MCP 足球数据服务统一返回契约回归（M1 接口契约改造）。
 
 覆盖四件事：
-1. 23 个工具全部注册，docstring 三段齐全（给什么 / 何时会缺 / 缺了改用）并写明
+1. 27 个工具全部注册，docstring 三段齐全（给什么 / 何时会缺 / 缺了改用）并写明
    「禁止凭训练知识补全」；
 2. demo 数据源下每个足球数据工具至少离线调用一次：成功外壳 {data, source, coverage, ai_note}、
    失败外壳 {data: null, source, error{type, fix}, ai_note}，coverage 非 full 必须给真实原因；
@@ -34,13 +34,15 @@ sys.path.insert(0, str(SERVER_DIR))
 
 passed = failed = 0
 
-# 3 + 14 + 6 = 23 个工具
+# 3 + 17 + 1 + 6 = 27 个工具
 FOOTBALL_TOOLS = (
     "latest_fixture_date", "search_teams", "get_team", "search_leagues", "list_fixtures",
     "get_fixture", "get_h2h", "get_team_recent_fixtures",
     "get_team_injuries", "get_team_squad", "get_fixture_odds", "get_odds_movements",
+    "get_standings", "get_league_topscorers", "get_league_topassists",
     "get_match_pack", "build_match_pack",
 )
+WEB_TOOLS = ("web_search",)
 LEDGER_TOOLS = ("get_usage_summary", "list_usage_records", "get_usage_by_session")
 JUDGMENT_TOOLS = ("freeze_judgment", "revise_judgment", "withdraw_judgment",
                   "settle_judgments", "judgment_review", "list_judgments")
@@ -89,7 +91,7 @@ def ok_shape(name: str, r) -> bool:
         return False
     keys_ok = set(r) == {"data", "source", "coverage", "ai_note"}
     check(f"{name} 成功外壳键齐全", keys_ok, str(sorted(r)))
-    check(f"{name} source 合法", r.get("source") in ("demo", "qxc_cloud", "ledger", "judgments"),
+    check(f"{name} source 合法", r.get("source") in ("demo", "qxc_cloud", "ledger", "judgments", "web_search"),
           str(r.get("source")))
     cov = r.get("coverage") or {}
     status = cov.get("status")
@@ -127,12 +129,13 @@ def main() -> int:
     mcp_mod = load_module(MCP_FILE, "qxc_mcp_contract")
 
     print("== 1. 工具注册与 docstring 三段 ==")
-    for tool in FOOTBALL_TOOLS + LEDGER_TOOLS + JUDGMENT_TOOLS:
+    all_tools = FOOTBALL_TOOLS + WEB_TOOLS + LEDGER_TOOLS + JUDGMENT_TOOLS
+    for tool in all_tools:
         check(f"{tool} 已注册", hasattr(mcp_mod, tool))
         check(f"{tool} 挂了 @mcp.tool",
               re.search(rf"@mcp\.tool\s*\ndef {tool}\(", spec_src) is not None)
     total = 0
-    for tool in FOOTBALL_TOOLS + LEDGER_TOOLS + JUDGMENT_TOOLS:
+    for tool in all_tools:
         obj = getattr(mcp_mod, tool, None)
         doc = (getattr(obj, "fn", obj).__doc__ or "") if obj is not None else ""
         total += 1
@@ -140,7 +143,7 @@ def main() -> int:
         check(f"{tool} docstring 三段齐全", not missing, f"缺 {missing}")
         check(f"{tool} docstring 无博彩俗称",
               not any(w in doc for w in BANNED), [w for w in BANNED if w in doc])
-    check("工具总数为 23", len(FOOTBALL_TOOLS + LEDGER_TOOLS + JUDGMENT_TOOLS) == total == 23, str(total))
+    check("工具总数为 27", len(all_tools) == total == 27, str(total))
 
     print("== 2. 足球数据工具（demo，离线） ==")
     rf = lambda t: fn(getattr(mcp_mod, t))
@@ -246,6 +249,16 @@ def main() -> int:
     check("变动无记录只说明无记录",
           r["coverage"]["status"] == "empty" and "≠" in r["coverage"]["reason"],
           str(r["coverage"]))
+
+    for opt_tool, opt_args in (
+        ("get_standings", ("demo:101",)),
+        ("get_league_topscorers", ("demo:101", None, 5)),
+        ("get_league_topassists", ("demo:101", None, 5)),
+    ):
+        r = rf(opt_tool)(*opt_args)
+        err_shape(f"{opt_tool}(演示源不支持)", r)
+        check(f"{opt_tool} 在演示源返回 CAPABILITY_UNSUPPORTED",
+              r["error"]["type"] == "CAPABILITY_UNSUPPORTED", str(r["error"]))
 
     r = rf("get_match_pack")(FIXTURE_FINISHED)
     ok_shape("get_match_pack(演示源)", r)
@@ -410,6 +423,43 @@ def main() -> int:
     ok_shape("withdraw_judgment", r)
     check("撤回标记 withdrawn 且不删除",
           r["data"].get("status") == "withdrawn" and r["data"].get("id") == new_id, str(r["data"]))
+
+    print("== 4b. 跨模型联网检索工具（离线 mock） ==")
+    import json as _json  # noqa: E402
+    from unittest import mock as _mock  # noqa: E402
+
+    r = rf("web_search")("   ")
+    err_shape("web_search(空查询)", r)
+    check("空查询 → INVALID_ARGUMENT", r["error"]["type"] == "INVALID_ARGUMENT", str(r["error"]))
+
+    cfg_dir = Path(os.environ["QXC_DATA_DIR"]) / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    llm_cfg_file = cfg_dir / "llm.json"
+    llm_cfg_file.write_text(_json.dumps({"web_search_enabled": False}), encoding="utf-8")
+    try:
+        r = rf("web_search")("拜仁 伤停")
+        err_shape("web_search(开关关闭)", r)
+        check("开关关闭 → WEB_SEARCH_DISABLED", r["error"]["type"] == "WEB_SEARCH_DISABLED", str(r["error"]))
+    finally:
+        llm_cfg_file.write_text(_json.dumps({"web_search_enabled": True}), encoding="utf-8")
+
+    with _mock.patch.object(
+        mcp_mod,
+        "_fetch_rss_items",
+        side_effect=[
+            [{"title": "拜仁赛前伤停更新", "url": "https://example.com/1", "source_name": "体育", "published_at": None, "snippet": "摘要", "engine": "google_news_rss"}],
+            [],
+        ],
+    ):
+        r = rf("web_search")("拜仁 伤停", 5)
+    ok_shape("web_search(命中)", r)
+    check("web_search 返回结果与 source=web_search",
+          r["source"] == "web_search" and len((r["data"] or {}).get("results") or []) == 1, str(r))
+
+    with _mock.patch.object(mcp_mod, "_fetch_rss_items", return_value=[]):
+        r = rf("web_search")("冷门无结果关键词")
+    ok_shape("web_search(空结果)", r)
+    check("web_search 无命中返回 coverage=empty", r["coverage"]["status"] == "empty", str(r["coverage"]))
 
     print("== 5. 后端 unwrap 辅助（非路由调用方口径） ==")
     client = load_module(CLIENT_FILE, "qxc_mcp_client_contract")

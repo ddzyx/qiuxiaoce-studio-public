@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "ai-docs" / "参考--接口与错误码速查-写给编码AI-20261027.md"
 ROUTER_MODULES = (
     "sessions", "report", "data", "local_import", "materials", "review", "settings", "workshop",
-    "auth", "creator", "plugins", "plugin_host", "sync", "system", "update", "ops",
+    "auth", "creator", "plugins", "plugin_host", "sync", "system", "update", "ops", "dev",
 )
 
 

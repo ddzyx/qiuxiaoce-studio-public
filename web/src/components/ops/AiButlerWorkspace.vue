@@ -20,12 +20,26 @@
           <span>内置运维助手</span>
         </span>
         <h2>AI 管家</h2>
-        <span class="ws-model-pill" :class="{ warn: !ops.status.engine_configured }">
-          {{ ops.status.engine_configured ? (ops.status.engine_model || '已就绪') : '未配置密钥' }}
-        </span>
+        <button
+          type="button"
+          class="ws-model-pill"
+          :class="{ warn: !ops.status.engine_configured }"
+          title="点击切换模型或配置大模型网关"
+          @click="openModelSwitcher"
+        >
+          {{ ops.status.engine_configured ? currentEngineModel : '未配置密钥 · 去配置' }}
+        </button>
       </div>
 
       <div class="ws-head-ops">
+        <ChatExportMenu
+          v-if="currentTab === 'chat'"
+          variant="button"
+          label="导出会话"
+          title="导出当前运维会话为 Markdown、独立 HTML 或打印 PDF"
+          :disabled="!ops.currentMessages.length || ops.sending"
+          @export="onExportOpsSession"
+        />
         <div class="mode-switch" title="默认直接自动修复（改前自动快照）；可切换为先给方案确认后再改">
           <button
             type="button"
@@ -78,14 +92,22 @@
     <div v-if="currentTab === 'chat'" class="ws-panel ws-chat" :class="{ 'is-page': layout === 'page' }">
       <!-- 整页模式左侧运维会话栏 -->
       <aside v-if="layout === 'page'" class="page-sessions">
-        <button type="button" class="qxc-btn qxc-btn-primary new-ops-btn" @click="onNewChat">
-          <QxcIcon name="studio-plus" size="14" />
-          <span>新建运维对话</span>
-        </button>
+        <div class="ps-head">
+          <button type="button" class="qxc-btn qxc-btn-primary new-ops-btn" @click="onNewChat">
+            <QxcIcon name="studio-plus" :size="15" />
+            <span>新建运维对话</span>
+          </button>
+          <div class="ps-search-box">
+            <QxcIcon name="ui-search" :size="14" class="ps-search-ico" />
+            <input v-model.trim="sessionQuery" class="ps-search-input" placeholder="搜索运维会话…" />
+          </div>
+        </div>
         <div class="ps-list">
-          <div v-if="!ops.sessions.length" class="ps-empty">暂无历史运维会话</div>
+          <div v-if="!filteredSessions.length" class="ps-empty">
+            {{ sessionQuery ? `没有匹配「${sessionQuery}」的会话` : '暂无历史运维会话' }}
+          </div>
           <div
-            v-for="s in ops.sessions"
+            v-for="s in filteredSessions"
             :key="s.id"
             class="ps-item"
             :class="{ active: ops.currentSessionId === s.id }"
@@ -182,14 +204,33 @@
             :class="m.role"
           >
             <div class="msg-meta">
-              <span>{{ m.role === 'user' ? '我' : 'AI 管家' }}</span>
-              <button
-                v-if="m.snapshot_id"
-                type="button"
-                class="snap-badge"
-                title="回滚到本次修改前的代码快照"
-                @click="rollbackSnap(m.snapshot_id)"
-              >改前快照：{{ m.snapshot_id }} · 点此回滚</button>
+              <div class="msg-meta-left">
+                <span>{{ m.role === 'user' ? '我' : 'AI 管家' }}</span>
+                <button
+                  v-if="m.snapshot_id"
+                  type="button"
+                  class="snap-badge"
+                  title="回滚到本次修改前的代码快照"
+                  @click="rollbackSnap(m.snapshot_id)"
+                >改前快照：{{ m.snapshot_id }} · 点此回滚</button>
+              </div>
+              <div v-if="m.role === 'assistant'" class="msg-meta-acts">
+                <button
+                  type="button"
+                  class="lite-act"
+                  :title="copiedMsgId === m.id ? '已复制到剪贴板' : '复制回复正文'"
+                  @click="copyOpsMessage(m)"
+                >
+                  <QxcIcon :name="copiedMsgId === m.id ? 'result-hit' : 'social-copy'" :size="13" />
+                  <span>{{ copiedMsgId === m.id ? '已复制' : '复制' }}</span>
+                </button>
+                <ChatExportMenu
+                  variant="lite"
+                  label="导出"
+                  title="导出本条回复为 Markdown、HTML 或打印 PDF"
+                  @export="(fmt) => onExportOpsMessage(m, fmt)"
+                />
+              </div>
             </div>
 
             <details v-if="m.reasoning" class="msg-reason">
@@ -198,12 +239,57 @@
             </details>
 
             <div v-if="m.events?.length" class="msg-tools">
-              <span v-for="(ev, idx) in m.events" :key="idx" class="tool-tag">
-                {{ ev.data?.name || '工具' }}{{ ev.data?.path ? ` · ${ev.data.path}` : '' }}
-              </span>
+              <template v-for="(ev, idx) in m.events" :key="idx">
+                <button
+                  v-if="clickableOpsPath(ev.data?.path)"
+                  type="button"
+                  class="tool-tag tool-tag-btn"
+                  :title="`点击预览文件：${clickableOpsPath(ev.data?.path)}`"
+                  @click="openWorkspaceFile(clickableOpsPath(ev.data?.path), { scope: 'repo' })"
+                >
+                  {{ ev.data?.name || '工具' }} · {{ ev.data.path }}
+                </button>
+                <span v-else class="tool-tag">
+                  {{ ev.data?.name || '工具' }}{{ ev.data?.path ? ` · ${ev.data.path}` : '' }}
+                </span>
+              </template>
             </div>
 
-            <div class="msg-content">{{ m.content }}</div>
+            <div class="msg-content" v-html="renderOpsContent(m.content)" @click="onOpsMsgClick"></div>
+
+            <!-- 本轮产出与关联文件卡片条 -->
+            <div v-if="m.role === 'assistant' && opsMessageFiles(m).length" class="produced-files">
+              <div class="pf-head">
+                <QxcIcon name="studio-folder" :size="13" />
+                <span>本轮产出与关联文件（{{ opsMessageFiles(m).length }}）</span>
+              </div>
+              <div class="pf-list">
+                <div v-for="f in opsMessageFiles(m)" :key="f.path" class="pf-card">
+                  <button
+                    type="button"
+                    class="pf-main"
+                    :title="`点击在线查看与多格式导出：${f.path}`"
+                    @click="openWorkspaceFile(f.path, { scope: 'repo' })"
+                  >
+                    <QxcIcon name="studio-file" :size="15" />
+                    <div class="pf-info">
+                      <span class="pf-name">{{ f.name }}</span>
+                      <span class="pf-path mono">{{ f.path }}</span>
+                    </div>
+                    <span class="pf-tag">{{ f.actionLabel }}</span>
+                  </button>
+                  <a
+                    class="pf-dl"
+                    :href="buildDownloadUrl(f.path, 'repo', false)"
+                    :download="f.name"
+                    title="直接下载原文件"
+                    aria-label="下载原文件"
+                  >
+                    <QxcIcon name="studio-download" :size="14" />
+                  </a>
+                </div>
+              </div>
+            </div>
           </article>
 
           <!-- 实时流式块 -->
@@ -217,33 +303,59 @@
               <pre>{{ ops.streamState.reasoning }}</pre>
             </details>
             <div v-if="ops.streamState.tools.length" class="msg-tools">
-              <span v-for="(t, i) in ops.streamState.tools" :key="i" class="tool-tag">
-                {{ t.name }}{{ t.path ? ` · ${t.path}` : '' }}
-              </span>
+              <template v-for="(t, i) in ops.streamState.tools" :key="i">
+                <button
+                  v-if="clickableOpsPath(t.path)"
+                  type="button"
+                  class="tool-tag tool-tag-btn"
+                  :title="`点击预览文件：${clickableOpsPath(t.path)}`"
+                  @click="openWorkspaceFile(clickableOpsPath(t.path), { scope: 'repo' })"
+                >
+                  {{ t.name }} · {{ t.path }}
+                </button>
+                <span v-else class="tool-tag">
+                  {{ t.name }}{{ t.path ? ` · ${t.path}` : '' }}
+                </span>
+              </template>
             </div>
-            <div class="msg-content">{{ ops.streamState.text || '正在先检索知识库并分析本机状态…' }}</div>
+            <div class="msg-content" v-html="renderOpsContent(ops.streamState.text || '正在先检索知识库并分析本机状态…')" @click="onOpsMsgClick"></div>
           </article>
 
-          <ErrorNotice v-if="ops.lastError" :error="ops.lastError" compact />
+          <ErrorNotice v-if="ops.lastError" :error="ops.lastError" compact :hide-butler="true" />
         </div>
 
-        <!-- 底部输入区 -->
-        <div class="chat-input-box">
-          <textarea
-            v-model="draft"
-            placeholder="描述遇到的问题、粘贴报错、或告诉 AI 管家想修改的页面/功能（回车发送，Shift+回车换行）…"
-            @keydown.enter.exact.prevent="onSend"
-          />
-          <div class="ci-actions">
-            <span class="ci-tip">{{ ops.status.mode === 'auto_fix' ? '自动修复模式（改前自动快照）' : '先给方案模式（仅只读诊断）' }}</span>
-            <button v-if="ops.sending" type="button" class="qxc-btn qxc-btn-sm warn-btn" @click="ops.stopSending()">
-              <QxcIcon name="studio-stop" size="13" />
-              <span>停止</span>
-            </button>
-            <button v-else type="button" class="qxc-btn qxc-btn-primary qxc-btn-sm" :disabled="!draft.trim()" @click="onSend">
-              <QxcIcon name="studio-send" size="13" />
-              <span>发送</span>
-            </button>
+        <!-- 底部输入区（V5 悬浮输入坞） -->
+        <div class="ops-dock-wrap">
+          <div class="chat-input-box">
+            <textarea
+              v-model="draft"
+              rows="3"
+              placeholder="描述遇到的问题、粘贴报错、或告诉 AI 管家想修改的页面/功能（回车发送，Shift+回车换行）…"
+              @keydown.enter.exact.prevent="onSend"
+            />
+            <div class="ci-actions">
+              <span class="ci-tip">{{ ops.status.mode === 'auto_fix' ? '自动修复模式（改前自动快照）' : '先给方案模式（仅只读诊断）' }}</span>
+              <div class="ci-btns">
+                <button
+                  type="button"
+                  class="qxc-btn qxc-btn-sm engine-badge"
+                  :disabled="ops.sending"
+                  title="点击快速切换模型或配置私有大模型"
+                  @click="openModelSwitcher"
+                >
+                  <QxcIcon name="studio-cpu" :size="14" />
+                  <span>{{ currentEngineModel }}</span>
+                </button>
+                <button v-if="ops.sending" type="button" class="qxc-btn qxc-btn-sm warn-btn act-btn" @click="ops.stopSending()">
+                  <QxcIcon name="studio-stop" size="14" />
+                  <span>停止</span>
+                </button>
+                <button v-else type="button" class="qxc-btn qxc-btn-primary qxc-btn-sm act-btn" :disabled="!draft.trim()" @click="onSend">
+                  <QxcIcon name="studio-send" size="14" />
+                  <span>发送</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -275,7 +387,8 @@
 
       <div class="kb-split">
         <div class="kb-list">
-          <div v-if="kbDocs.user.length" class="kb-group-title">1. 本机补充知识库（可编辑 · 最高优先）</div>
+          <div class="kb-group-title">1. 本机补充知识库（可编辑 · 最高优先）</div>
+          <p v-if="!kbDocs.user.length" class="kb-group-empty">暂无本机补充条目，可点上方「新建条目」添加。</p>
           <button
             v-for="doc in kbDocs.user"
             :key="`u-${doc.name}`"
@@ -352,9 +465,9 @@
             <h4>独立保活应急救援台</h4>
             <p>独立于主业务与前端构建运行，哪怕主程序被改崩打不开，只要大模型密钥有效仍能随时救活。</p>
           </div>
-          <a :href="ops.status.rescue_url || 'http://127.0.0.1:8629'" target="_blank" rel="noopener" class="qxc-btn qxc-btn-primary qxc-btn-sm">打开救援台</a>
+          <a :href="safeRescueUrl" target="_blank" rel="noopener noreferrer" class="qxc-btn qxc-btn-primary qxc-btn-sm">打开救援台</a>
         </div>
-        <div class="ka-meta">固定访问地址：{{ ops.status.rescue_url || 'http://127.0.0.1:8629' }}（由启动器自动托管）</div>
+        <div class="ka-meta">固定访问地址：{{ safeRescueUrl }}（由启动器自动托管）</div>
       </section>
 
       <section class="ka-card">
@@ -412,11 +525,32 @@
 
 <script setup>
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import DOMPurify from 'dompurify'
+import MarkdownIt from 'markdown-it'
 import QxcIcon from '../common/QxcIcon.vue'
 import ErrorNotice from '../common/ErrorNotice.vue'
 import AiHelperInline from '../common/AiHelperInline.vue'
+import ChatExportMenu from '../common/ChatExportMenu.vue'
 import { api } from '../../api/client'
+import { useAppStore } from '../../stores/app'
 import { useOpsStore } from '../../stores/ops'
+import { sanitizeHttpUrl } from '../../utils/safeUrl'
+import {
+  PROSE_PURIFY_CONFIG,
+  RICH_CHIP_PURIFY_CONFIG,
+  buildDownloadUrl,
+  exportConversationAsHtml,
+  exportConversationAsMarkdown,
+  exportMarkdownAsHtml,
+  exportTextAsMarkdown,
+  extractMessageFiles,
+  handleRichContentClick,
+  linkifyWorkspacePathsInHtml,
+  normalizeFileRef,
+  openWorkspaceFile,
+  printConversationHtml,
+  printDocumentHtml,
+} from '../../utils/workspaceFiles'
 
 const props = defineProps({
   layout: { type: String, default: 'page' }, // page | drawer
@@ -425,7 +559,105 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'open-full-page', 'tab-change'])
 
+const app = useAppStore()
 const ops = useOpsStore()
+const currentEngineModel = computed(
+  () => app.globalMetrics?.engineModel || ops.status.engine_model || '配置模型',
+)
+const safeRescueUrl = computed(() => sanitizeHttpUrl(ops.status?.rescue_url) || 'http://127.0.0.1:8629')
+
+function openModelSwitcher() {
+  app.openModelSwitcher()
+}
+
+function clickableOpsPath(path) {
+  return normalizeFileRef(path || '', 'repo')
+}
+
+function renderOpsContent(raw) {
+  const escaped = String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+  return DOMPurify.sanitize(linkifyWorkspacePathsInHtml(escaped, 'repo'), RICH_CHIP_PURIFY_CONFIG)
+}
+
+function onOpsMsgClick(e) {
+  handleRichContentClick(e, { scope: 'repo' })
+}
+
+const opsExportMd = new MarkdownIt({ html: false, linkify: true, breaks: true })
+const copiedMsgId = ref(null)
+
+const currentOpsSessionTitle = computed(() => (
+  ops.sessions.find((s) => s.id === ops.currentSessionId)?.title || 'AI 管家排障会话'
+))
+
+function renderOpsExportMd(src) {
+  return DOMPurify.sanitize(opsExportMd.render(String(src || '')), PROSE_PURIFY_CONFIG)
+}
+
+function opsMessageFiles(m) {
+  return extractMessageFiles(m, 'repo')
+}
+
+async function copyOpsMessage(m) {
+  const txt = String(m?.content || '')
+  if (!txt) return
+  try {
+    await navigator.clipboard.writeText(txt)
+    copiedMsgId.value = m.id
+    setTimeout(() => {
+      if (copiedMsgId.value === m.id) copiedMsgId.value = null
+    }, 1800)
+  } catch {
+    // 忽略剪贴板权限限制
+  }
+}
+
+function onExportOpsMessage(m, format) {
+  const raw = String(m?.content || '')
+  if (!raw.trim()) return
+  const h1 = raw.match(/^#{1,3}\s+(.+)$/m)?.[1]
+  const title = h1 || `${currentOpsSessionTitle.value}-AI管家回复`
+  const meta = {
+    kicker: '球小策 Studio · AI 管家回复导出',
+    categoryLabel: 'AI 管家诊断与修复',
+    updatedAtText: m?.created_at ? new Date(Number(m.created_at) * 1000).toLocaleString('zh-CN', { hour12: false }) : undefined,
+  }
+  if (format === 'md') {
+    exportTextAsMarkdown(title, raw, meta)
+  } else if (format === 'html') {
+    exportMarkdownAsHtml(title, renderOpsExportMd(raw), meta)
+  } else if (format === 'pdf') {
+    printDocumentHtml(title, renderOpsExportMd(raw), meta)
+  }
+}
+
+function onExportOpsSession(format) {
+  const list = ops.currentMessages
+  if (!list.length) return
+  const title = currentOpsSessionTitle.value
+  const meta = {
+    kicker: '球小策 Studio · AI 管家会话导出',
+    assistantLabel: 'AI 管家',
+    categoryLabel: 'AI 管家排障记录',
+  }
+  if (format === 'md') {
+    exportConversationAsMarkdown(title, list, meta)
+  } else if (format === 'html') {
+    exportConversationAsHtml(title, list, renderOpsExportMd, meta)
+  } else if (format === 'pdf') {
+    printConversationHtml(title, list, renderOpsExportMd, meta)
+  }
+}
+
+watch(
+  () => app.showModelSwitcher,
+  (open) => {
+    if (!open) ops.refreshStatus()
+  },
+)
 
 const TABS = [
   { id: 'chat', label: '对话修复', icon: 'studio-chat' },
@@ -448,8 +680,15 @@ const currentTab = computed(() => {
 })
 
 const selectedSid = ref('')
+const sessionQuery = ref('')
 const draft = ref('')
 const msgBox = ref(null)
+
+const filteredSessions = computed(() => {
+  const kw = sessionQuery.value.trim().toLowerCase()
+  if (!kw) return ops.sessions
+  return ops.sessions.filter((s) => (s.title || '').toLowerCase().includes(kw))
+})
 
 const kbQuery = ref('')
 const kbDocs = ref({ official: [], remote: [], user: [], remote_meta: {} })
@@ -513,7 +752,10 @@ async function onSend() {
   const txt = draft.value.trim()
   if (!txt || ops.sending) return
   draft.value = ''
-  await ops.sendMessage(txt)
+  const ok = await ops.sendMessage(txt)
+  if (!ok && ops.lastError && !draft.value.trim()) {
+    draft.value = txt
+  }
 }
 
 function sendQuick(text) {
@@ -529,7 +771,7 @@ function openLlmSetup() {
 async function loadKb() {
   try {
     const [data, rc] = await Promise.all([
-      api.get('/api/ops/kb', kbQuery.value ? { q: kbQuery.value } : undefined),
+      api.get('/api/ops/kb', kbQuery.value ? { query: { q: kbQuery.value } } : undefined),
       api.get('/api/system/remote-config').catch(() => null),
     ])
     kbDocs.value = {
@@ -582,10 +824,14 @@ async function toggleRemoteAutoSync(checked) {
 
 async function openKbDoc(scope, name) {
   kbEditingNew.value = false
-  const data = await api.get(`/api/ops/kb/${scope}/${encodeURIComponent(name)}`)
-  activeKb.value = data
-  kbEditName.value = data.name
-  kbEditContent.value = data.content || ''
+  try {
+    const data = await api.get(`/api/ops/kb/${scope}/${encodeURIComponent(name)}`)
+    activeKb.value = data
+    kbEditName.value = data.name
+    kbEditContent.value = data.content || ''
+  } catch (err) {
+    kbSyncMsg.value = err?.msg || '读取知识库条目失败'
+  }
 }
 
 function startNewUserKb() {
@@ -598,19 +844,27 @@ function startNewUserKb() {
 async function saveUserKb() {
   const name = kbEditingNew.value ? kbEditName.value.trim() : activeKb.value?.name
   if (!name || !kbEditContent.value.trim()) return
-  const saved = await api.post('/api/ops/kb/user', { name, content: kbEditContent.value })
-  kbEditingNew.value = false
-  await loadKb()
-  await openKbDoc('user', saved.name)
+  try {
+    const saved = await api.post('/api/ops/kb/user', { name, content: kbEditContent.value })
+    kbEditingNew.value = false
+    await loadKb()
+    await openKbDoc('user', saved.name)
+  } catch (err) {
+    kbSyncMsg.value = err?.msg || '保存知识库条目失败'
+  }
 }
 
 async function removeUserKb() {
   if (!activeKb.value || activeKb.value.readonly) return
   if (!window.confirm(`确认删除本机知识库条目「${activeKb.value.name}」？`)) return
-  await api.delete(`/api/ops/kb/user/${encodeURIComponent(activeKb.value.name)}`)
-  activeKb.value = null
-  kbEditContent.value = ''
-  await loadKb()
+  try {
+    await api.del(`/api/ops/kb/user/${encodeURIComponent(activeKb.value.name)}`)
+    activeKb.value = null
+    kbEditContent.value = ''
+    await loadKb()
+  } catch (err) {
+    kbSyncMsg.value = err?.msg || '删除知识库条目失败'
+  }
 }
 
 async function loadKeepalive() {
@@ -623,22 +877,33 @@ async function loadKeepalive() {
 }
 
 async function createManualSnap() {
-  await api.post('/api/ops/snapshots', { reason: '用户手动备份快照' })
-  await loadKeepalive()
+  try {
+    await api.post('/api/ops/snapshots', { reason: '用户手动备份快照' })
+    await loadKeepalive()
+  } catch (err) {
+    ops.lastError = err
+  }
 }
 
 async function rollbackSnap(snapshotId) {
   if (!window.confirm(`确认将受控源码回滚到快照 ${snapshotId} 吗？`)) return
-  const res = await api.post(`/api/ops/snapshots/${encodeURIComponent(snapshotId)}/rollback`, {})
-  window.alert(`已恢复 ${res.restored_files} 个文件、清理 ${res.deleted_files} 个新增文件。`)
-  await loadKeepalive()
+  try {
+    const res = await api.post(`/api/ops/snapshots/${encodeURIComponent(snapshotId)}/rollback`, {})
+    window.alert(`已恢复 ${res.restored_files} 个文件、清理 ${res.deleted_files} 个新增文件。`)
+    await loadKeepalive()
+  } catch (err) {
+    ops.lastError = err
+  }
 }
 
 async function checkDshLatest() {
   dshBusy.value = true
   dshMsg.value = ''
   try {
-    dshState.value = await api.get('/api/ops/dsh-version', { check_pypi: true, force: true })
+    dshState.value = await api.get('/api/ops/dsh-version', { query: { check_pypi: true, force: true } })
+  } catch (err) {
+    dshBlocked.value = true
+    dshMsg.value = err?.msg || '检测引擎新版失败'
   } finally {
     dshBusy.value = false
   }
@@ -670,6 +935,9 @@ async function runDshRollback() {
     const res = await api.post('/api/ops/dsh-rollback', {})
     dshMsg.value = res.message || '已恢复钉死稳定版本'
     await loadKeepalive()
+  } catch (err) {
+    dshBlocked.value = true
+    dshMsg.value = err?.msg || '恢复稳定版本失败'
   } finally {
     dshBusy.value = false
   }
@@ -692,6 +960,9 @@ onMounted(() => {
   flex-direction: column;
   height: 100%;
   min-height: 0;
+  background: transparent;
+}
+.ops-ws.layout-drawer {
   background: linear-gradient(180deg, #ffffff 0%, #f7faf8 100%);
 }
 .ws-head {
@@ -699,9 +970,9 @@ onMounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px 18px;
+  padding: 10px 20px;
   border-bottom: 1px solid var(--hairline);
-  background: #ffffff;
+  background: rgba(255, 255, 255, 0.88);
   flex-wrap: wrap;
 }
 .ws-title-row { display: flex; align-items: center; gap: 9px; }
@@ -714,8 +985,25 @@ onMounted(() => {
   color: var(--pitch-700, #047857);
   border: 1px solid rgba(5, 150, 105, 0.22);
   font-weight: 600;
+  cursor: pointer;
 }
+.ws-model-pill:hover { filter: brightness(0.97); }
 .ws-model-pill.warn { background: #fff1f2; color: #be123c; border-color: rgba(225, 29, 72, 0.22); }
+.ci-btns { display: flex; align-items: center; gap: 8px; }
+.engine-badge {
+  height: 30px;
+  border-radius: var(--r-pill);
+  background: var(--surface-tint);
+  border-color: var(--hairline-strong);
+  font-weight: 600;
+  color: var(--ink-1);
+}
+.act-btn {
+  height: 34px;
+  padding: 0 16px;
+  border-radius: var(--r-pill);
+  font-size: 13px;
+}
 .ws-head-ops { display: flex; align-items: center; gap: 8px; }
 .mode-switch {
   display: inline-flex;
@@ -781,18 +1069,48 @@ onMounted(() => {
   gap: 12px;
 }
 .ws-chat { overflow: hidden; padding: 0; }
-.ws-chat.is-page { display: grid; grid-template-columns: 260px 1fr; gap: 0; }
+.ws-chat.is-page { display: grid; grid-template-columns: 256px 1fr; gap: 0; }
 .page-sessions {
   border-right: 1px solid var(--hairline);
-  background: rgba(255, 255, 255, 0.72);
-  padding: 14px 12px;
+  background: rgba(255, 255, 255, 0.62);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.ps-head {
+  padding: 14px 12px 10px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  min-height: 0;
+  border-bottom: 1px solid var(--hairline);
 }
-.new-ops-btn { width: 100%; justify-content: center; }
-.ps-list { flex: 1; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.new-ops-btn { width: 100%; justify-content: center; height: 38px; }
+.ps-search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.ps-search-ico {
+  position: absolute;
+  left: 10px;
+  pointer-events: none;
+}
+.ps-search-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 12px 0 32px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-pill);
+  background: var(--surface);
+  font-size: 12.5px;
+  color: var(--ink-1);
+  outline: none;
+}
+.ps-search-input:focus {
+  border-color: var(--pitch-500);
+  box-shadow: 0 0 0 3px var(--qxc-green-ring);
+}
+.ps-list { flex: 1; overflow: auto; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
 .ps-empty { padding: 20px 8px; text-align: center; font-size: 12.5px; color: var(--ink-3); }
 .ps-item {
   display: flex;
@@ -823,10 +1141,18 @@ onMounted(() => {
   flex: 1;
   min-width: 0;
   min-height: 0;
-  padding: 14px 18px;
+  padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+}
+.layout-drawer .chat-bar,
+.layout-drawer .unconfigured-card {
+  margin: 10px 14px 0;
+}
+.layout-page .chat-bar,
+.layout-page .unconfigured-card {
+  width: min(1080px, calc(100% - 40px));
+  margin: 12px auto 0;
 }
 .page-mobile-bar { display: none; }
 @media (max-width: 900px) {
@@ -838,7 +1164,7 @@ onMounted(() => {
 .chat-select {
   flex: 1;
   height: 32px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--hairline-strong);
   border-radius: var(--r-md);
   padding: 0 10px;
   font-size: 12.5px;
@@ -860,10 +1186,20 @@ onMounted(() => {
   overflow: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding-right: 4px;
+  gap: 12px;
+  padding: 16px 20px 10px;
 }
-.chat-empty { margin: auto 0; text-align: center; padding: 24px 14px; color: var(--ink-2); }
+.layout-page .msg-item,
+.layout-page .chat-empty {
+  width: 100%;
+  max-width: 1080px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.layout-drawer .msg-list {
+  padding: 12px 14px 8px;
+}
+.chat-empty { margin: auto; text-align: center; padding: 28px 18px; color: var(--ink-2); }
 .chat-empty h4 { margin: 10px 0 6px; color: var(--ink-1); }
 .chat-empty p { margin: 0 0 14px; font-size: 12.5px; }
 .quick-prompts { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
@@ -894,6 +1230,128 @@ onMounted(() => {
   color: var(--ink-3);
   margin-bottom: 4px;
 }
+.msg-meta-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.msg-meta-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.lite-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--hairline);
+  background: var(--surface-tint);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all var(--qxc-motion);
+}
+.lite-act:hover:not(:disabled) {
+  border-color: var(--pitch-500);
+  color: var(--pitch-700);
+  background: var(--pitch-50);
+}
+.produced-files {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid rgba(5, 150, 105, 0.2);
+  background: var(--surface-tint);
+}
+.pf-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--pitch-800);
+  margin-bottom: 8px;
+}
+.pf-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.pf-card {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+  border-radius: var(--r-md);
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface);
+  overflow: hidden;
+  transition: all var(--qxc-motion);
+}
+.pf-card:hover {
+  border-color: var(--pitch-500);
+  box-shadow: 0 3px 10px rgba(5, 150, 105, 0.1);
+}
+.pf-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  min-width: 0;
+  cursor: pointer;
+}
+.pf-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.pf-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+.pf-path {
+  font-size: 11px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+.pf-tag {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--pitch-50);
+  color: var(--pitch-700);
+}
+.pf-dl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  border-left: 1px solid var(--hairline);
+  color: var(--ink-2);
+  background: transparent;
+  transition: background var(--qxc-motion);
+}
+.pf-dl:hover {
+  background: var(--pitch-50);
+  color: var(--pitch-700);
+}
 .snap-badge {
   border: 1px solid rgba(5, 150, 105, 0.24);
   background: #f0fdf4;
@@ -914,25 +1372,68 @@ onMounted(() => {
   color: #334155;
   font-family: var(--font-mono);
 }
+.tool-tag-btn {
+  border: 1px solid rgba(5, 150, 105, 0.25);
+  background: var(--pitch-50);
+  color: var(--pitch-800);
+  cursor: pointer;
+  transition: all var(--qxc-motion);
+}
+.tool-tag-btn:hover {
+  border-color: var(--pitch-600);
+  background: #d1fae5;
+}
 .msg-content { white-space: pre-wrap; word-break: break-word; }
+.ops-dock-wrap {
+  flex-shrink: 0;
+  padding: 8px 20px 16px;
+}
+.layout-drawer .ops-dock-wrap {
+  padding: 6px 14px 12px;
+}
 .chat-input-box {
-  border: 1px solid var(--line);
-  border-radius: var(--r-lg);
-  background: #fff;
-  padding: 8px 10px;
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-xl);
+  box-shadow: var(--shadow-dock);
+  padding: 12px 14px 10px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+  transition: border-color var(--qxc-motion), box-shadow var(--qxc-motion);
+}
+.layout-page .chat-input-box {
+  max-width: 1080px;
+  margin: 0 auto;
+}
+.chat-input-box:focus-within {
+  border-color: var(--pitch-500);
+  box-shadow: 0 0 0 3px var(--qxc-green-ring), var(--shadow-dock);
 }
 .chat-input-box textarea {
+  width: 100%;
   border: 0;
   outline: none;
   resize: none;
-  min-height: 60px;
+  background: transparent;
+  color: var(--ink-1);
+  padding: 2px 4px 6px;
   font: inherit;
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.65;
+  min-height: 62px;
+  max-height: 180px;
 }
-.ci-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ci-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+  flex-wrap: wrap;
+}
 .ci-tip { font-size: 11.5px; color: var(--ink-3); }
 .kb-toolbar { display: flex; gap: 8px; flex-wrap: wrap; }
 .kb-search { flex: 1; min-width: 180px; height: 32px; border: 1px solid var(--line); border-radius: var(--r-md); padding: 0 10px; font-size: 13px; }
@@ -943,6 +1444,16 @@ onMounted(() => {
 .kb-group-empty { margin: 2px 6px 6px; font-size: 11px; color: var(--ink-3); line-height: 1.5; }
 .kb-split { display: grid; grid-template-columns: 240px 1fr; gap: 12px; flex: 1; min-height: 380px; }
 @media (max-width: 680px) {
+  .ws-tabs {
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    overflow-x: visible;
+  }
+  .ws-tab {
+    padding: 0 10px;
+    font-size: 12px;
+    height: 30px;
+  }
   .kb-split { grid-template-columns: 1fr; grid-template-rows: auto 1fr; min-height: 0; }
   .kb-list { min-height: 140px; max-height: 220px; }
 }

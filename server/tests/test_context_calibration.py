@@ -196,7 +196,7 @@ def test_migration_0009() -> None:
     dbm.init_db()
     with dbm.db() as conn:
         versions = [r["version"] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version")]
-        check("schema_migrations 含 1..9", versions == list(range(1, 10)), str(versions))
+        check("schema_migrations 含 1..9", set(range(1, 10)) <= set(versions), str(versions))
 
         sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(wb_sessions)")}
         check("wb_sessions 含 use_calibration 列", "use_calibration" in sess_cols, str(sess_cols))
@@ -374,8 +374,11 @@ def test_session_endpoints_and_dual_mode(client: TestClient) -> None:
     print("== 3. 会话材料/校准接口与双模上下文注入 ==")
     sid = client.post("/api/sessions", json={"title": "双模测试"}).json()["data"]["id"]
     detail = client.get(f"/api/sessions/{sid}").json()["data"]
+    check("新建会话默认 mode=agent", detail.get("mode") == "agent", str(detail))
     check("新建会话默认 use_calibration=False", detail.get("use_calibration") is False, str(detail))
     check("初始绑定材料列表为空", client.get(f"/api/sessions/{sid}/materials").json()["data"] == [])
+    # 本用例前半段验证直连（direct）通道注入，显式切到 direct；后半段验证 DshEngineAdapter（agent）注入
+    client.put(f"/api/sessions/{sid}/mode", json={"mode": "direct"})
 
     m1 = material_service.save_material(
         "tactics_note.md",
@@ -446,6 +449,8 @@ def test_session_endpoints_and_dual_mode(client: TestClient) -> None:
           "主力右后卫预计缺席" in sys_on and "三中卫收缩反击" not in sys_on)
     check("直连上下文含全局表达规则与校准卡",
           "研判倾向" in sys_on and "人工校准规则" in sys_on and "低战意客场慎用高置信度" in sys_on)
+    check("直连上下文含运行取数策略预设",
+          "当前环境与取数策略预设" in sys_on and "少反问" in sys_on, sys_on[:300])
 
     # 关闭校准开关后再次直连请求：校准卡不应注入
     CAPTURED_REQUESTS.clear()
@@ -488,12 +493,14 @@ def test_session_endpoints_and_dual_mode(client: TestClient) -> None:
     adapter = DshEngineAdapter()
     adapter._holder_for = lambda s_id, m=None: FakeHolder()  # type: ignore[method-assign]
     asyncio.run(adapter.run(dsh_sid, "请深度分析青松联这场"))
-    check("DshEngineAdapter.run 收到统一组装的上下文",
+    check("DshEngineAdapter.run 收到统一组装的上下文（含策略预设与联网核实纪律）",
           len(captured_agent_prompts) == 1
           and "主队战意分" in captured_agent_prompts[0]
           and "主力右后卫预计缺席" in captured_agent_prompts[0]
           and "研判倾向" in captured_agent_prompts[0]
           and "人工校准规则" in captured_agent_prompts[0]
+          and "当前环境与取数策略预设" in captured_agent_prompts[0]
+          and "联网核实纪律" in captured_agent_prompts[0]
           and "请深度分析青松联这场" in captured_agent_prompts[0],
           (captured_agent_prompts[0][:300] if captured_agent_prompts else "empty"))
 

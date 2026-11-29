@@ -63,4 +63,31 @@ NOTES = {
         "删除一条手工关联，data 为 {id, deleted:true}。id 不存在返回 ENTITY_LINK_NOT_FOUND（404）。"
         "删除后引用该对实体的跨源对照关系消失，已冻结的判断与成果记录不受影响。"
     ),
+    "get_cache_overview": (
+        "返回统一本地标准足球库（data/football.db）统计概览：db_name、db_size_bytes、"
+        "tables[]（12 张标准表各自的云端 qxc 与本地导入 local 行数）、cache_summary（总条数/永久/过期/命中/节省估算点数）、"
+        "types[]（12 类数据当前生效的 ttl_minutes 与默认分钟数）及 unit_prices。"
+        "纯本地只读统计，不联网、不扣点数；首次初始化未取数时各表行数为 0。"
+    ),
+    "update_cache_policy": (
+        "保存各数据类型本地缓存有效时长（ttl_minutes，单位分钟，0 表示永久有效仅手动刷新），"
+        "并立即重算 cache_entries 既有条目的过期时间，返回最新缓存概览。"
+        "未知数据类型或分钟数超出 0～525600 返回 CACHE_POLICY_INVALID（422）。"
+    ),
+    "clear_cache": (
+        "清理云端缓存（可传 data_type 仅清某类或 expired_only=true 仅清过期项），返回删除条数与最新概览。"
+        "硬约束：绝不删除 source='local' 的用户导入数据；未知 data_type 返回 CACHE_POLICY_INVALID（422）。"
+    ),
+    "get_prefetch_config": (
+        "返回云端数据订阅式定时预拉取配置 config（默认关闭）、实时点数估算 estimate（含日/月预估与免费接口说明）"
+        "及今日已用点数 today_credits_used。纯本地读取，不发起网络请求、不扣点数。"
+    ),
+    "update_prefetch_config": (
+        "更新订阅式定时预拉取配置（开关、每日时间、订阅联赛/竞彩、赛前 N 小时临场补拉、每日点数上限），"
+        "同步调度中心 cloud_prefetch 启停状态并返回最新配置与点数账单估算；参数越界返回 PREFETCH_CONFIG_INVALID（422）。"
+    ),
+    "run_prefetch_now": (
+        "通过调度中心立即手动执行一次云端订阅预拉取，受 daily_credit_limit 硬上限保护并记录到 wb_scheduler_logs。"
+        "未启用球小策云端或未领密钥时会在 data.ok=false 与 data.error 中如实提示，不静默回退演示数据。"
+    ),
 }

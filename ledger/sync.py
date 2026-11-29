@@ -21,14 +21,21 @@
 """
 
 import argparse
+import codecs
 import glob
 import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
+from pathlib import Path
 
 import zstandard
+
+# 单会话日志解压体积上限（64MB），防本地恶意/损坏 .zstd 解压炸弹耗尽内存
+MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+_DECOMPRESS_CHUNK_SIZE = 64 * 1024
 
 HARNESS_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # 会话日志默认来源（两种目录布局都要覆盖）：
@@ -55,17 +62,32 @@ SCHEMA_PATH = os.path.join(HARNESS_HOME, "ledger", "schema.sql")
 PRICE_VERSION = "2026-10-dev"
 
 
+def _is_safe_session_file(path_str: str) -> bool:
+    """校验候选会话日志路径本身非符号链接且为真实普通文件（跳过软链、管道、设备与目录）。"""
+    p = Path(path_str)
+    try:
+        if p.is_symlink():
+            return False
+        return stat.S_ISREG(p.lstat().st_mode)
+    except OSError:
+        return False
+
+
 def session_files() -> list[str]:
     """全部会话日志文件：harness 默认目录 + 环境变量 QXC_LEDGER_EXTRA_GLOBS
     追加的来源（冒号分隔，如工作台 studio/data/dsh_home/sessions 的 glob）。
-    工作台与 harness 共用一本账，用量面板才能看到全量。
+    工作台与 harness 共用一本账，用量面板才能看到全量；扫描时跳过符号链接与非普通文件。
     """
-    globs = list(SESSIONS_GLOBS)
-    extra = os.environ.get("QXC_LEDGER_EXTRA_GLOBS", "")
-    globs.extend(g.strip() for g in extra.split(":") if g.strip())
     files: list[str] = []
-    for g in globs:
-        files.extend(glob.glob(g))
+    for g in SESSIONS_GLOBS:
+        for matched in glob.glob(g):
+            if _is_safe_session_file(matched):
+                files.append(matched)
+    extra = os.environ.get("QXC_LEDGER_EXTRA_GLOBS", "")
+    for g in (item.strip() for item in extra.split(":") if item.strip()):
+        for matched in glob.glob(g):
+            if _is_safe_session_file(matched):
+                files.append(matched)
     return sorted(set(files))
 
 
@@ -75,6 +97,7 @@ def get_db() -> sqlite3.Connection:
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA trusted_schema = OFF")
     with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
         conn.executescript(f.read())
     return conn
@@ -117,16 +140,40 @@ def _source_tag(path: str) -> str:
     return hashlib.sha1(os.path.abspath(root).encode("utf-8")).hexdigest()[:8]
 
 
+def _iter_decompressed_lines(path: str, max_bytes: int = MAX_DECOMPRESSED_BYTES):
+    """分块流式解压 .zstd 会话日志并逐行产出，解压总字节超过 max_bytes 立即中止。"""
+    dctx = zstandard.ZstdDecompressor()
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    total_bytes = 0
+    pending = ""
+    with open(path, "rb") as fh, dctx.stream_reader(fh) as reader:
+        while True:
+            chunk = reader.read(_DECOMPRESS_CHUNK_SIZE)
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise ValueError(
+                    f"会话日志解压体积超过上限（{max_bytes // (1024 * 1024)}MB），已中止读取"
+                )
+            pending += decoder.decode(chunk, final=False)
+            while "\n" in pending:
+                line, pending = pending.split("\n", 1)
+                stripped = line.strip()
+                if stripped:
+                    yield stripped
+    pending += decoder.decode(b"", final=True)
+    if pending.strip():
+        yield pending.strip()
+
+
 def extract_records(path: str, after_seq: int):
     """流式解压一个会话日志，产出 seq > after_seq 的 usage 记录。"""
     session_id = os.path.basename(os.path.dirname(path))
     tag = _source_tag(path)
     if tag:
         session_id = f"{session_id}@{tag}"
-    dctx = zstandard.ZstdDecompressor()
-    with open(path, "rb") as fh:
-        text = dctx.stream_reader(fh).read().decode("utf-8")
-    for line in text.strip().split("\n"):
+    for line in _iter_decompressed_lines(path):
         try:
             rec = json.loads(line)
         except json.JSONDecodeError:

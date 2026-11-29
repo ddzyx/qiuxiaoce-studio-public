@@ -15,24 +15,60 @@ import api from '../api/client'
 /** 插件自定义端点的对外前缀（与服务端 app/routers/plugin_host.py 定版一致） */
 export const PLUGIN_API_PREFIX = '/api/plugins'
 
+/** 合法插件 ID 正则（小写字母、数字与单连字符分段） */
+const PLUGIN_ID_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
 /**
- * 把插件内相对路径规范成以 / 开头的路径。
+ * 把插件内相对路径规范成以 / 开头的安全路径，并在返回前剥离 #fragment。
+ *
+ * 严格拒绝包含 `..` 路径段、反斜杠 `\` 或 URL 编码 `%2e`/`%5c`（含多重编码）的路径，
+ * 防止绕过 `/api/plugins/<pluginId>/x` 前缀访问宿主或其他插件接口，
+ * 同时剥离 `#fragment` 避免后续拼接查询参数时被浏览器截断到锚点之后。
+ *
  * @param {string} path 插件内路径，如 'hello' 或 '/hello'
  * @returns {string} 形如 '/hello'
  */
-function normalizePath(path) {
+export function normalizePath(path) {
   const text = String(path ?? '').trim()
   if (!text) return '/'
-  return '/' + text.replace(/^\/+/, '')
+  const withoutHash = text.split('#')[0].trim()
+  if (!withoutHash) return '/'
+  const pathPart = withoutHash.split('?')[0]
+  if (pathPart.includes('\\') || /%2e/i.test(pathPart) || /%5c/i.test(pathPart)) {
+    throw new Error(`插件接口路径包含非法字符（反斜杠或编码点号），已拒绝：${path}`)
+  }
+  if (pathPart.split('/').some((seg) => seg === '..')) {
+    throw new Error(`插件接口路径禁止包含上级目录穿越段（..），已拒绝：${path}`)
+  }
+  // 二次解码兜底，拦截 %252e%252e 等多重编码穿越
+  let decoded = pathPart
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const next = decodeURIComponent(decoded)
+      if (next === decoded) break
+      decoded = next
+    } catch {
+      throw new Error(`插件接口路径包含非法 URL 编码，已拒绝：${path}`)
+    }
+    if (decoded.includes('\\') || decoded.split('/').some((seg) => seg === '..')) {
+      throw new Error(`插件接口路径解码后包含非法穿越段，已拒绝：${path}`)
+    }
+  }
+  const normalizedSub = withoutHash.replace(/^\/+/, '')
+  return '/' + normalizedSub
 }
 
 /**
- * 造一个属于某个插件的接口客户端。
+ * 造一个属于某个插件的接口客户端（校验 pluginId 格式合法性）。
  * @param {string} pluginId 插件 id
  * @returns {{get: Function, post: Function, put: Function, del: Function}} 返回已解包的 data，失败抛 ApiError
  */
 export function createPluginApi(pluginId) {
-  const base = `${PLUGIN_API_PREFIX}/${pluginId}/x`
+  const id = String(pluginId ?? '').trim()
+  if (!PLUGIN_ID_RE.test(id)) {
+    throw new Error(`插件 ID 非法（须匹配 ^[a-z0-9]+(?:-[a-z0-9]+)*$）：${pluginId}`)
+  }
+  const base = `${PLUGIN_API_PREFIX}/${id}/x`
 
   /**
    * 发请求。

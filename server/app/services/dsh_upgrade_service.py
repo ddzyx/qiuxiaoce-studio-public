@@ -33,6 +33,17 @@ SDK_PKG = "deepseek-harness-sdk"
 BIN_PKG = "deepseek-harness-runtime-bin"
 PYPI_URL = f"https://pypi.org/pypi/{SDK_PKG}/json"
 CACHE_TTL = 12 * 3600
+# 严格 PEP 440 版本号白名单正则（禁止命令行参数、URL、路径、空白或本地 + 扩展注入）
+_PEP440_VERSION_RE = re.compile(
+    r"^(?:[1-9][0-9]*!)?(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))*"
+    r"(?:(?:a|b|rc)(?:0|[1-9][0-9]*))?(?:\.post(?:0|[1-9][0-9]*))?(?:\.dev(?:0|[1-9][0-9]*))?$"
+)
+
+
+def _is_valid_pep440_version(version: str) -> bool:
+    """校验版本号是否符合标准 PEP 440 格式且长度受控。"""
+    raw = str(version or "").strip()
+    return bool(raw) and len(raw) <= 64 and bool(_PEP440_VERSION_RE.match(raw))
 
 # 在隔离沙箱或主 venv 里执行的 E6 兼容门禁检查脚本（通过环境变量传 patch 路径与临时目录）
 _COMPAT_GATE_SCRIPT = r"""
@@ -206,6 +217,30 @@ def get_dsh_status(*, check_pypi: bool = False, force_refresh: bool = False) -> 
     }
 
 
+_SENSITIVE_ENV_SUFFIXES = ("_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
+_SENSITIVE_ENV_EXACT = frozenset({"CPA_API_KEY", "DEEPSEEK_API_KEY"})
+
+
+def _is_sensitive_env_name(name: str) -> bool:
+    """判断环境变量名是否属于需要从兼容门禁子进程剥离的敏感凭据键。"""
+    upper = str(name or "").upper()
+    if upper in _SENSITIVE_ENV_EXACT:
+        return True
+    return upper.endswith(_SENSITIVE_ENV_SUFFIXES)
+
+
+def _build_gate_subprocess_env(patch_list: list[str]) -> dict[str, str]:
+    """构造兼容自测子进程环境变量（剔除全部密钥/令牌/口令环境变量，防透传给待测三方包）。"""
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not _is_sensitive_env_name(k)
+    }
+    clean_env["QXC_GATE_PATCHES"] = os.pathsep.join(patch_list)
+    clean_env["DSH_TELEMETRY_DISABLED"] = "1"
+    return clean_env
+
+
 def run_compatibility_gate(python_bin: Path) -> dict[str, Any]:
     """在指定 Python 解释器里运行 E6 兼容门禁，验证 dsh SDK/runtime/patch 兼容性。"""
     patches_dir = Path(app_config.ASSETS_DIR) / "patches"
@@ -214,11 +249,7 @@ def run_compatibility_gate(python_bin: Path) -> dict[str, Any]:
         for p in (patches_dir / "qiuxiaoce.patch.yml", patches_dir / "studio-ops.patch.yml")
         if p.is_file()
     ]
-    env = {
-        **os.environ,
-        "QXC_GATE_PATCHES": os.pathsep.join(patch_list),
-        "DSH_TELEMETRY_DISABLED": "1",
-    }
+    env = _build_gate_subprocess_env(patch_list)
     try:
         proc = subprocess.run(
             [str(python_bin), "-c", _COMPAT_GATE_SCRIPT],
@@ -248,6 +279,8 @@ def run_compatibility_gate(python_bin: Path) -> dict[str, Any]:
 
 def _pip_install(python_bin: Path, version: str) -> tuple[bool, str]:
     """在指定解释器环境精确安装同版本的 deepseek-harness-sdk 与 runtime-bin。"""
+    if not _is_valid_pep440_version(version):
+        return False, "版本号格式不合法（须为标准 PEP 440 版本号）"
     pkgs = [f"{SDK_PKG}=={version}", f"{BIN_PKG}=={version}"]
     try:
         proc = subprocess.run(
@@ -291,6 +324,15 @@ def upgrade_dsh(*, target_version: str | None = None, dry_run: bool = False) -> 
                 "message": latest_info.get("error") or "未能获取官方最新版本号",
                 "gate": {"ok": False, "errors": ["无法联网获取目标版本"], "details": {}},
             }
+    if not _is_valid_pep440_version(ver):
+        return {
+            "ok": False,
+            "blocked": True,
+            "stage": "invalid_version",
+            "target_version": ver,
+            "message": f"目标版本号格式不合法（须为标准 PEP 440 版本号）：{ver[:64]}",
+            "gate": {"ok": False, "errors": ["目标版本号未通过 PEP 440 校验"], "details": {}},
+        }
 
     # 1. 在独立临时沙箱 staging_venv 预检（绝不先动主 .venv）
     staging = _staging_venv_dir()

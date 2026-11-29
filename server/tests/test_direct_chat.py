@@ -325,6 +325,9 @@ async def fake_mcp(name: str, arguments: dict | None = None):
                                 FIXTURE_ROW_ARS, FIXTURE_ROW_ARS_2)
                 if row["date"] == date]
         return {"data": rows, "source": "demo", "coverage": {"status": "full"}, "ai_note": "按日期取赛程。"}
+    if name == "latest_fixture_date":
+        return {"data": {"date": FIXTURE_ROW["date"]}, "source": "demo",
+                "coverage": {"status": "full"}, "ai_note": "最近有赛程的日期。"}
     if name == "get_team_recent_fixtures":
         return {"data": list(MCP_STATE["recent"]), "source": "demo",
                 "coverage": {"status": "full"}, "ai_note": "近况。"}
@@ -380,6 +383,11 @@ def drain_sse(resp) -> list[dict]:
     return events
 
 
+def new_direct_session(client: TestClient) -> int:
+    """创建一个显式走 direct（直接问答）通路的测试会话。"""
+    return client.post("/api/sessions", json={"title": "", "mode": "direct"}).json()["data"]["id"]
+
+
 def send(client: TestClient, sid: int, content: str, **extra) -> list[dict]:
     """发一条消息并收齐 SSE 事件（有 error 帧时把载荷打出来，便于定位失败原因）。"""
     with client.stream("POST", f"/api/sessions/{sid}/messages",
@@ -411,7 +419,7 @@ def test_menu_with_pack(client: TestClient, base_url: str) -> int:
     print("== 1. 菜单 + 挂包生成 ==")
     STUB.reset()
     STUB.chunks = ["赛前分析第一段。", "第二段结论。"]
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     events = send(client, sid, "帮我出赛前分析", template="prematch", fixture_id="demo:1208366")
     kinds = types_of(events)
     check("事件含 pack_loaded", "pack_loaded" in kinds, str(kinds))
@@ -448,8 +456,11 @@ def test_menu_with_pack(client: TestClient, base_url: str) -> int:
     if len(msgs_db) == 2:
         check("助手正文 = 终帧正文", msgs_db[1]["content"] == text, msgs_db[1]["content"][:80])
         ev_types = [e.get("type") for e in msgs_db[1]["events"]]
-        check("事件快照含 pack_loaded 与 done 且不含增量",
-              "pack_loaded" in ev_types and "done" in ev_types and "text_delta" not in ev_types, str(ev_types))
+        check("事件快照含 pack_loaded、reasoning 与 done 且不含增量",
+              "pack_loaded" in ev_types and "reasoning" in ev_types and "done" in ev_types
+              and "text_delta" not in ev_types and "reasoning_delta" not in ev_types, str(ev_types))
+        reason_ev = next((e for e in msgs_db[1]["events"] if e.get("type") == "reasoning"), {})
+        check("落库 reasoning 汇总内容准确", (reason_ev.get("data") or {}).get("text") == "先看数据包。", str(reason_ev))
     packs = client.get(f"/api/sessions/{sid}/packs").json()["data"]
     check("会话已挂 1 份数据包", packs["total"] == 1, json.dumps(packs, ensure_ascii=False)[:200])
     return sid
@@ -458,7 +469,7 @@ def test_menu_with_pack(client: TestClient, base_url: str) -> int:
 def test_pack_required(client: TestClient) -> None:
     """菜单点击但会话没挂包：上报 REPORT_PACK_REQUIRED，且不落库用户消息。"""
     print("== 2. 未挂包时点菜单 → REPORT_PACK_REQUIRED ==")
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     resp = client.post(f"/api/sessions/{sid}/messages", json={"content": "出报告", "template": "prematch"})
     body = resp.json()
     err = body.get("error") or {}
@@ -483,7 +494,7 @@ def test_intent_unique(client: TestClient) -> int:
     STUB.reset()
     STUB.intent = ('{"intent":"analyze","home":"布莱顿","away":"纽卡斯尔",'
                    '"date":"2025-05-04","template":"prematch"}')
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     events = send(client, sid, "分析 2025-05-04 布莱顿对纽卡斯尔")
     kinds = types_of(events)
     check("识别唯一命中后挂包", "pack_loaded" in kinds, str(kinds))
@@ -503,7 +514,7 @@ def test_intent_candidates(client: TestClient) -> None:
     STUB.reset()
     STUB.intent = '{"intent":"analyze","home":"布莱顿","away":"纽卡斯尔","date":null,"template":null}'
     MCP_STATE["recent"] = [FIXTURE_ROW, FIXTURE_ROW_2]  # 近况里有两场对纽卡斯尔 → 多候选
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     try:
         events = send(client, sid, "布莱顿和纽卡斯尔那几场你怎么看")
     finally:
@@ -526,7 +537,7 @@ def test_intent_miss(client: TestClient) -> None:
     print("== 5. 意图识别：未命中 ==")
     STUB.reset()
     STUB.intent = '{"intent":"analyze","home":"不存在的队","away":"纽卡斯尔","date":null,"template":null}'
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     events = send(client, sid, "不存在的队打纽卡斯尔怎么看")
     notices = [e for e in events if e.get("type") == "notification"]
     check("发出如实说明的 notification",
@@ -575,7 +586,7 @@ def test_extra_body(client: TestClient) -> None:
           json.dumps(cfg, ensure_ascii=False)[:200])
 
     STUB.reset()
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     events = send(client, sid, "讲通俗点", template="plain")
     ws = first(events, "web_search")
     check("web_search 事件 enabled=true", (ws or {}).get("data", {}).get("enabled") is True, str(ws))
@@ -614,7 +625,7 @@ def test_gateway_errors(client: TestClient) -> None:
         STUB.reset()
         STUB.mode = "status"
         STUB.status = status
-        sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+        sid = new_direct_session(client)
         events = send(client, sid, "讲通俗点", template="plain")
         err_ev = first(events, "error")
         payload = (err_ev or {}).get("data") or {}
@@ -629,7 +640,7 @@ def test_gateway_errors(client: TestClient) -> None:
     # 200 + error 载荷（限流/额度用这种方式报的网关）
     STUB.reset()
     STUB.mode = "sse_error"
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     events = send(client, sid, "讲通俗点", template="plain")
     payload = ((first(events, "error") or {}).get("data")) or {}
     check("流内 error 载荷 → LLM_GATEWAY_ERROR",
@@ -645,7 +656,7 @@ def test_timeout(client: TestClient) -> None:
     old = direct_llm.IDLE_TIMEOUT_SECONDS
     direct_llm.IDLE_TIMEOUT_SECONDS = 0.6  # 测试里把 180 秒压到 0.6 秒
     try:
-        sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+        sid = new_direct_session(client)
         events = send(client, sid, "讲通俗点", template="plain")
     finally:
         direct_llm.IDLE_TIMEOUT_SECONDS = old
@@ -660,7 +671,7 @@ def test_timeout(client: TestClient) -> None:
 def test_stop(client: TestClient) -> None:
     """stop：端点置取消信号；服务层收尾成 done(stopped=true)。"""
     print("== 10. stop 取消 ==")
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     handle = registry.try_begin(sid)
     check("占位运行权", handle is not None)
     resp = client.post(f"/api/sessions/{sid}/stop")
@@ -724,7 +735,7 @@ def test_usage_ledger(sid: int) -> None:
 def test_pack_api(client: TestClient) -> None:
     """挂包/卸包接口与错误码。"""
     print("== 12. 数据包接口 ==")
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     resp = client.post(f"/api/sessions/{sid}/packs", json={"fixture_id": "demo:1208366"})
     body = resp.json()
     check("挂包 201", resp.status_code == 201, resp.text[:200])
@@ -784,23 +795,30 @@ def test_templates_api(client: TestClient) -> None:
     check("非法 key 被拒", resp.status_code == 400
           and (resp.json().get("error") or {}).get("type") == "REPORT_TEMPLATE_INVALID", resp.text[:200])
 
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
-    resp = client.put(f"/api/sessions/{sid}/mode", json={"mode": "agent"})
-    check("切换 agent 200", resp.status_code == 200
-          and resp.json()["data"]["mode"] == "agent", resp.text[:200])
-    check("会话详情带 mode", client.get(f"/api/sessions/{sid}").json()["data"]["mode"] == "agent")
+    created_default = client.post("/api/sessions", json={"title": ""}).json()["data"]
+    sid = created_default["id"]
+    check("新建会话默认 mode=agent", created_default.get("mode") == "agent", str(created_default.get("mode")))
+    resp = client.put(f"/api/sessions/{sid}/mode", json={"mode": "direct"})
+    check("切换 direct 200", resp.status_code == 200
+          and resp.json()["data"]["mode"] == "direct", resp.text[:200])
+    check("会话详情带 mode=direct", client.get(f"/api/sessions/{sid}").json()["data"]["mode"] == "direct")
     resp = client.put(f"/api/sessions/{sid}/mode", json={"mode": "turbo"})
     check("非法模式 400 SESSION_MODE_INVALID",
           resp.status_code == 400
           and (resp.json().get("error") or {}).get("type") == "SESSION_MODE_INVALID", resp.text[:200])
-    client.put(f"/api/sessions/{sid}/mode", json={"mode": "direct"})
+    resp_bad_create = client.post("/api/sessions", json={"title": "", "mode": "turbo"})
+    check("建会话传非法 mode → 400 SESSION_MODE_INVALID",
+          resp_bad_create.status_code == 400
+          and (resp_bad_create.json().get("error") or {}).get("type") == "SESSION_MODE_INVALID",
+          resp_bad_create.text[:200])
+    client.put(f"/api/sessions/{sid}/mode", json={"mode": "agent"})
 
 
 def test_followup_new_match(client: TestClient) -> int:
     """已挂包会话追问里提到另一场对阵 → 自动追加挂包，本轮两场数据包都进提示词。"""
     print("== 15. 追问提到另一场比赛 → 自动追加挂包 ==")
     STUB.reset()
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     send(client, sid, "先出这场的赛前分析", template="prematch", fixture_id="demo:1208366")
 
     STUB.reset()
@@ -912,7 +930,7 @@ def test_multi_pack_trim(client: TestClient) -> None:
     """超过 3 场时只带最近挂的 3 场完整 JSON，其余只给摘要并在 system 里说明。"""
     print("== 20. 多场数据包长度控制 ==")
     STUB.reset()
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    sid = new_direct_session(client)
     for fixture in ("demo:1208366", "demo:1300000", "demo:1400000", "demo:1500000"):
         check(f"挂包 {fixture}",
               client.post(f"/api/sessions/{sid}/packs", json={"fixture_id": fixture}).status_code == 201)
@@ -1020,7 +1038,7 @@ def test_judgment_suggestion(client: TestClient, sid: int) -> None:
           json.dumps(data, ensure_ascii=False)[:240])
 
     # 没挂包 / 消息不存在
-    empty = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    empty = new_direct_session(client)
     resp = client.post(f"/api/sessions/{empty}/judgment-suggestion", json={})
     check("会话没挂包 → 409 JUDGMENT_SUGGESTION_UNAVAILABLE",
           resp.status_code == 409
@@ -1072,21 +1090,302 @@ def test_freeze_with_origin(client: TestClient, sid: int) -> None:
 
 
 def test_agent_branch(client: TestClient, engine: FakeEngine) -> None:
-    """agent 模式仍走引擎，不触发直连 HTTP。"""
-    print("== 23. agent 模式分流 ==")
-    sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
-    check("切 agent", client.put(f"/api/sessions/{sid}/mode", json={"mode": "agent"}).status_code == 200)
+    """默认新建会话即为 agent 模式，走引擎、支持模板与挂包且不触发直连 HTTP。"""
+    print("== 23. agent 模式分流与模板支持 ==")
+    created = client.post("/api/sessions", json={"title": ""}).json()["data"]
+    sid = created["id"]
+    check("新建会话默认即 agent 模式", created.get("mode") == "agent", str(created.get("mode")))
     STUB.reset()
     events = send(client, sid, "深度研究一下英超保级形势")
     check("引擎被调用", len(engine.calls) == 1, str(engine.calls))
     check("直连网关未被调用", STUB.hits == 0, str(STUB.hits))
     kinds = types_of(events)
     check("引擎事件与终帧都在", "text_delta" in kinds and "tool_call" in kinds
-          and "text" in kinds and "done" not in kinds, str(kinds))
+          and "web_search" in kinds and "text" in kinds and "done" not in kinds, str(kinds))
+    ws_ev = first(events, "web_search") or {}
+    check("agent 下发 web_search 事件且 channel=agent",
+          (ws_ev.get("data") or {}).get("channel") == "agent" and isinstance((ws_ev.get("data") or {}).get("enabled"), bool),
+          str(ws_ev))
     check("终帧正文来自引擎",
           ((first(events, "text") or {}).get("data") or {}).get("text") == "引擎最终回答。")
     check("助手消息落库为引擎正文",
           client.get(f"/api/sessions/{sid}/messages").json()["data"][-1]["content"] == "引擎最终回答。")
+
+    # agent 模式支持报告模板 + 挂包：未挂包时先报 409 REPORT_PACK_REQUIRED（不落库），带 fixture_id 时自动挂包+注入模板+发 done(template)
+    tpl_sid = client.post("/api/sessions", json={"title": ""}).json()["data"]["id"]
+    resp_req = client.post(f"/api/sessions/{tpl_sid}/messages", json={"content": "出赛前分析", "template": "prematch"})
+    check("agent 带需包模板且未挂包 → 409 REPORT_PACK_REQUIRED",
+          resp_req.status_code == 409 and (resp_req.json().get("error") or {}).get("type") == "REPORT_PACK_REQUIRED",
+          resp_req.text[:200])
+    check("409 时未落库用户消息", client.get(f"/api/sessions/{tpl_sid}/messages").json()["data"] == [])
+
+    before_calls = len(engine.calls)
+    tpl_events = send(client, tpl_sid, "按赛前模板分析", template="prematch", fixture_id="demo:1208366")
+    tpl_kinds = types_of(tpl_events)
+    check("agent 带 fixture_id 发出 pack_loaded", "pack_loaded" in tpl_kinds, str(tpl_kinds))
+    check("agent 带模板发出 done 且标注 channel=agent 与 template",
+          ((first(tpl_events, "done") or {}).get("data") or {}).get("channel") == "agent"
+          and ((first(tpl_events, "done") or {}).get("data") or {}).get("template") == "prematch",
+          str(first(tpl_events, "done")))
+    check("agent 模板正文已注入引擎 prompt",
+          len(engine.calls) == before_calls + 1 and "赛前分析报告" in engine.calls[-1][1],
+          engine.calls[-1][1][:200] if len(engine.calls) > before_calls else "")
+
+
+def test_browse_today_candidates(client: TestClient) -> None:
+    """未挂包且泛问今日/焦点赛程时：直连自动拉赛程、发 match_candidates 并向 system 注入数据源上下文。"""
+    print("== 24. 未挂包泛问自动拉赛程候选 ==")
+    sid = new_direct_session(client)
+    STUB.reset()
+    MCP_CALLS.clear()
+    STUB.intent = '{"intent":"chat","home":null,"away":null,"date":null,"template":null}'
+    events = send(client, sid, "帮我看看今日焦点赛事的市场参考值有没有明显异动，讲讲变化方向")
+    kinds = types_of(events)
+    check("自动调用了 list_fixtures 与 latest_fixture_date",
+          any(name == "list_fixtures" for name, _ in MCP_CALLS)
+          and any(name == "latest_fixture_date" for name, _ in MCP_CALLS),
+          str(MCP_CALLS))
+    cand = first(events, "match_candidates")
+    check("下发 match_candidates 事件", cand is not None, str(kinds))
+    items = ((cand or {}).get("data") or {}).get("candidates") or []
+    check("候选列表包含赛程比赛且带 fixture_id",
+          len(items) >= 1 and all(str(c.get("fixture_id") or "").startswith("demo:") for c in items),
+          json.dumps(items, ensure_ascii=False)[:240])
+    check("正常产出 text 与 done 事件", "text" in kinds and "done" in kinds and "error" not in kinds, str(kinds))
+
+    stream_req = next((r for r in STUB.requests if r.get("stream")), {})
+    system_text = " ".join(str(m.get("content")) for m in (stream_req.get("messages") or []) if m.get("role") == "system")
+    check("system 含当前数据源状态与可选赛程清单",
+          "当前数据源状态" in system_text and "当前数据源可选赛程" in system_text and "布莱顿" in system_text,
+          system_text[-400:])
+    check("system 不再含过时的「输入框旁的菜单」",
+          "输入框旁的菜单" not in system_text, system_text[:300])
+
+    msgs_db = client.get(f"/api/sessions/{sid}/messages").json()["data"]
+    check("落库助手事件包含 match_candidates（刷新不丢）",
+          len(msgs_db) == 2 and any(e.get("type") == "match_candidates" for e in (msgs_db[1].get("events") or [])),
+          str([e.get("type") for e in (msgs_db[1].get("events") or [])]) if len(msgs_db) == 2 else str(len(msgs_db)))
+
+
+def test_ipv6_fallback_and_web_search_400() -> None:
+    """IPv6 不可达自动识别与联网参数 HTTP 400 优先诊断（不被 stream_options 重试掩盖）。"""
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    print("== 25. IPv6 不可达判断与联网参数 400 直诊 ==")
+    check(
+        "_is_ipv6_connect_error 识别 Errno 101 并排除 IPv6 字面量",
+        direct_llm._is_ipv6_connect_error(
+            httpx.ConnectError("[Errno 101] Network is unreachable"),
+            "https://cpa.example.com:8999/v1",
+        )
+        and not direct_llm._is_ipv6_connect_error(
+            httpx.ConnectError("[Errno 101] Network is unreachable"),
+            "http://[::1]:8999/v1",
+        )
+        and not direct_llm._is_ipv6_connect_error(
+            httpx.ReadTimeout("read timed out"),
+            "https://cpa.example.com:8999/v1",
+        ),
+    )
+
+    hits: list[dict] = []
+
+    class Handler400(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_POST(self):  # noqa: N802
+            n = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            hits.append(json.loads(raw.decode("utf-8")))
+            payload = json.dumps({
+                "error": {
+                    "message": "unknown tool type: , currently only function and plugin are supported",
+                    "type": "invalid_request_error",
+                },
+            }).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler400)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        cfg = direct_llm.DirectConfig(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key=STUB_KEY,
+            model="kimi-k3.1-pro",
+            web_search_enabled=True,
+            extra_body={"tools": [{"google_search": {}}]},
+        )
+        client = direct_llm.DirectLLM(cfg, session_id=999)
+
+        async def _run():
+            async for _ in client.stream([{"role": "user", "content": "hi"}]):
+                pass
+
+        caught = None
+        try:
+            asyncio.run(_run())
+        except Exception as e:  # noqa: BLE001
+            caught = e
+
+        check(
+            "带联网参数遇到 unknown tool type 400 直接抛 LLM_GATEWAY_ERROR，不浪费 stream_options 重试",
+            caught is not None
+            and getattr(caught, "err_type", None) == "LLM_GATEWAY_ERROR"
+            and len(hits) == 1
+            and "unknown tool type" in str(getattr(caught, "ai_note", ""))
+            and "留空 {}" in str(getattr(caught, "fix", "")),
+            f"hits={len(hits)}, caught={caught!r}",
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_kimi_two_round_web_search() -> None:
+    """Kimi $web_search 两轮 tool_calls 自动回传闭环（保留 reasoning_content 与 tool arguments）。"""
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    print("== 26. Kimi $web_search 两轮自动闭环 ==")
+    requests_log: list[dict] = []
+
+    class HandlerKimiSearch(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_POST(self):  # noqa: N802
+            n = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            req = json.loads(raw.decode("utf-8"))
+            requests_log.append(req)
+            idx = len(requests_log)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            if idx == 1:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"reasoning_content": "先搜索赛程"}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "ws_call_1", "type": "builtin_function", "function": {"name": "$web_search", "arguments": "{\"query\":"}}]}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"今晚英超\"}"}}]}, "finish_reason": "tool_calls"}]},
+                ]
+            else:
+                chunks = [
+                    {"choices": [{"index": 0, "delta": {"content": "已联网检索到"}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {"content": "今晚焦点战果。"}, "finish_reason": "stop"}]},
+                ]
+            for c in chunks:
+                self.wfile.write(f"data: {json.dumps(c, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), HandlerKimiSearch)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        cfg = direct_llm.DirectConfig(
+            base_url=f"http://127.0.0.1:{port}/v1",
+            api_key=STUB_KEY,
+            model="kimi-k3",
+            web_search_enabled=True,
+            extra_body={"tools": [{"type": "builtin_function", "function": {"name": "$web_search"}}]},
+        )
+        client = direct_llm.DirectLLM(cfg, session_id=1001)
+        out_events: list[dict] = []
+
+        async def _run():
+            async for ev in client.stream([{"role": "user", "content": "查一下今晚比赛"}]):
+                out_events.append(ev)
+
+        asyncio.run(_run())
+        text_joined = "".join(e["data"]["text"] for e in out_events if e["type"] == "text_delta")
+        check("Kimi 两轮触发两次 POST 且完整产出正文", len(requests_log) == 2 and text_joined == "已联网检索到今晚焦点战果。", text_joined)
+        if len(requests_log) == 2:
+            msgs2 = requests_log[1]["messages"]
+            asst = msgs2[-2]
+            tool = msgs2[-1]
+            check(
+                "第 2 轮正确回传 assistant.tool_calls、reasoning_content 与 tool 原样 arguments",
+                asst.get("role") == "assistant"
+                and asst.get("reasoning_content") == "先搜索赛程"
+                and asst.get("tool_calls")[0]["id"] == "ws_call_1"
+                and tool.get("role") == "tool"
+                and tool.get("name") == "$web_search"
+                and tool.get("content") == '{"query":"今晚英超"}',
+                json.dumps(msgs2[-2:], ensure_ascii=False),
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_upcoming_scan_and_smart_disambiguate(client: TestClient) -> None:
+    """无日期时优先扫描近期待开 list_fixtures，混合「1未开+1完场」时自动锁定未开赛不反问。"""
+    from datetime import datetime, timedelta, timezone
+
+    print("== 27. 无日期未开赛定位与混合候选自动消歧 ==")
+    today_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    upcoming_row = dict(FIXTURE_ROW_NEW, date=f"{today_str}T20:00:00+08:00", status_short="NS")
+    finished_row = dict(FIXTURE_ROW_NEW, fixture_id="demo:1300002", date="2025-11-02T20:00:00+08:00", status_short="FT")
+
+    # 用例 A：get_team_recent_fixtures 返回空（无历史），但今日 list_fixtures 含未开赛 → 仍命中并直接挂包出报告
+    orig_call = mcp_client.call_tool
+
+    async def mock_upcoming_only(name: str, arguments: dict | None = None):
+        args = arguments or {}
+        if name == "list_fixtures" and args.get("date") == today_str:
+            return {"data": [upcoming_row], "source": "demo", "coverage": {"status": "full"}, "ai_note": "今日赛程。"}
+        if name == "get_team_recent_fixtures":
+            return {"data": [], "source": "demo", "coverage": {"status": "empty"}, "ai_note": "无完赛。"}
+        return await orig_call(name, arguments)
+
+    mcp_client.call_tool = mock_upcoming_only
+    try:
+        STUB.reset()
+        STUB.intent = '{"intent":"analyze","home":"曼城","away":"利物浦","date":null,"template":null}'
+        sid = new_direct_session(client)
+        events = send(client, sid, "西甲 周六005 曼城 - 利物浦 给我分析预测这场比赛的结果")
+        kinds = types_of(events)
+        check("无日期时自动扫描今日赛程命中未开赛并挂包",
+              "pack_loaded" in kinds and "match_candidates" not in kinds and "text" in kinds,
+              str(kinds))
+        loaded = (first(events, "pack_loaded") or {}).get("data") or {}
+        check("挂上的数据包为未开赛 demo:1300000", loaded.get("fixture_id") == "demo:1300000", str(loaded))
+    finally:
+        mcp_client.call_tool = orig_call
+
+    # 用例 B：intent.date 指定日 + 前后日共返回「1未开赛 + 1完场」时，自动选未开赛不反问
+    async def mock_mixed(name: str, arguments: dict | None = None):
+        args = arguments or {}
+        if name == "list_fixtures" and args.get("date") == today_str:
+            return {
+                "data": [upcoming_row, finished_row],
+                "source": "demo",
+                "coverage": {"status": "full"},
+                "ai_note": "混合赛程。",
+            }
+        return await orig_call(name, arguments)
+
+    mcp_client.call_tool = mock_mixed
+    try:
+        STUB.reset()
+        STUB.intent = f'{{"intent":"analyze","home":"曼城","away":"利物浦","date":"{today_str}","template":"prematch"}}'
+        sid2 = new_direct_session(client)
+        events2 = send(client, sid2, "帮我分析曼城 vs 利物浦")
+        kinds2 = types_of(events2)
+        check("1未开+1完场混合时自动选未开赛（不反问 match_candidates）",
+              "pack_loaded" in kinds2 and "match_candidates" not in kinds2
+              and ((first(events2, "pack_loaded") or {}).get("data") or {}).get("fixture_id") == "demo:1300000",
+              str(kinds2))
+    finally:
+        mcp_client.call_tool = orig_call
 
 
 def main() -> int:
@@ -1122,6 +1421,10 @@ def main() -> int:
         test_judgment_suggestion(client, sid_multi)
         test_freeze_with_origin(client, sid_multi)
         test_agent_branch(client, engine)
+        test_browse_today_candidates(client)
+        test_ipv6_fallback_and_web_search_400()
+        test_kimi_two_round_web_search()
+        test_upcoming_scan_and_smart_disambiguate(client)
     finally:
         server.should_exit = True
         time.sleep(0.2)

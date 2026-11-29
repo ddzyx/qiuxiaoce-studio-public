@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from ..contract import QxcError, QxcRoute, ok
-from ..services import llm_presets, mcp_client, settings_service
+from ..services import credit_log_service, llm_presets, mcp_client, settings_service
 from ..services.settings_service import (
     SETTLE_INTERVAL_MAX,
     WALLPAPER_EXTS,
@@ -149,6 +149,13 @@ def put_privacy(body: PrivacyBody, request: Request):
         result = settings_service.set_privacy(updates)
     except SettingsError as e:
         raise _settings_error(e) from e
+    if result.get("sync_enabled") and not before.get("sync_enabled"):
+        # 开启云同步后清理历史残留的「云同步开关未打开」跳过提示
+        from ..services import sync_scheduler
+
+        last_skip = (settings_service.get_workbench_settings().get(sync_scheduler.KEY_LAST_AUTO_SKIP) or "").strip()
+        if not last_skip or "云同步开关未打开" in last_skip:
+            settings_service.set_internal_settings({sync_scheduler.KEY_LAST_AUTO_SKIP: ""})
     engine_reset = False
     if before.get("telemetry_enabled") != result.get("telemetry_enabled"):
         engine = getattr(request.app.state, "engine", None)
@@ -241,6 +248,50 @@ async def ledger_by_session(days: int = Query(30, ge=1, le=365), limit: int = Qu
 
 
 # ---------------------------------------------------------------------------
+# 球小策 API 点数消耗日志（workbench.db wb_credit_logs）
+# ---------------------------------------------------------------------------
+
+@router.get("/credits/summary")
+def credits_summary(
+    days: int = Query(7, ge=1, le=365),
+    today_only: bool = Query(False),
+):
+    """球小策开放平台 API 点数消耗汇总（今日统计、周期汇总、按会话/来源与接口排行）。"""
+    data = credit_log_service.get_summary(days=days, today_only=today_only)
+    today_box = data.get("today") or {}
+    return ok(
+        data,
+        msg=(
+            f"今日消耗 {today_box.get('credits_charged', 0)} 点，"
+            f"缓存省 {today_box.get('credits_saved', 0)} 点（共 {today_box.get('total_calls', 0)} 次调用）"
+        ),
+    )
+
+
+@router.get("/credits/logs")
+def credits_logs(
+    days: int = Query(7, ge=1, le=365),
+    today_only: bool = Query(False),
+    session_id: Optional[int] = Query(None, ge=1),
+    caller: Optional[str] = Query(None, max_length=32),
+    paid_only: bool = Query(False),
+    limit: int = Query(100, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    """分页查询球小策开放平台 API 点数消耗逐次流水。"""
+    data = credit_log_service.list_logs(
+        days=days,
+        today_only=today_only,
+        session_id=session_id,
+        caller=caller,
+        paid_only=paid_only,
+        limit=limit,
+        offset=offset,
+    )
+    return ok(data, msg=f"共 {data['total']} 条 API 点数日志，当前返回 {len(data['list'])} 条")
+
+
+# ---------------------------------------------------------------------------
 # 工作台设置与壁纸
 # ---------------------------------------------------------------------------
 
@@ -257,12 +308,18 @@ def get_workbench():
 
 
 @router.put("/workbench")
-def put_workbench(body: WorkbenchBody):
+def put_workbench(body: WorkbenchBody, request: Request):
     """写工作台设置（仅白名单键，wallpaper_path 等内部键不可写）。"""
     try:
-        return settings_service.set_workbench_settings(body.settings)
+        updated = settings_service.set_workbench_settings(body.settings)
     except SettingsError as e:
         raise _settings_error(e) from e
+    if isinstance(body.settings, dict) and "default_model" in body.settings:
+        for attr in ("engine", "ops_engine", "dev_engine"):
+            eng = getattr(request.app.state, attr, None)
+            if eng is not None and hasattr(eng, "reset_instances"):
+                eng.reset_instances()
+    return updated
 
 
 @router.post("/wallpaper")
@@ -287,6 +344,16 @@ async def upload_wallpaper(file: UploadFile):
     except SettingsError as e:
         raise _settings_error(e) from e
     return ok(result, msg=f"壁纸已保存（{ext.lstrip('.')}，{round(len(content) / 1024, 1)}KB）")
+
+
+@router.get("/wallpaper/meta")
+def get_wallpaper_meta():
+    """查询当前是否已配置可用壁纸（始终 HTTP 200，避免前端探测触发 404）。"""
+    path = settings_service.wallpaper_file()
+    return {
+        "exists": path is not None,
+        "url": "/api/settings/wallpaper" if path is not None else None,
+    }
 
 
 @router.get("/wallpaper")
@@ -336,7 +403,7 @@ class LlmBody(BaseModel):
     """LLM 接入配置更新：api_key 留空表示不修改（前端不回显原文，避免误清空）。
 
     直连通路（报告直出）额外可编辑三项：
-    - web_search_enabled：是否给请求附加联网参数（默认关）；
+    - web_search_enabled：是否给请求附加联网参数（默认开）；
     - extra_body：附加参数，必须是 JSON 对象且不含协议基础键（见 SETTINGS_LLM_EXTRA_BODY_INVALID）；
     - max_tokens：单次生成输出上限（默认 16384）。
     extra_body 故意声明为 Any（而不是 dict）：类型不合规时由服务层给出稳定错误码
@@ -375,8 +442,11 @@ class DiscoverModelsBody(BaseModel):
 def discover_llm_models(body: Optional[DiscoverModelsBody] = None):
     """实时拉取并过滤排序指定厂商网关的最新可用对话/推演模型清单（含 24h 本机缓存与优雅降级）。"""
     req = body or DiscoverModelsBody()
+    base_url = (req.base_url or "").strip() or None
+    if not base_url and not (req.preset_id or "").strip():
+        base_url = (settings_service.get_llm_config().get("base_url") or "").strip() or None
     return llm_presets.discover_models(
-        req.base_url,
+        base_url,
         req.api_key,
         preset_id=req.preset_id,
         force_refresh=bool(req.force_refresh),
@@ -384,7 +454,7 @@ def discover_llm_models(body: Optional[DiscoverModelsBody] = None):
 
 
 @router.put("/llm")
-def put_llm(body: LlmBody):
+def put_llm(body: LlmBody, request: Request):
     """保存网关地址、密钥与直连通路参数（密钥写本机凭据文件；其余写 llm.json，即时生效）。"""
     try:
         result = settings_service.save_llm_config(
@@ -395,10 +465,14 @@ def put_llm(body: LlmBody):
         )
     except SettingsError as e:
         raise _settings_error(e) from e
+    for attr in ("engine", "ops_engine", "dev_engine"):
+        eng = getattr(request.app.state, attr, None)
+        if eng is not None and hasattr(eng, "reset_instances"):
+            eng.reset_instances()
     return ok(result, msg="模型接入配置已保存（新轮次即生效）",
               ai_note="密钥只写入本机凭据文件、不写入 JSON，也不会回传原文；data 里的 api_key_masked 是脱敏值。"
                       "web_search_enabled=true 时才会把 extra_body 深合并进请求体（不同网关的联网参数写法不同，"
-                      "按你的网关文档填写），max_tokens 是单次生成输出上限。")
+                      "按你的网关文档填写），max_tokens 是单次生成输出上限；空闲引擎实例已同步重置。")
 
 
 @router.post("/llm/test")

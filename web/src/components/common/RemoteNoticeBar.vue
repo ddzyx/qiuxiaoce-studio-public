@@ -71,8 +71,13 @@ const emit = defineEmits(['loaded'])
 
 const DISMISSED_BANNERS_KEY = 'qxc-remote-banners-dismissed'
 const SEEN_MODALS_KEY = 'qxc-remote-modals-seen'
+const FEATURE_LABELS = {
+  cloud_data: '云端数据源',
+  cloud_sync: '云端同步',
+  store: '能力商店',
+}
 
-const config = ref({ notices: [] })
+const config = ref({ notices: [], features: {} })
 const dismissedIds = ref(readIdSet(DISMISSED_BANNERS_KEY))
 const seenModalIds = ref(readIdSet(SEEN_MODALS_KEY))
 const manualModal = ref(null)
@@ -94,9 +99,28 @@ function saveIdSet(storageKey, ids) {
   }
 }
 
+const featureNotices = computed(() => {
+  const feats = config.value?.features
+  if (!feats || typeof feats !== 'object') return []
+  const out = []
+  for (const [key, label] of Object.entries(FEATURE_LABELS)) {
+    const row = feats[key]
+    if (!row || typeof row !== 'object' || row.enabled !== false) continue
+    const msg = String(row.message || '').trim() || `${label}正在维护中，纯本地推演与本地导入功能不受影响。`
+    out.push({
+      id: `feature-${key}`,
+      type: 'warning',
+      title: `${label}维护中`,
+      content: msg,
+      display: ['banner'],
+    })
+  }
+  return out
+})
+
 const bannerNotices = computed(() => {
   const list = Array.isArray(config.value?.notices) ? config.value.notices : []
-  return list.filter((n) => {
+  return [...featureNotices.value, ...list].filter((n) => {
     const displays = Array.isArray(n.display) ? n.display : ['bell']
     if (!displays.includes('banner')) return false
     if (n.type === 'critical') return true

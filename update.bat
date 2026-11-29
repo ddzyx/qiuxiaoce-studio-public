@@ -87,28 +87,48 @@ if not exist "%HELPER%" (
     goto :frontend
 )
 
-set "REQ_HASH="
-for /f "usebackq delims=" %%H in (`%PYEXE% "%HELPER%" req-hash --file "%REQ%"`) do set "REQ_HASH=%%H"
-if not defined REQ_HASH (
-    echo 提示：无法计算依赖指纹，跳过依赖重装。
+set "PLAN_MODE="
+set "REQ_FILE=%REQ%"
+set "REQ_KEY="
+set "FALLBACK_FILE="
+set "FALLBACK_KEY="
+set "UP_TO_DATE=0"
+for /f "usebackq tokens=1,* delims==" %%A in (`%PYEXE% "%HELPER%" req-plan --root "%ROOT%" --hash-file "%HASHFILE%"`) do (
+    if /i "%%A"=="MODE" set "PLAN_MODE=%%B"
+    if /i "%%A"=="REQ_FILE" set "REQ_FILE=%%B"
+    if /i "%%A"=="REQ_KEY" set "REQ_KEY=%%B"
+    if /i "%%A"=="FALLBACK_FILE" set "FALLBACK_FILE=%%B"
+    if /i "%%A"=="FALLBACK_KEY" set "FALLBACK_KEY=%%B"
+    if /i "%%A"=="UP_TO_DATE" set "UP_TO_DATE=%%B"
+)
+if not defined REQ_KEY (
+    echo 提示：无法计算统一依赖指纹，跳过依赖重装。
     goto :frontend
 )
 
-set "OLD_HASH="
-if exist "%HASHFILE%" set /p OLD_HASH=<"%HASHFILE%"
-if /i "%REQ_HASH%"=="%OLD_HASH%" (
+if "%UP_TO_DATE%"=="1" (
     echo 后端依赖无变化（指纹一致），跳过安装。
     goto :frontend
 )
 
-echo 依赖清单有变化，重装后端依赖（首次约需 2~5 分钟，dsh 引擎运行时约 90MB）...
-"%VENVPY%" -m pip install --disable-pip-version-check -r "%REQ%"
-if errorlevel 1 (
-    echo 官方源安装失败，改用国内镜像重试一次：%MIRROR%
-    "%VENVPY%" -m pip install --disable-pip-version-check -i "%MIRROR%" -r "%REQ%"
-    if errorlevel 1 goto :deps_fail
+if /i "%PLAN_MODE%"=="core" (
+    echo 轻量依赖清单有变化，重装纯 Python 轻量依赖（%REQ_FILE%）...
+) else (
+    echo 依赖清单有变化，重装后端依赖（首次约需 2~5 分钟，dsh 引擎运行时约 90MB）...
 )
-> "%HASHFILE%" echo %REQ_HASH%
+set "FINAL_KEY=%REQ_KEY%"
+call :install_deps "%REQ_FILE%"
+if errorlevel 1 (
+    if defined FALLBACK_FILE if exist "%FALLBACK_FILE%" (
+        echo 完整版 dsh 运行时安装失败，自动降级为纯 Python 轻量模式...
+        call :install_deps "%FALLBACK_FILE%"
+        if errorlevel 1 goto :deps_fail
+        set "FINAL_KEY=%FALLBACK_KEY%"
+    ) else (
+        goto :deps_fail
+    )
+)
+> "%HASHFILE%" echo !FINAL_KEY!
 echo 后端依赖已更新。
 
 :frontend
@@ -185,3 +205,13 @@ echo.
 echo 前端构建失败。可先删掉 web\node_modules\.vite 缓存后重试，或改用发行版 zip：%RELEASE_URL%
 pause
 endlocal & exit /b 1
+
+:install_deps
+set "TARGET_REQ=%~1"
+"%VENVPY%" -m pip install --disable-pip-version-check -r "%TARGET_REQ%"
+if errorlevel 1 (
+    echo 官方源安装失败，改用国内镜像重试一次：%MIRROR%
+    "%VENVPY%" -m pip install --disable-pip-version-check -i "%MIRROR%" -r "%TARGET_REQ%"
+    if errorlevel 1 exit /b 1
+)
+exit /b 0

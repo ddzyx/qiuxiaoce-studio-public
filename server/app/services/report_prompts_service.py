@@ -105,7 +105,18 @@ def _truthy(value: object, default: bool = False) -> bool:
     return default
 
 
-def _read_template(path: Path, source: str, plugin_id: str | None = None) -> dict | None:
+def _builtin_override_file(key: str) -> Path | None:
+    """容错查找内置报告模板的本地覆写文件（user-assets/overrides/report-prompts/<key>.md）。"""
+    try:
+        from . import asset_override_service
+
+        return asset_override_service.report_template_override_file(key)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _read_template(path: Path, source: str, plugin_id: str | None = None,
+                   *, customized: bool = False) -> dict | None:
     """读一个模板文件并规范化；文件读不了或格式不完整时返回 None（单份坏掉不拖垮列表）。"""
     try:
         text = path.read_text(encoding="utf-8")
@@ -128,6 +139,7 @@ def _read_template(path: Path, source: str, plugin_id: str | None = None) -> dic
         "plugin_id": plugin_id,
         "readonly": source != "user",
         "editable": source == "user",
+        "customized": customized,
         "body": body,
     }
 
@@ -158,10 +170,11 @@ def list_templates() -> dict:
             item = _read_template(path, "user")
             if item is not None:
                 candidates.append(item)
-    # 优先级 2：内置只读模板
+    # 优先级 2：内置模板（支持本地覆写）
     if builtin_dir().is_dir():
         for path in sorted(builtin_dir().glob("*.md")):
-            item = _read_template(path, "builtin")
+            ov = _builtin_override_file(path.stem)
+            item = _read_template(ov or path, "builtin", customized=ov is not None)
             if item is not None:
                 candidates.append(item)
     # 优先级 3：已启用插件模板
@@ -197,14 +210,16 @@ def list_templates() -> dict:
 
 
 def _find_in_dir(root: Path, key: str, source: str) -> dict | None:
-    """按文件名或 frontmatter name 在目录下查找模板。"""
+    """按文件名或 frontmatter name 在目录下查找模板（内置模板支持本地覆写）。"""
     if not root.is_dir():
         return None
     direct = root / f"{key}.md"
     if direct.is_file():
-        return _read_template(direct, source)
+        ov = _builtin_override_file(key) if source == "builtin" else None
+        return _read_template(ov or direct, source, customized=ov is not None)
     for path in sorted(root.glob("*.md")):
-        item = _read_template(path, source)
+        ov = _builtin_override_file(path.stem) if source == "builtin" else None
+        item = _read_template(ov or path, source, customized=ov is not None)
         if item is not None and item["key"] == key:
             return item
     return None

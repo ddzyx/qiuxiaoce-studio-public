@@ -60,17 +60,43 @@ def _defaults() -> dict[str, list[str]]:
 
 
 def is_https(url: str) -> bool:
-    """地址是否是可采纳的 https 绝对地址。"""
-    return isinstance(url, str) and url.strip().lower().startswith("https://")
+    """地址是否是可采纳的 https 绝对地址（必须含合法主机名，拒绝空白与凭据段）。"""
+    if not isinstance(url, str):
+        return False
+    raw = url.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False
+    try:
+        parts = urlsplit(raw)
+        _ = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme.lower() == "https"
+        and bool(parts.hostname)
+        and parts.username is None
+        and parts.password is None
+    )
 
 
 def _is_loopback_http(url: str) -> bool:
     """是否为回环地址上的明文 http（仅本机联调/测试可采纳，不出本机）。"""
+    if not isinstance(url, str):
+        return False
+    raw = url.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return False
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(raw)
+        _ = parts.port
     except ValueError:
         return False
-    return parts.scheme == "http" and (parts.hostname or "") in ("127.0.0.1", "localhost", "::1")
+    return (
+        parts.scheme.lower() == "http"
+        and (parts.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
+        and parts.username is None
+        and parts.password is None
+    )
 
 
 def is_acceptable(url: str) -> bool:

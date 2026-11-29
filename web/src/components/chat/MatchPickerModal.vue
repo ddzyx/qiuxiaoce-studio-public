@@ -42,7 +42,7 @@
           </button>
         </div>
 
-        <div class="team-search">
+        <div ref="teamSearchEl" class="team-search" @keydown.esc.stop="dismissTeamDropdown">
           <QxcIcon name="ui-search" :size="15" class="ts-icon" />
           <input
             v-model="teamKw"
@@ -53,7 +53,7 @@
             @keydown.enter.prevent="searchTeamsNow"
           />
           <ul v-if="teamResults.length" class="ts-opts">
-            <li v-for="t in teamResults" :key="t.team_id" @click="pickTeam(t)">
+            <li v-for="t in teamResults" :key="t.team_id" @mousedown.prevent="pickTeam(t)">
               <span>{{ t.name_zh || t.name }}</span>
               <em>{{ t.country || '国家暂无' }}</em>
             </li>
@@ -107,7 +107,7 @@
           v-if="needsManualQuery"
           type="button"
           class="qxc-btn qxc-btn-primary"
-          :disabled="busy"
+          :disabled="loading || busy"
           @click="loadFixtures(date)"
         >
           查询该日赛程
@@ -128,7 +128,7 @@
  * 2. 结果列表展示对阵 / 联赛 / 开球时间 / 状态 / 来源；
  * 3. 选中一场 → 调挂包接口 → 交给 store 继续原来的动作（发模板或重发用户消息）。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import QxcIcon from '../common/QxcIcon.vue'
 import { api } from '../../api/client'
 import { useAppStore } from '../../stores/app'
@@ -158,12 +158,15 @@ const needsManualQuery = ref(false)
 const errorDetail = ref(null)
 const pickErrorDetail = ref(null)
 
+const teamSearchEl = ref(null)
 const teamKw = ref('')
 const teamResults = ref([])
 const team = ref(null)
 const searching = ref(false)
 const teamErrorDetail = ref(null)
 let teamTimer = 0
+/** 球队搜索令牌：点选/清空/Esc/外部点击或连续回车时作废旧结果 */
+let teamSearchToken = 0
 /** 请求令牌：连点日期/换球队时只允许最后一次结果落地 */
 let reqToken = 0
 
@@ -258,12 +261,21 @@ async function loadFixtures(day) {
   }
 }
 
+/** 收起球队候选浮层并作废未落地的防抖与在途检索结果。 */
+function dismissTeamDropdown() {
+  clearTimeout(teamTimer)
+  teamSearchToken++
+  teamResults.value = []
+  searching.value = false
+}
+
 /** 球队搜索防抖 300ms（与数据视图口径一致）。 */
 function onTeamInput() {
   clearTimeout(teamTimer)
   teamErrorDetail.value = null
   const kw = teamKw.value.trim()
   if (!kw) {
+    teamSearchToken++
     teamResults.value = []
     searching.value = false
     return
@@ -273,30 +285,35 @@ function onTeamInput() {
 }
 
 async function searchTeamsNow() {
+  clearTimeout(teamTimer)
   const kw = teamKw.value.trim()
   if (!kw) {
+    teamSearchToken++
+    teamResults.value = []
     searching.value = false
     return
   }
+  const token = ++teamSearchToken
+  searching.value = true
   try {
     const list = await api.get('/api/data/teams/search', { query: { keyword: kw, limit: 10 } })
-    if (kw !== teamKw.value.trim()) return
+    if (token !== teamSearchToken || kw !== teamKw.value.trim()) return
     teamResults.value = (Array.isArray(list) ? list : []).filter((t) => t && t.team_id)
     teamErrorDetail.value = null
   } catch (e) {
-    if (kw !== teamKw.value.trim()) return
+    if (token !== teamSearchToken || kw !== teamKw.value.trim()) return
     teamResults.value = []
     teamErrorDetail.value = e?.type ? e : { msg: e?.msg || '球队检索失败', fix: '' }
   } finally {
-    if (kw === teamKw.value.trim()) searching.value = false
+    if (token === teamSearchToken) searching.value = false
   }
 }
 
-/** 选中一支球队：列出它的近期已完赛比赛（不依赖日期，便于跨赛季找场次）。 */
+/** 选中一支球队：先彻底收起搜索浮层，再加载近期比赛。 */
 async function pickTeam(t) {
+  dismissTeamDropdown()
   team.value = t
   teamKw.value = t.name_zh || t.name || ''
-  teamResults.value = []
   const token = ++reqToken
   loading.value = true
   errorDetail.value = null
@@ -316,9 +333,9 @@ async function pickTeam(t) {
 }
 
 function clearTeam() {
+  dismissTeamDropdown()
   team.value = null
   teamKw.value = ''
-  teamResults.value = []
 }
 
 /**
@@ -341,10 +358,27 @@ async function choose(f) {
 
 function close() {
   if (busy.value) return
+  dismissTeamDropdown()
   store.closePicker()
 }
 
-onMounted(initMeta)
+/** 点击球队检索容器外部时收起候选浮层。 */
+function onDocMouseDown(e) {
+  if (!teamResults.value.length && !searching.value) return
+  if (teamSearchEl.value && !teamSearchEl.value.contains(e.target)) {
+    dismissTeamDropdown()
+  }
+}
+
+onMounted(() => {
+  document.addEventListener('mousedown', onDocMouseDown)
+  initMeta()
+})
+
+onBeforeUnmount(() => {
+  clearTimeout(teamTimer)
+  document.removeEventListener('mousedown', onDocMouseDown)
+})
 </script>
 
 <style scoped>

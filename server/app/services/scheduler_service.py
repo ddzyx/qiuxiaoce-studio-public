@@ -66,6 +66,14 @@ JOB_SPECS: dict[str, dict[str, Any]] = {
         "zero_token": False,
         "daily_budget": DAILY_MISS_LLM_BUDGET,
     },
+    "cloud_prefetch": {
+        "title": "云端数据定时预拉取",
+        "description": "按订阅联赛与当日竞彩场次定时把赛程、积分榜、伤停与数据包预拉入本地标准库，支持赛前临场补拉与每日点数上限保护。",
+        "default_enabled": False,
+        "default_interval": 30,
+        "zero_token": True,
+        "metered_credits": True,
+    },
 }
 
 _task: asyncio.Task | None = None
@@ -189,6 +197,19 @@ def _describe_job(job_name: str, all_settings: dict[str, str] | None = None) -> 
         _, used = _miss_budget_state(settings)
         out["daily_budget"] = DAILY_MISS_LLM_BUDGET
         out["budget_used_today"] = used
+    if job_name == "cloud_prefetch":
+        from . import football_cache_service
+        import qxc_football_store
+
+        pre = qxc_football_store.load_policy()["prefetch"]
+        _, used_credits = football_cache_service.prefetch_credit_state(settings)
+        out["enabled"] = bool(pre.get("enabled")) and cfg["interval_minutes"] > 0
+        out["metered_credits"] = True
+        out["daily_credit_limit"] = int(pre.get("daily_credit_limit", 300) or 0)
+        out["credits_used_today"] = used_credits
+        out["daily_time"] = pre.get("daily_time") or "09:00"
+        out["prematch_refresh_enabled"] = bool(pre.get("prematch_refresh_enabled"))
+        out["prematch_lead_hours"] = int(pre.get("prematch_lead_hours", 2) or 2)
     return out
 
 
@@ -244,7 +265,13 @@ def list_jobs_and_logs(limit: int = 20) -> dict:
     return {"jobs": jobs, "logs": logs}
 
 
-def update_job(job_name: str, enabled: bool | None = None, interval_minutes: int | None = None) -> dict:
+def update_job(
+    job_name: str,
+    enabled: bool | None = None,
+    interval_minutes: int | None = None,
+    *,
+    _sync_policy: bool = True,
+) -> dict:
     """更新指定任务的启停或间隔分钟数。"""
     if job_name not in JOB_SPECS:
         raise SchedulerError(f"未知调度任务：{job_name}", kind="not_found")
@@ -263,6 +290,10 @@ def update_job(job_name: str, enabled: bool | None = None, interval_minutes: int
             new_interval = int(interval_minutes)
     payload = {"enabled": new_enabled, "interval_minutes": new_interval}
     settings_service.set_internal_settings({f"sched_cfg_{job_name}": json.dumps(payload, ensure_ascii=False)})
+    if job_name == "cloud_prefetch" and _sync_policy and enabled is not None:
+        import qxc_football_store
+
+        qxc_football_store.save_policy(prefetch={"enabled": new_enabled})
     return _describe_job(job_name)
 
 
@@ -304,7 +335,8 @@ async def settle_once(trigger: str = "manual", limit: int = SETTLE_LIMIT) -> dic
     """执行一次赛后自动结算并记录兼容旧字段与调度日志。"""
     t0 = time.monotonic()
     try:
-        raw = await mcp_client.call_tool("settle_judgments", {"limit": limit})
+        with mcp_client.call_context(caller="settle"):
+            raw = await mcp_client.call_tool("settle_judgments", {"limit": limit})
         result = mcp_client.unwrap(raw)
         error = ""
         summary_dict = result if isinstance(result, dict) else {"raw": result}
@@ -376,16 +408,33 @@ async def _exec_miss_reflection(trigger_source: str) -> tuple[bool, int, str, st
             f"| 方法：{j.get('method_name') or '未指定'} | 理由：{j.get('note') or '无'}"
         )
     prompt = (
-        "以下是近期已结算为未命中的赛事分析判断记录，请提炼 3 条具体、可执行的复盘校准建议"
-        "（禁止使用赌博/博彩术语，结论写为研判方法改进建议）：\n\n" + "\n".join(lines)
+        "以下是近期已结算为未命中的赛事分析判断记录，请严格基于给定事实进行错单复盘：\n\n"
+        + "\n".join(lines)
+        + "\n\n【复盘拆解与输出要求】\n"
+        "1. **三类方差逐条归因**（禁止事后诸葛亮或凭想象编造未记录的赛前信息）：\n"
+        "   - 类别 A · 正常运气方差（基础攻防或机会创造占优，但因临门一脚转化失常、门将爆发或偶发红牌/乌龙未能兑现）；\n"
+        "   - 类别 B · 逻辑指标盲区（赛前理由忽略了风格克制、防守隐患、低流动性噪音、市场专业分歧或裁判纪律高危特征）；\n"
+        "   - 类别 C · 战意/伤停情报滞后（赛前未能捕捉关键轮换留力、荣誉战意分化或临场突发核心缺阵）。\n"
+        "2. **提炼 3 条可执行且可检验的校准规则**：\n"
+        "   - 每条必须包含「问题模式 → 修正动作 → 适用场景」三要素，动作需具体可检查（如降档置信度、增补某类核验条件、触发观望熔断）；\n"
+        "   - 严格合规表达：统一使用「研判倾向」「指数」「让步」「水位」「机构态度」，"
+        "严禁出现任何涉彩违禁俗称或投注指令话术。"
     )
     llm = DirectLLM(llm_cfg)
     content = await llm.complete(
         [
-            {"role": "system", "content": "你是严谨的足球数据分析复盘顾问，只基于给定事实提炼校准建议。"},
+            {
+                "role": "system",
+                "content": (
+                    "你是球小策 Studio 的资深足球数据分析复盘顾问。"
+                    "只基于给定错单记录中的真实字段做归因，严禁事后诸葛亮或编造赛前事实；"
+                    "按「正常运气方差 vs 逻辑指标盲区 vs 战意/伤停情报滞后」拆解并提炼可检验的研判校准规则，"
+                    "严禁出现任何涉彩违禁俗称或投注指令。"
+                ),
+            },
             {"role": "user", "content": prompt},
         ],
-        max_tokens=600,
+        max_tokens=1000,
         web_search=False,
     )
     new_used = used + 1
@@ -435,6 +484,12 @@ async def run_job(job_name: str, trigger_source: str = "manual") -> dict:
             ok, affected, summary, error, result_data = await _exec_auto_backup(trigger_source)
         elif job_name == "miss_reflection":
             ok, affected, summary, error, result_data = await _exec_miss_reflection(trigger_source)
+        elif job_name == "cloud_prefetch":
+            from . import football_cache_service
+
+            ok, affected, summary, error, result_data = await football_cache_service.execute_cloud_prefetch(
+                trigger_source
+            )
     except Exception as exc:  # noqa: BLE001
         ok = False
         error = str(exc) or type(exc).__name__

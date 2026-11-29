@@ -1,8 +1,8 @@
 {
   "name": "qiuxiaoce-studio-web",
   "private": true,
-  "version": "1.0.0",
-  "description": "球小策 AI 工作台前端（Vue3+Vite+TDesign）",
+  "version": "1.0.1",
+  "description": "球小策 Studio 前端工作台（Vue3 + Vite + Pinia）",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,6 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "dompurify": "^3.5.0",
     "markdown-it": "^14.3.2",
     "pinia": "^3.0.3",
     "tdesign-icons-vue-next": "^0.3.6",

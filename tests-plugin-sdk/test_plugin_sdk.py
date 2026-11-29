@@ -311,15 +311,18 @@ def test_reject_missing_manifest() -> None:
 # ---------------------------------------------------------------------------
 @case
 def test_sdk_schemas_and_package() -> None:
-    """schema 与 python 助手包必须可用：数据源规范 8 必选/6 可选，助手函数产出契约结构。"""
+    """schema 与 python 助手包必须可用：数据源规范 8 必选/8 可选，助手函数产出契约结构。"""
     datasource_schema = json.loads((REPO_ROOT / "plugin-sdk" / "schemas" / "datasource.v1.json").read_text(encoding="utf-8"))
     assert datasource_schema["spec_version"] == "qxc.datasource.v1", "数据源规范版本号不对"
     assert len(datasource_schema["required_tools"]) == 8, "必选工具应为 8 个"
-    assert len(datasource_schema["optional_tools"]) == 6, "可选工具应为 6 个"
+    assert len(datasource_schema["optional_tools"]) == 8, "可选工具应为 8 个"
     for name in datasource_schema["required_tools"]:
-        assert name in datasource_schema["tools"], f"规范里缺少工具定义：{name}"
+        assert name in datasource_schema["tools"], f"规范里缺少必选工具定义：{name}"
         assert "params" in datasource_schema["tools"][name], f"工具 {name} 缺参数定义"
         assert "success" in datasource_schema["tools"][name], f"工具 {name} 缺返回定义"
+    for name in datasource_schema["optional_tools"]:
+        assert name in datasource_schema["tools"], f"规范里缺少可选工具定义：{name}"
+        assert "params" in datasource_schema["tools"][name], f"可选工具 {name} 缺参数定义"
     manifest_schema = REPO_ROOT / "plugin-sdk" / "schemas" / "qxc-plugin.v2.json"
     assert manifest_schema.is_file(), "缺少清单 schema plugin-sdk/schemas/qxc-plugin.v2.json"
     json.loads(manifest_schema.read_text(encoding="utf-8"))

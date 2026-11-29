@@ -14,19 +14,21 @@
 
 | 方法/路径 | 说明 |
 |---|---|
-| `POST /api/sessions` | 建会话（可带 title/model_main） |
-| `GET /api/sessions` / `GET /api/sessions/{id}` | 列表（支持 `?q=` 全文检索）/ 详情（含 `use_calibration`） |
+| `POST /api/sessions` | 建会话（可带 title/model_main/mode，默认 `mode=agent`） |
+| `GET /api/sessions` / `GET /api/sessions/{id}` | 列表 / 详情（含 `use_calibration`、`pinned`、`archived`、`running`、`run_started_at`），全文检索见 `GET /api/sessions/search?q=` |
+| `PATCH /api/sessions/{id}` | 局部更新会话元信息（重命名 `title` / 置顶 `pinned` / 归档 `archived`） |
 | `DELETE /api/sessions/{id}` | 删除（软删+消息级联清除） |
 | `GET/PUT /api/sessions/{id}/materials` | 读取或全量覆盖当前会话直挂材料清单 `{material_ids}` |
 | `PUT /api/sessions/{id}/calibration` | 开关个人复盘校准卡注入 `{use_calibration: bool}` |
 | `POST /api/sessions/{id}/messages` | **发消息并 SSE 流式返回**（可附 `template`/`fixture_id`/`material_ids`/`use_calibration`） |
+| `POST /api/sessions/{id}/inject` | **运行中途插话**（仅限 `agent` 模式运行中：不打断当前推理注入指令、落库并广播 `user_injected`；空闲返回 `409 SESSION_NO_ACTIVE_RUN`，`direct` 模式返回 `409 SESSION_INJECT_UNSUPPORTED`） |
 | `POST /api/sessions/{id}/stop` | 停止当前运行（202） |
 | `GET /api/sessions/{id}/messages` | 历史消息+事件快照（刷新恢复） |
-| `GET /api/sessions/{id}/stream?last_seq=N` | 断线重连：从 N 重放（`Last-Event-ID` 亦可） |
+| `GET /api/sessions/{id}/stream?last_seq=N` | 断线重连或切回后台运行会话：从 N 重放（`Last-Event-ID` 亦可） |
 
 **SSE 帧格式**：`data: {json}\n\n`，带 seq 的事件有 `id:` 行（EventSource 自动重连带位点）；空闲 0.5s 发 `: keepalive` 注释帧保活。
 
-**事件类型**：`text`（整段正文终帧）/ `text_delta`（增量正文，实时流不落库）/ `reasoning`（思考过程整块）/ `reasoning_delta` / `tool_call`（工具调用状态）/ `agent_spawn`（子 Agent 委派谱系，含 childId/label）/ `agent_message` / `plan` / `notification`（中性告知）/ `done`（含 usage；子任务未收尾会带告警）/ `error`。
+**事件类型**：`text`（整段正文终帧）/ `text_delta`（增量正文，实时流不落库）/ `reasoning`（思考过程整块）/ `reasoning_delta` / `user_injected`（运行中途插话落库通知）/ `tool_call`（工具调用状态）/ `agent_spawn`（子 Agent 委派谱系，含 childId/label）/ `agent_message` / `plan` / `notification`（中性告知）/ `done`（含 usage；子任务未收尾会带告警）/ `error`。
 
 **坑**：同一会话并发发送返回 **409 `SESSION_RUNNING`**；会话不存在 404 `NOT_FOUND`；SSE 流内 `error` 事件的 `data` 为 `{message, ai_note, error}`；引擎会话冲突时系统自动换新引擎会话并以 notification 告知（摘要续接）。
 
@@ -39,6 +41,8 @@
 | `GET /api/data/teams/search?keyword=` / `GET /api/data/teams/{id}` / `GET /api/data/teams/{id}/recent` | 球队检索/详情/近期 |
 | `GET /api/data/leagues/search?keyword=` | 联赛检索 |
 | `GET /api/data/h2h?team_id_a=&team_id_b=` | 交锋 |
+| `GET /api/data/cache/overview` / `PUT /api/data/cache/policy` / `POST /api/data/cache/clear` | 本地标准库（`data/football.db`）各表行数总览、分类型 TTL 缓存策略更新与按来源（`qxc`/`local`）清理 |
+| `GET/PUT /api/data/prefetch/config` / `POST /api/data/prefetch/run` | 订阅式云端数据定时预拉取配置（订阅联赛/竞彩/赛前补拉/每日点数上限与预估）与立即触发预拉取 |
 | `GET /api/local-import/summary` / `templates` / `templates/{table}.csv` / `templates/wide_reference.xlsx` | 本地导入统计与单表头模板 / 3 页参考工作簿下载 |
 | `POST /api/local-import/batches` / `{id}/infer-recipe` / `{id}/apply-recipe` / `{id}/commit` / `{id}/revert` | 3 层智能清洗批次上传、白名单配方推断、5 行对比预览、确定性入库与撤销 |
 | `GET /api/local-import/batches/{id}/quarantine.csv` / `GET|POST|DELETE /api/local-import/recipes` / `custom-fields` | 坏行隔离下载、配方复用与 L1 自定义字段口径 CRUD |
@@ -72,13 +76,14 @@
 
 | 组 | 代表端点 |
 |---|---|
-| `/api/settings` | `GET/PUT datasource`（**即时生效**，返回 `dynamic/qxc_cloud_ready`）、`GET/PUT workbench`、`GET/PUT llm`、`POST llm/test`、`GET/PUT privacy`、`GET/POST/DELETE wallpaper`、`GET memory`、`DELETE memory/{filename}` |
+| `/api/settings` | `GET/PUT datasource`（**即时生效**，返回 `dynamic/qxc_cloud_ready`）、`GET/PUT workbench`、`GET/PUT llm`、`POST llm/test`、`GET/PUT privacy`、`GET wallpaper/meta`、`GET/POST/DELETE wallpaper`、`GET memory`、`DELETE memory/{filename}` |
 | `/api/auth` | `GET status`、`POST login`（本机 loopback）、`POST logout` / `logout-others` |
 | `/api/creator` | `GET source`（数据密钥掩码/点数）、`POST refresh`（领取密钥，需登录） |
 | `/api/workshop` | `GET/POST/PUT/DELETE skills|agents`、`GET/POST/PUT/DELETE prompts`、`POST pack-plugin`、`GET pack-plugin/download/{filename}`、`POST submit-plugin` |
 | `/api/plugins` | 已装插件启停/设置/密钥/卸载/开发者挂载 + `/api/plugins/store/*`（`installed`/`browse`/`detail/{slug}`/`install`/`pack`/`submit`/`mine`/`reviews/{slug}`/`source`） |
 | `/api/sync` | 免登录 `.qxcbackup` 离线备份（`GET backup/export`、`POST backup/inspect`、`POST backup/restore`、`GET backup/local-list`）+ 云同步 v2（`status`/`snapshots`/`push`/`preview`/`pull`/`install-missing`） |
-| `/api/system` | 指标/指南/调度/自检：`GET metrics`、`GET docs`、`GET docs/{slug}`、`GET scheduler`、`PUT scheduler/{job_name}`、`POST scheduler/{job_name}/run`、`GET checks`、`GET notifications` |
+| `/api/system` | 指标/指南/5 任务调度/自检：`GET metrics`、`GET docs`、`GET docs/{slug}`、`GET scheduler`、`PUT scheduler/{job_name}`、`POST scheduler/{job_name}/run`、`GET checks`、`GET notifications`、`GET/POST legal-consent`、`GET privacy-status` |
+| `/api/ops` | 内置 AI 管家独立运维工作区（状态、自修对话 SSE、配置快照与回滚、三层排障知识库增删改查与热更新同步） |
 
 ## 6. 调用建议
 

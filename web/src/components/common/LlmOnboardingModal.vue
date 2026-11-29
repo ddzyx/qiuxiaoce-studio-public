@@ -46,20 +46,34 @@
             </div>
 
             <div class="preset-grid">
-              <button
+              <div
                 v-for="p in presets"
                 :key="p.id"
-                type="button"
+                role="button"
+                tabindex="0"
                 class="preset-card"
                 :class="{ active: selectedId === p.id }"
                 @click="selectPreset(p.id)"
+                @keydown.enter.prevent="selectPreset(p.id)"
+                @keydown.space.prevent="selectPreset(p.id)"
               >
                 <div class="pc-top">
                   <span class="pc-name">{{ p.name }}</span>
                   <span v-if="p.badge" class="qxc-pill" :class="badgeToneClass(p)">{{ p.badge }}</span>
                 </div>
                 <p class="pc-desc">{{ p.tagline }}</p>
-              </button>
+                <div v-if="p.web_search_badge || safeKeyUrl(p.key_url)" class="pc-foot">
+                  <span v-if="p.web_search_badge" class="pc-ws-pill" :class="p.web_search_support || 'manual'">{{ p.web_search_badge }}</span>
+                  <a
+                    v-if="safeKeyUrl(p.key_url)"
+                    class="pc-key-link"
+                    :href="safeKeyUrl(p.key_url)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    @click.stop
+                  >{{ p.id === 'ollama' ? '下载 Ollama ↗' : '官网领 Key ↗' }}</a>
+                </div>
+              </div>
             </div>
           </section>
 
@@ -69,9 +83,9 @@
               <span class="step-num">2</span>
               <h4>第 2 步 · 30 秒拿到密钥</h4>
               <a
-                v-if="selectedPreset.key_url"
+                v-if="selectedKeyUrl"
                 class="key-link-btn"
-                :href="selectedPreset.key_url"
+                :href="selectedKeyUrl"
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -135,7 +149,7 @@
                       <span>{{ discovering ? '同步中…' : '刷新最新模型' }}</span>
                     </button>
                     <div
-                      v-if="displayModels.length && selectedPreset.id !== 'custom'"
+                      v-if="displayModels.length"
                       class="qxc-seg-track ob-mode-seg"
                       role="tablist"
                       aria-label="模型选择方式"
@@ -146,7 +160,7 @@
                         :class="{ 'is-active': !manualModel }"
                         @click="manualModel = false"
                       >
-                        推荐列表
+                        {{ selectedPreset.id === 'custom' ? '模型列表' : '推荐列表' }}
                       </button>
                       <button
                         type="button"
@@ -160,7 +174,7 @@
                   </div>
                 </div>
                 <select
-                  v-if="!manualModel && displayModels.length && selectedPreset.id !== 'custom'"
+                  v-if="!manualModel && displayModels.length"
                   id="ob-model"
                   v-model="form.model"
                   class="qxc-select"
@@ -178,6 +192,17 @@
                 />
                 <p v-if="syncHint" class="f-hint green">{{ syncHint }}</p>
               </div>
+
+              <!-- 联网搜索与核实参数（赛前分析必备） -->
+              <WebSearchConfigBox
+                v-model:enabled="form.web_search_enabled"
+                v-model:extraBody="extraBodyText"
+                :preset="selectedPreset"
+                :model="form.model"
+                :templates="webSearchTemplates"
+                :disabled="submitting || app.readonly"
+                compact
+              />
             </div>
 
             <!-- 测试并启用结果 -->
@@ -238,17 +263,25 @@
 
 <script>
 import { api } from '../../api/client'
+import {
+  WEB_SEARCH_TEMPLATES,
+  formatExtraBody,
+  isKnownTemplateExtraBody,
+  parseExtraBody,
+  recommendWebSearchTemplate,
+} from '../../utils/llmExtra'
 
 /** 离线/异常兜底的大模型厂商预设列表（与 GET /api/settings/llm/presets 契约一致） */
 export const FALLBACK_LLM_PRESETS_RESPONSE = {
   default_preset_id: 'deepseek',
+  web_search_templates: WEB_SEARCH_TEMPLATES,
   presets: [
     {
       id: 'deepseek',
       name: 'DeepSeek 官方',
-      badge: '推荐默认',
+      badge: '按量付费',
       badge_tone: 'green',
-      tagline: '知名度高、分析强，充 10 元能分析几百场',
+      tagline: '仅支持按量付费（无 Coding 套餐），充 10 元能分析几百场，官方内置联网',
       base_url: 'https://api.deepseek.com/v1',
       default_model: 'deepseek-flash',
       models: [
@@ -259,36 +292,69 @@ export const FALLBACK_LLM_PRESETS_RESPONSE = {
       key_placeholder: 'sk-...',
       key_url: 'https://platform.deepseek.com/api_keys',
       key_steps: [
-        '点击右上角「去官网领 Key ↗」，使用微信或手机号注册登录 DeepSeek 开放平台',
+        '点击「去官网领 Key ↗」，使用微信或手机号注册登录 DeepSeek 开放平台',
         '进入左侧「API keys」，点「创建 API key」并立即复制保存生成的 sk-... 密钥',
-        '账户充值 10 元即可长期使用，粘贴密钥后会自动同步官网最新可用模型',
+        'DeepSeek 仅支持按量付费，账户充值 10 元即可长期使用，粘贴后自动同步最新模型',
       ],
-      default_web_search: false,
-      default_extra_body: {},
+      web_search_support: 'auto_param',
+      web_search_badge: '官方联网',
+      web_search_hint: '已预填 DeepSeek 官方内置搜索工具（deepseek_web_search），模型会按需联网检索实时信息，无需本地另装插件。',
+      default_web_search: true,
+      default_extra_body: { tools: [{ type: 'deepseek_web_search', name: 'deepseek_web_search' }] },
     },
     {
       id: 'zhipu',
-      name: '智谱开放平台（免费尝鲜）',
-      badge: '0 元体验',
+      name: '智谱 GLM（Coding 套餐）',
+      badge: '包月套餐',
       badge_tone: 'blue',
-      tagline: '注册即送免费模型额度，零成本先跑通流程',
-      base_url: 'https://open.bigmodel.cn/api/paas/v4',
-      default_model: 'glm-4.7-flash',
+      tagline: 'GLM Coding Plan 包月套餐（按量 API 较贵），也兼容免费尝鲜模型',
+      base_url: 'https://open.bigmodel.cn/api/coding/paas/v4',
+      default_model: 'glm-4.7',
       models: [
-        { id: 'glm-4.7-flash', label: 'GLM-4.7-Flash（官方免费体验）' },
-        { id: 'glm-5.3-flash', label: 'GLM-5.3-Flash（高速长上下文）' },
+        { id: 'glm-4.7', label: 'GLM-4.7（Coding 套餐主力模型）' },
         { id: 'glm-5', label: 'GLM-5（最新旗舰智能体）' },
-        { id: 'glm-4.7', label: 'GLM-4.7（主力通用模型）' },
+        { id: 'glm-5.3-flash', label: 'GLM-5.3-Flash（高速长上下文）' },
+        { id: 'glm-4.7-flash', label: 'GLM-4.7-Flash（免费尝鲜模型）' },
       ],
       requires_key: true,
       key_placeholder: '粘贴智谱密钥',
-      key_url: 'https://open.bigmodel.cn/usercenter/apikeys',
+      key_url: 'https://bigmodel.cn/glm-coding',
       key_steps: [
-        '点击「去官网领 Key ↗」前往智谱 AI 开放平台并登录账号',
-        '在控制台密钥管理页面点击创建密钥并复制',
-        '保持默认选中的 glm-4.7-flash 模型即可 0 元免费调用',
+        '点击「去官网领 Key ↗」前往智谱 GLM Coding Plan 套餐页并登录账号',
+        '开通套餐或领取体验后，在控制台 API Keys 创建并复制密钥',
+        '已默认配置 Coding Plan 专属网关（/api/coding/paas/v4），粘贴即可测试连接',
       ],
-      default_web_search: false,
+      web_search_support: 'auto_param',
+      web_search_badge: '官方联网',
+      web_search_hint: '已预填智谱官方 web_search 参数（search_pro）；模型可主动检索最新战报与伤停，注意搜索调用可能单独计费。',
+      default_web_search: true,
+      default_extra_body: { tools: [{ type: 'web_search', web_search: { enable: true, search_engine: 'search_pro', search_result: true } }] },
+    },
+    {
+      id: 'kimi',
+      name: 'Kimi（Coding 套餐）',
+      badge: '包月套餐',
+      badge_tone: 'blue',
+      tagline: 'Kimi Code 会员包月套餐（sk-kimi- 密钥），1M 长上下文与深度推理',
+      base_url: 'https://api.kimi.com/coding/v1',
+      default_model: 'kimi-for-coding',
+      models: [
+        { id: 'kimi-for-coding', label: 'Kimi-For-Coding（Coding 套餐主力）' },
+        { id: 'k3.1-pro', label: 'K3.1-Pro（多模态旗舰，视套餐开通）' },
+        { id: 'k3.1-pro-highspeed', label: 'K3.1-Pro-Highspeed（极速版）' },
+      ],
+      requires_key: true,
+      key_placeholder: 'sk-kimi-...',
+      key_url: 'https://www.kimi.com/code/console',
+      key_steps: [
+        '点击「去官网领 Key ↗」登录 Kimi Code 控制台（需开通会员或试用）',
+        '进入 API Key 管理页面新建并复制 sk-kimi- 开头的专属密钥',
+        '粘贴密钥后会自动同步套餐可用模型并测试连通',
+      ],
+      web_search_support: 'manual',
+      web_search_badge: '套餐接口',
+      web_search_hint: 'Kimi Code 套餐接口（https://api.kimi.com/coding/v1）在 /v1/chat/completions 不支持旧版 $web_search，附加参数默认留空 {}；若需模型自带实时联网搜索，建议切换 DeepSeek / 智谱 / 百炼。',
+      default_web_search: true,
       default_extra_body: {},
     },
     {
@@ -313,55 +379,66 @@ export const FALLBACK_LLM_PRESETS_RESPONSE = {
         '在「API 密钥」页面新建并复制 sk-... 密钥',
         '回到本页粘贴密钥，会自动同步官网最新模型清单',
       ],
+      web_search_support: 'none',
+      web_search_badge: '不支持联网',
+      web_search_hint: '硅基流动标准推理接口暂不提供官方联网搜索能力，无法核实临场伤停与最新新闻；正式赛前分析建议改用 DeepSeek、智谱、百炼或支持联网的网关。',
       default_web_search: false,
       default_extra_body: {},
     },
     {
       id: 'dashscope',
-      name: '通义千问（阿里云百炼）',
-      badge: '新客有额',
+      name: '通义千问（百炼 Coding 套餐）',
+      badge: '包月套餐',
       badge_tone: 'amber',
-      tagline: '阿里云官方兼容通道，国内直连低延迟，主力自动升级',
-      base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-      default_model: 'qwen-plus',
+      tagline: '阿里云百炼 Coding Plan 包月套餐（sk-sp- 专属 Key），集成通义/GLM/Kimi 等模型',
+      base_url: 'https://coding.dashscope.aliyuncs.com/v1',
+      default_model: 'qwen3.7-plus',
       models: [
-        { id: 'qwen-plus', label: 'Qwen-Plus（官方滚动主力，自动指向新版）' },
-        { id: 'qwen-max', label: 'Qwen-Max（官方滚动旗舰，复杂深度推演）' },
-        { id: 'qwen3.8-flash', label: 'Qwen3.8-Flash（极速低成本）' },
+        { id: 'qwen3.7-plus', label: 'Qwen3.7-Plus（Coding 套餐主力）' },
+        { id: 'qwen3.6-plus', label: 'Qwen3.6-Plus（通用均衡）' },
+        { id: 'qwen3-coder', label: 'Qwen3-Coder（推理编程）' },
+        { id: 'glm-5', label: 'GLM-5（百炼套餐兼容）' },
+        { id: 'kimi-k2.5', label: 'Kimi-K2.5（百炼套餐兼容）' },
       ],
       requires_key: true,
-      key_placeholder: 'sk-...',
-      key_url: 'https://bailian.console.aliyun.com/?apiKey=1#/api-key',
+      key_placeholder: 'sk-sp-...',
+      key_url: 'https://bailian.console.aliyun.com/',
       key_steps: [
-        '使用支付宝或阿里云账号登录阿里云百炼控制台',
-        '在密钥管理中创建并复制 sk-... 密钥',
-        '首次开通通常赠送免费体验额度，可直接用于测试',
+        '点击「去官网领 Key ↗」登录阿里云百炼控制台并开通 Coding Plan 包月套餐',
+        '创建 Coding Plan 专属 API Key（以 sk-sp- 开头，勿与按量 Key 混用）',
+        '粘贴 sk-sp- 密钥后即可直连百炼套餐通道',
       ],
-      default_web_search: false,
-      default_extra_body: {},
+      web_search_support: 'auto_param',
+      web_search_badge: '官方联网',
+      web_search_hint: '已预填阿里云百炼兼容模式联网开关（enable_search: true），可直接联网核实赛前新闻与阵容动态。',
+      default_web_search: true,
+      default_extra_body: { enable_search: true },
     },
     {
       id: 'volcengine',
-      name: '豆包（火山方舟）',
-      badge: '豆包生态',
+      name: '豆包（火山方舟 Coding 套餐）',
+      badge: '包月套餐',
       badge_tone: 'amber',
-      tagline: '字节跳动火山引擎，国内高并发稳定可用',
-      base_url: 'https://ark.cn-beijing.volces.com/api/v3',
-      default_model: 'doubao-seed-2.1-pro',
+      tagline: '火山方舟 Coding Plan 编程包月套餐，独立额度不与按量混扣',
+      base_url: 'https://ark.cn-beijing.volces.com/api/coding/v3',
+      default_model: 'ark-code-latest',
       models: [
-        { id: 'doubao-seed-2.1-pro', label: 'Doubao-Seed-2.1-Pro（最新旗舰，或填接入点）' },
+        { id: 'ark-code-latest', label: 'Ark-Code-Latest（方舟 Coding 套餐默认模型）' },
+        { id: 'doubao-seed-2.1-pro', label: 'Doubao-Seed-2.1-Pro（最新旗舰）' },
         { id: 'doubao-seed-2.1-turbo', label: 'Doubao-Seed-2.1-Turbo（高速均衡）' },
-        { id: 'doubao-seed-1.6', label: 'Doubao-Seed-1.6（自适应思考）' },
       ],
       requires_key: true,
-      key_placeholder: '粘贴方舟访问密钥',
-      key_url: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
+      key_placeholder: '粘贴方舟 Coding Plan 密钥',
+      key_url: 'https://console.volcengine.com/ark',
       key_steps: [
-        '登录火山引擎方舟控制台，在模型广场开通所需模型服务',
-        '进入密钥管理创建并复制访问密钥',
-        '如需使用自定义推理接入点，可切到「手动输入」填写接入点标识',
+        '点击「去官网领 Key ↗」登录火山引擎方舟控制台开通 Coding Plan 包月套餐',
+        '在「API Key 管理」创建套餐专用密钥（勿与按量通用端点 /api/v3 混扣）',
+        '如需使用按量 Bot 联网应用，可切回 /api/v3 并在模型标识填 bot-xxx',
       ],
-      default_web_search: false,
+      web_search_support: 'bot_required',
+      web_search_badge: '需建 Bot 应用',
+      web_search_hint: '火山方舟基础模型默认不自动联网：如需联网核实，请在方舟控制台创建开启「联网内容插件」的 Bot 应用，并将模型标识填为 bot-xxx（附加参数保持 {}）。',
+      default_web_search: true,
       default_extra_body: {},
     },
     {
@@ -385,6 +462,9 @@ export const FALLBACK_LLM_PRESETS_RESPONSE = {
         '在终端提前拉取模型，例如执行：ollama pull qwen3:8b',
         '无需真实密钥，系统会自动探测本机已拉取的最新模型',
       ],
+      web_search_support: 'none',
+      web_search_badge: '纯离线无联网',
+      web_search_hint: '本机 Ollama 为完全离线推理，无任何实时联网搜索能力；仅适合基于本地已挂载数据包做离线研究或隐私测试。',
       default_web_search: false,
       default_extra_body: {},
     },
@@ -402,10 +482,12 @@ export const FALLBACK_LLM_PRESETS_RESPONSE = {
       key_url: '',
       key_steps: [
         '确认你的网关提供方给出的完整接口地址（通常以 /v1 结尾）',
-        '准备好网关对应的访问密钥与可用模型标识',
-        '在下方手动填入网关地址、密钥和模型标识后点击测试',
+        '选好模型后系统会按所选模型自动匹配专属联网参数，绝不混用其他模型参数',
       ],
-      default_web_search: false,
+      web_search_support: 'manual',
+      web_search_badge: '需配联网参数',
+      web_search_hint: '自定义网关不同模型的联网写法各自不同（如 Gemini 用 google_search、DeepSeek 用 deepseek_web_search、通义用 enable_search）；切换模型后会自动匹配，若反代不支持或已服务端托管请留空 {}。',
+      default_web_search: true,
       default_extra_body: {},
     },
   ],
@@ -458,6 +540,9 @@ export async function fetchLlmPresets() {
       return {
         default_preset_id: data.default_preset_id || data.presets[0].id || 'deepseek',
         presets: data.presets,
+        web_search_templates: Array.isArray(data.web_search_templates) && data.web_search_templates.length
+          ? data.web_search_templates
+          : WEB_SEARCH_TEMPLATES,
       }
     }
   } catch {
@@ -465,6 +550,7 @@ export async function fetchLlmPresets() {
   }
   return {
     default_preset_id: FALLBACK_LLM_PRESETS_RESPONSE.default_preset_id,
+    web_search_templates: WEB_SEARCH_TEMPLATES,
     presets: FALLBACK_LLM_PRESETS_RESPONSE.presets.map((p) => ({
       ...p,
       models: Array.isArray(p.models) ? p.models.map((m) => ({ ...m })) : [],
@@ -476,11 +562,13 @@ export async function fetchLlmPresets() {
 </script>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import QxcIcon from './QxcIcon.vue'
 import { api } from '../../api/client'
+import { sanitizeHttpUrl } from '../../utils/safeUrl'
 import { useAppStore } from '../../stores/app'
 import ErrorNotice from './ErrorNotice.vue'
+import WebSearchConfigBox from './WebSearchConfigBox.vue'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -491,6 +579,7 @@ const emit = defineEmits(['close', 'configured', 'open-ai-helper'])
 const app = useAppStore()
 
 const presets = ref(FALLBACK_LLM_PRESETS_RESPONSE.presets)
+const webSearchTemplates = ref(WEB_SEARCH_TEMPLATES)
 const selectedId = ref(FALLBACK_LLM_PRESETS_RESPONSE.default_preset_id)
 const manualModel = ref(false)
 const submitting = ref(false)
@@ -499,21 +588,32 @@ const syncHint = ref('')
 const liveModels = ref([])
 const successMsg = ref('')
 const failState = ref(null)
+const extraBodyText = ref(formatExtraBody(FALLBACK_LLM_PRESETS_RESPONSE.presets[0]?.default_extra_body || {}))
 let discoverDebounce = 0
+let discoverSeq = 0
+let hydratingForm = false
 
 const form = ref({
   base_url: 'https://api.deepseek.com/v1',
   api_key: '',
   model: 'deepseek-flash',
-  web_search_enabled: false,
-  extra_body: {},
+  web_search_enabled: true,
+  extra_body: FALLBACK_LLM_PRESETS_RESPONSE.presets[0]?.default_extra_body || {},
 })
 
 const selectedPreset = computed(() => {
   return presets.value.find((p) => p.id === selectedId.value) || presets.value[0]
 })
 
+/** 校验预设领 Key 外链仅允许 http/https 协议 */
+const safeKeyUrl = (raw) => sanitizeHttpUrl(raw)
+const selectedKeyUrl = computed(() => sanitizeHttpUrl(selectedPreset.value?.key_url))
+
 const displayModels = computed(() => mergePresetAndLiveModels(selectedPreset.value, liveModels.value))
+
+function normalizeUrl(u) {
+  return String(u || '').trim().replace(/\/+$/, '').toLowerCase()
+}
 
 /** DeepSeek 推荐默认标签使用香槟金徽章，其余按语义映射 */
 function badgeToneClass(preset) {
@@ -526,12 +626,16 @@ function badgeToneClass(preset) {
   return ''
 }
 
+/** 探测网关最新可用模型清单，带请求序号防异步串台与防覆写用户自定义模型 */
 async function runDiscover({ force = false } = {}) {
   const p = selectedPreset.value
   const baseUrl = form.value.base_url.trim()
   const key = form.value.api_key.trim()
   if (!baseUrl) return
   if (p?.requires_key !== false && !key && !force) return
+  const reqSeq = ++discoverSeq
+  const reqPresetId = p?.id || ''
+  const reqBaseUrl = normalizeUrl(baseUrl)
   discovering.value = true
   try {
     const res = await discoverProviderModels({
@@ -540,12 +644,28 @@ async function runDiscover({ force = false } = {}) {
       preset_id: p?.id,
       force_refresh: force,
     })
+    if (reqSeq !== discoverSeq || selectedId.value !== reqPresetId || normalizeUrl(form.value.base_url) !== reqBaseUrl) {
+      return
+    }
     if (res?.ok && Array.isArray(res.models) && res.models.length > 0) {
       liveModels.value = res.models
-      if (p?.id !== 'custom') manualModel.value = false
-      const exists = res.models.some((m) => m.id === form.value.model)
-      if (!exists && res.recommended_model) {
+      const curModel = form.value.model.trim()
+      const merged = mergePresetAndLiveModels(p, res.models)
+      const inList = merged.some((m) => m.id === curModel)
+      if (!curModel && res.recommended_model) {
         form.value.model = res.recommended_model
+        manualModel.value = false
+      } else if (
+        reqPresetId !== 'custom' &&
+        res.recommended_model &&
+        p?.default_model &&
+        curModel === p.default_model &&
+        !inList
+      ) {
+        form.value.model = res.recommended_model
+        manualModel.value = false
+      } else {
+        manualModel.value = !merged.length || (Boolean(curModel) && !inList)
       }
       syncHint.value = res.source === 'cache'
         ? `已自动加载最近同步的 ${res.models.length} 个官方模型`
@@ -554,13 +674,20 @@ async function runDiscover({ force = false } = {}) {
       syncHint.value = `${res.reason}`
     }
   } finally {
-    discovering.value = false
+    if (reqSeq === discoverSeq) {
+      discovering.value = false
+    }
   }
 }
 
+/** 应用所选预设配置并取消尚未完成的模型探测 */
 function applyPreset(presetId) {
   const p = presets.value.find((item) => item.id === presetId) || presets.value[0]
   if (!p) return
+  hydratingForm = true
+  discoverSeq += 1
+  discovering.value = false
+  clearTimeout(discoverDebounce)
   selectedId.value = p.id
   liveModels.value = []
   const merged = mergePresetAndLiveModels(p)
@@ -569,6 +696,8 @@ function applyPreset(presetId) {
   form.value.model = (p.cached_models?.[0]?.id) || p.default_model || (merged[0]?.id || '')
   form.value.web_search_enabled = !!p.default_web_search
   form.value.extra_body = p.default_extra_body && typeof p.default_extra_body === 'object' ? { ...p.default_extra_body } : {}
+  extraBodyText.value = formatExtraBody(form.value.extra_body)
+  nextTick().then(() => { hydratingForm = false })
   if (p.requires_key === false) {
     form.value.api_key = p.id || 'ollama'
     syncHint.value = ''
@@ -595,6 +724,25 @@ watch(
       discoverDebounce = setTimeout(() => {
         runDiscover()
       }, 600)
+    }
+  },
+)
+
+watch(
+  () => form.value.model,
+  (newModel, oldModel) => {
+    if (hydratingForm) return
+    const next = String(newModel || '').trim()
+    if (!next || next === String(oldModel || '').trim()) return
+    if (!isKnownTemplateExtraBody(extraBodyText.value, webSearchTemplates.value)) return
+    const rec = recommendWebSearchTemplate({
+      presetId: selectedId.value,
+      model: next,
+      templates: webSearchTemplates.value,
+    })
+    if (rec?.template) {
+      form.value.extra_body = rec.template.extra_body || {}
+      extraBodyText.value = formatExtraBody(form.value.extra_body)
     }
   },
 )
@@ -638,6 +786,11 @@ async function testAndEnable() {
     failState.value = { message: '请选择或填写一个推演模型标识（Model ID）。' }
     return
   }
+  const parsedExtra = parseExtraBody(extraBodyText.value)
+  if (!parsedExtra.ok) {
+    failState.value = { message: parsedExtra.error }
+    return
+  }
 
   submitting.value = true
   try {
@@ -658,7 +811,7 @@ async function testAndEnable() {
       base_url: baseUrl,
       api_key: apiKey,
       web_search_enabled: !!form.value.web_search_enabled,
-      extra_body: form.value.extra_body || {},
+      extra_body: parsedExtra.value,
     })
 
     // 3. 保存默认模型
@@ -671,6 +824,7 @@ async function testAndEnable() {
     } catch {
       // 忽略
     }
+    window.dispatchEvent(new CustomEvent('qxc:llm-updated'))
     successMsg.value = `连接成功！已启用 ${preset.name}（${modelId}），正在进入工作台…`
     emit('configured', { presetId: preset.id, model: modelId })
   } catch (e) {
@@ -685,6 +839,7 @@ async function testAndEnable() {
 async function initPresets() {
   const res = await fetchLlmPresets()
   presets.value = res.presets
+  webSearchTemplates.value = res.web_search_templates || WEB_SEARCH_TEMPLATES
   const targetId = res.presets.some((p) => p.id === selectedId.value)
     ? selectedId.value
     : (res.default_preset_id || res.presets[0]?.id || 'deepseek')
@@ -906,6 +1061,7 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  cursor: pointer;
   transition: all var(--qxc-motion);
 }
 
@@ -939,6 +1095,70 @@ onBeforeUnmount(() => {
   font-size: 12px;
   color: var(--ink-2);
   line-height: 1.48;
+}
+
+.pc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.pc-key-link {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--pitch-700);
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(5, 150, 105, 0.22);
+  text-decoration: none;
+  transition: all var(--qxc-motion);
+}
+
+.pc-key-link:hover {
+  background: var(--pitch-600);
+  border-color: var(--pitch-600);
+  color: #ffffff;
+  text-decoration: none;
+}
+
+.pc-ws-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  color: var(--ink-2);
+}
+
+.pc-ws-pill.auto_param {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(5, 150, 105, 0.25);
+  color: var(--pitch-800);
+}
+
+.pc-ws-pill.bot_required,
+.pc-ws-pill.manual {
+  background: rgba(217, 119, 6, 0.1);
+  border-color: rgba(217, 119, 6, 0.28);
+  color: #92400e;
+}
+
+.pc-ws-pill.none {
+  background: rgba(225, 29, 72, 0.08);
+  border-color: rgba(225, 29, 72, 0.22);
+  color: var(--rose-600);
 }
 
 /* 领 Key 步骤 */

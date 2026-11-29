@@ -17,10 +17,11 @@ SEARCH_MAX_SESSIONS = 20
 SEARCH_MAX_HITS = 3
 SNIPPET_RADIUS = 42
 
-# 会话通路（wb_sessions.mode）：direct = 直连用户配置的模型出报告（默认）；
-# agent = dsh 引擎深度研究（多 Agent 编排，仅用户显式打开时使用）。
+# 会话通路（wb_sessions.mode）：agent = dsh 引擎深度推演（默认主通路，支持数据工具与联网检索）；
+# direct = 直连用户配置的模型快速问答 / 文本改写。
 MODE_DIRECT = "direct"
 MODE_AGENT = "agent"
+DEFAULT_MODE = MODE_AGENT
 MODES = (MODE_DIRECT, MODE_AGENT)
 
 
@@ -61,13 +62,17 @@ def coerce_epoch(value: object, default: int = 0) -> int:
 def _row_to_session(row) -> SessionOut:
     """wb_sessions 行转响应模型（dsh_session_id 为内部字段，不外泄）。"""
     keys = row.keys()
+    status = row["status"]
     return SessionOut(
         id=row["id"],
         title=row["title"],
         model_main=row["model_main"],
-        status=row["status"],
-        # mode 列由 0008 迁移补上；老库未迁移时按默认 direct 呈现，不让读取崩掉
-        mode=(row["mode"] if "mode" in keys else MODE_DIRECT) or MODE_DIRECT,
+        status=status,
+        # mode 列由 0008 迁移补上；老库未迁移或空值时按默认 agent 呈现
+        mode=(row["mode"] if "mode" in keys else DEFAULT_MODE) or DEFAULT_MODE,
+        pinned=bool(row["pinned"]) if "pinned" in keys else False,
+        pinned_at=int(row["pinned_at"] or 0) if "pinned_at" in keys else 0,
+        archived=(status == "archived"),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -94,24 +99,29 @@ class SessionService:
     """会话与消息的持久化操作集合（全部类方法，无实例状态）。"""
 
     @staticmethod
-    def create(title: str, model_main: str | None) -> SessionOut:
-        """创建会话：生成内部 dsh_session_id（引擎会话关联键）。"""
+    def create(title: str, model_main: str | None, mode: str = DEFAULT_MODE) -> SessionOut:
+        """创建会话：生成内部 dsh_session_id（引擎会话关联键），显式落盘通路 mode（默认 agent）。"""
+        eff_mode = (mode or DEFAULT_MODE).strip().lower()
+        if eff_mode not in MODES:
+            raise ValueError(f"未知会话通路：{mode}")
         ts = _now()
         with db() as conn:
             cur = conn.execute(
-                "INSERT INTO wb_sessions (title, dsh_session_id, model_main, status, created_at, updated_at)"
-                " VALUES (?, ?, ?, 'active', ?, ?)",
-                (title, f"wb-{uuid.uuid4().hex[:12]}", model_main, ts, ts),
+                "INSERT INTO wb_sessions (title, dsh_session_id, model_main, mode, status, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, 'active', ?, ?)",
+                (title, f"wb-{uuid.uuid4().hex[:12]}", model_main, eff_mode, ts, ts),
             )
             row = conn.execute("SELECT * FROM wb_sessions WHERE id = ?", (cur.lastrowid,)).fetchone()
             return _row_to_session(row)
 
     @staticmethod
     def list_all() -> list[SessionOut]:
-        """全部会话，按最近活跃倒序（前端按天分组）。"""
+        """全部未删除会话：活跃置顶在前、其余按最近活跃倒序、已归档排在末尾（前端分组展示）。"""
         with db() as conn:
             rows = conn.execute(
-                "SELECT * FROM wb_sessions WHERE status != 'deleted' ORDER BY updated_at DESC"
+                "SELECT * FROM wb_sessions WHERE status != 'deleted'"
+                " ORDER BY CASE WHEN status = 'archived' THEN 1 ELSE 0 END ASC,"
+                " pinned DESC, pinned_at DESC, updated_at DESC"
             ).fetchall()
             return [_row_to_session(r) for r in rows]
 
@@ -123,6 +133,54 @@ class SessionService:
                 "SELECT * FROM wb_sessions WHERE id = ? AND status != 'deleted'", (session_id,)
             ).fetchone()
             return _row_to_session(row) if row else None
+
+    @staticmethod
+    def update(
+        session_id: int,
+        *,
+        title: str | None = None,
+        pinned: bool | None = None,
+        archived: bool | None = None,
+    ) -> SessionOut | None:
+        """更新会话元信息（重命名 / 置顶 / 归档），不改写 updated_at 以免打乱原有按天分组。
+
+        业务约定：
+        - 归档（archived=True）自动取消置顶；
+        - 置顶（pinned=True）时若当前已归档则自动恢复为活跃（status='active'）；
+        - 会话不存在或已删除返回 None。
+        """
+        with db() as conn:
+            row = conn.execute(
+                "SELECT * FROM wb_sessions WHERE id = ? AND status != 'deleted'", (session_id,)
+            ).fetchone()
+            if not row:
+                return None
+
+            fields: list[str] = []
+            params: list[object] = []
+            if title is not None:
+                fields.append("title = ?")
+                params.append(title.strip()[:200])
+
+            if archived is True:
+                fields.extend(["status = 'archived'", "pinned = 0", "pinned_at = 0"])
+            elif archived is False:
+                fields.append("status = 'active'")
+
+            if pinned is not None and archived is not True:
+                if pinned:
+                    fields.extend(["pinned = 1", "pinned_at = ?"])
+                    params.append(_now())
+                    if row["status"] == "archived" and archived is None:
+                        fields.append("status = 'active'")
+                else:
+                    fields.extend(["pinned = 0", "pinned_at = 0"])
+
+            if fields:
+                params.append(session_id)
+                conn.execute(f"UPDATE wb_sessions SET {', '.join(fields)} WHERE id = ?", tuple(params))
+                row = conn.execute("SELECT * FROM wb_sessions WHERE id = ?", (session_id,)).fetchone()
+            return _row_to_session(row)
 
     @staticmethod
     def delete(session_id: int) -> bool:
@@ -160,17 +218,22 @@ class SessionService:
                 "INSERT INTO wb_messages (session_id, role, content, events_json, created_at) VALUES (?, ?, ?, ?, ?)",
                 (session_id, role, content, json.dumps(events or [], ensure_ascii=False), ts),
             )
-            conn.execute("UPDATE wb_sessions SET updated_at = ? WHERE id = ?", (ts, session_id))
+            conn.execute(
+                "UPDATE wb_sessions SET updated_at = ?,"
+                " status = CASE WHEN status = 'archived' THEN 'active' ELSE status END"
+                " WHERE id = ?",
+                (ts, session_id),
+            )
             row = conn.execute("SELECT * FROM wb_messages WHERE id = ?", (cur.lastrowid,)).fetchone()
             return _row_to_message(row)
 
     @staticmethod
     def maybe_auto_title(session_id: int, first_content: str) -> None:
-        """首轮消息自动命名：会话无标题时取用户输入前 24 字。"""
+        """首轮消息自动命名：会话无标题时压缩空白并取用户输入前 24 字。"""
         with db() as conn:
             row = conn.execute("SELECT title FROM wb_sessions WHERE id = ?", (session_id,)).fetchone()
             if row and not row["title"]:
-                title = first_content.strip().replace("\n", " ")[:24]
+                title = " ".join(first_content.split())[:24]
                 conn.execute("UPDATE wb_sessions SET title = ? WHERE id = ?", (title, session_id))
 
     @staticmethod
@@ -242,18 +305,18 @@ class SessionService:
         return "\n".join(picked)
 
     # ------------------------------------------------------------------
-    # 会话通路（direct 直连模型出报告 / agent dsh 引擎深度研究）
+    # 会话通路（agent dsh 引擎深度推演 / direct 直连模型快速问答）
     # ------------------------------------------------------------------
 
     @staticmethod
     def get_mode(session_id: int) -> str:
-        """读会话通路；会话不存在或库值为空/异常时按 direct（报告直出是默认主场景）。"""
+        """读会话通路；会话不存在或库值为空/异常时按 agent（深度推演是默认主通路）。"""
         with db() as conn:
             row = conn.execute(
                 "SELECT mode FROM wb_sessions WHERE id = ? AND status != 'deleted'", (session_id,)
             ).fetchone()
         value = (row["mode"] if row and "mode" in row.keys() else "") or ""
-        return value if value in MODES else MODE_DIRECT
+        return value if value in MODES else DEFAULT_MODE
 
     @staticmethod
     def set_mode(session_id: int, mode: str) -> str | None:
@@ -353,7 +416,12 @@ class SessionService:
                 (session_id, fixture_id, title, json.dumps(pack, ensure_ascii=False),
                  source, int(built_at), ts),
             )
-            conn.execute("UPDATE wb_sessions SET updated_at = ? WHERE id = ?", (ts, session_id))
+            conn.execute(
+                "UPDATE wb_sessions SET updated_at = ?,"
+                " status = CASE WHEN status = 'archived' THEN 'active' ELSE status END"
+                " WHERE id = ?",
+                (ts, session_id),
+            )
         return {"fixture_id": fixture_id, "title": title, "source": source,
                 "built_at": int(built_at), "created_at": ts}
 

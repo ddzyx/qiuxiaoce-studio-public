@@ -145,4 +145,12 @@ CODES = {
         503, "用量账本不可用",
         "账本数据库无法读取：{detail}。",
         "确认数据目录可读写后重启后端；研究功能不受影响。", True),
+    "CACHE_POLICY_INVALID": e(
+        422, "缓存策略参数不合法",
+        "更新本地标准库缓存频率或清理缓存时参数不合法：{detail}。",
+        "先调 GET /api/data/cache/overview 查看合法 data_type，并传入 0～525600 之间的整数分钟数后重试。"),
+    "PREFETCH_CONFIG_INVALID": e(
+        422, "订阅预拉取配置不合法",
+        "保存云端数据订阅式定时预拉取配置失败：{detail}。",
+        "检查 daily_time 是否为 HH:MM、prematch_lead_hours 在 1～12、daily_credit_limit 在 0～50000 之间后重发。"),
 }

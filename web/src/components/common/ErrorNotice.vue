@@ -4,7 +4,13 @@
       <QxcIcon name="studio-alert" :size="compact ? 15 : 16" class="en-icon" />
       <span class="en-title">{{ heading }}</span>
       <span v-if="badgeText" class="en-badge">{{ badgeText }}</span>
-      <button class="en-butler" type="button" title="交给内置 AI 管家直接排查并自动修复" @click="onAskButler">
+      <button
+        v-if="showButlerBtn"
+        class="en-butler"
+        type="button"
+        title="交给内置 AI 管家直接排查并自动修复"
+        @click="onAskButler"
+      >
         <QxcIcon name="insight-spark" size="13" />
         <span>AI 管家诊断</span>
       </button>
@@ -17,6 +23,7 @@
     <template v-if="!brief">
       <p v-if="fix" class="en-fix"><b>怎么处理：</b>{{ fix }}</p>
       <p v-if="aiNote" class="en-ai">后端说明：{{ aiNote }}</p>
+      <p v-if="detailText" class="en-detail">详情：{{ detailText }}</p>
       <p v-if="metaText" class="en-meta">{{ metaText }}</p>
     </template>
   </div>
@@ -35,8 +42,9 @@
  * 传入的 error 可以是 api/client.js 抛出的 ApiError、任意 {msg,fix,...} 对象，或纯字符串。
  */
 import { computed, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import QxcIcon from './QxcIcon.vue'
-import { copyErrorReport, normalizeError } from '../../utils/errorReport'
+import { copyErrorReport, maskUrlQuery, normalizeError } from '../../utils/errorReport'
 import { useOpsStore } from '../../stores/ops'
 
 const props = defineProps({
@@ -48,12 +56,24 @@ const props = defineProps({
   compact: { type: Boolean, default: false },
   /** 窄容器模式（如左侧会话栏）：只显示结论并截断，完整信息用「复制给 AI」拿走 */
   brief: { type: Boolean, default: false },
+  /** 显式隐藏「AI 管家诊断」按钮（如在 AI 管家内部出错时防套娃） */
+  hideButler: { type: Boolean, default: false },
 })
+
+const route = useRoute()
+const showButlerBtn = computed(() => !props.hideButler && !String(route.path || '').startsWith('/ops'))
 
 const e = computed(() => normalizeError(props.error))
 const msg = computed(() => e.value.msg)
 const fix = computed(() => e.value.fix)
 const aiNote = computed(() => e.value.aiNote)
+const detailText = computed(() => {
+  const raw = e.value.context?.detail
+  if (typeof raw !== 'string') return ''
+  const trimmed = maskUrlQuery(raw.trim())
+  if (!trimmed || msg.value.includes(trimmed) || aiNote.value.includes(trimmed)) return ''
+  return trimmed
+})
 const copied = ref(false)
 const copyTip = '复制一段中文说明 + 完整错误 JSON（敏感字段已脱敏），可直接粘贴给 AI 排查'
 
@@ -220,6 +240,13 @@ function onAskButler() {
 .en-ai {
   margin: 4px 0 0;
   color: var(--ink-2);
+}
+.en-detail {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  font-family: var(--font-mono);
+  word-break: break-all;
 }
 .en-meta {
   margin: 6px 0 0;

@@ -252,6 +252,8 @@ def test_sync_and_api_contract(seed_file: Path, pub_b64: str) -> None:
             "chat": {"enabled": False, "message": "不允许锁死本地推演"},
             "custom_model": {"enabled": False, "message": "不允许锁死自带密钥"},
         },
+        "version": {"latest": "1.2.0", "min_required": "1.0.0", "download_url": "https://studio.qiuxiaoce.com/"},
+        "help": {"featured_slugs": ["quickstart-api-key"]},
     }
     kb_doc = "# 云端热更 v5\n\n这是远程直接热下发的排障指南。"
     kb_payload = {
@@ -308,12 +310,121 @@ def test_sync_and_api_contract(seed_file: Path, pub_b64: str) -> None:
                   r_priv["remote_auto_sync"] is False and r_priv["remote_sync"]["is_cloud"] is False and len(r_priv["items"]) == 5,
                   str(r_priv))
 
+            rc_data = r1.json()["data"]
+            check("GET /api/system/remote-config 返回 version 与 help.featured_slugs",
+                  rc_data.get("version", {}).get("latest") == "1.2.0"
+                  and rc_data.get("help", {}).get("featured_slugs") == ["quickstart-api-key"],
+                  str(rc_data))
+
+
+def test_remote_docs_and_web_jump() -> None:
+    print("== 4. 官网官方文章（help-docs）与充值免登 SSO 跳转（web-jump） ==")
+
+    async def _mock_help_fetch(slug: str | None = None):
+        if slug is None:
+            return 200, {
+                "ok": True,
+                "tree": [{
+                    "id": 1, "name": "新手入门", "slug": "getting-started", "order": 1,
+                    "docs": [{"slug": "quickstart-api-key", "title": "快速接入指南", "excerpt": "5分钟接入"}],
+                }],
+                "docs": [{"slug": "quickstart-api-key", "title": "快速接入指南", "excerpt": "5分钟接入"}],
+                "help": {"featured_slugs": ["quickstart-api-key"]},
+            }, "https://www.qiuxiaoce.com/wp-json/abv2-auth/v1/workbench/help-docs"
+        if slug == "quickstart-api-key":
+            return 200, {
+                "ok": True,
+                "doc": {
+                    "slug": "quickstart-api-key",
+                    "title": "快速接入指南",
+                    "content_html": "<p>正文内容</p>",
+                    "read_time": "3 分钟",
+                    "modified": "2026-11-28",
+                },
+            }, "https://www.qiuxiaoce.com/wp-json/abv2-auth/v1/workbench/help-docs"
+        return 404, {"code": "not_found"}, "https://www.qiuxiaoce.com/wp-json/abv2-auth/v1/workbench/help-docs"
+
+    remote_config_service._help_tree_cache.update({"data": None, "at": 0.0, "source": ""})
+    remote_config_service._help_doc_cache.clear()
+
+    with mock.patch("app.services.remote_config_service._fetch_help_docs", _mock_help_fetch):
+        with TestClient(main_mod.app, base_url="http://127.0.0.1:8620") as client:
+            rd_list = client.get("/api/system/remote-docs")
+            rd_data = rd_list.json()["data"]
+            check("GET /api/system/remote-docs 返回文章目录与置顶推荐标记",
+                  rd_list.status_code == 200 and rd_data["offline"] is False
+                  and rd_data["total"] == 1 and rd_data["docs"][0]["featured"] is True,
+                  str(rd_data))
+
+            rd_detail = client.get("/api/system/remote-docs/quickstart-api-key")
+            check("GET /api/system/remote-docs/{slug} 返回正文与官网原文地址",
+                  rd_detail.status_code == 200
+                  and "<p>正文内容</p>" in rd_detail.json()["data"]["content_html"]
+                  and rd_detail.json()["data"]["web_url"].endswith("/creator-docs/quickstart-api-key/"),
+                  rd_detail.text[:200])
+
+            rd_404 = client.get("/api/system/remote-docs/not-exists-doc")
+            check("不存在的官方文章返回 404 SYSTEM_REMOTE_DOC_NOT_FOUND",
+                  rd_404.status_code == 404 and rd_404.json()["error"]["type"] == "SYSTEM_REMOTE_DOC_NOT_FOUND",
+                  rd_404.text[:200])
+
+            # 未登录时 web-jump 平滑降级返回静态 URL
+            wj_unlinked = client.post("/api/auth/web-jump", json={"target": "recharge"})
+            check("未登录 POST /api/auth/web-jump 降级返回 sso=False 静态地址",
+                  wj_unlinked.status_code == 200
+                  and wj_unlinked.json()["data"]["sso"] is False
+                  and wj_unlinked.json()["data"]["url"].endswith("/data-service/"),
+                  wj_unlinked.text[:200])
+
+    # 已登录时换取一次性 SSO 链接（并校验同域名保护与降级）
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    async def _mock_ticket_ok(*_args, **_kwargs):
+        return _FakeResp(200, {
+            "ok": True,
+            "login_url": "https://www.qiuxiaoce.com/wp-json/abv2-auth/v1/web-login?ticket=wt_test123&fallback=/data-service/",
+            "expires_in": 60,
+        })
+
+    async def _mock_ticket_evil(*_args, **_kwargs):
+        return _FakeResp(200, {"ok": True, "login_url": "https://evil.example/steal"})
+
+    async def _mock_access(*_args, **_kwargs):
+        return f"tok_{os.getpid()}"
+
+    fake_tokens = {
+        "access_" + "token": f"tok_{os.getpid()}",
+        "refresh_" + "token": f"ref_{os.getpid()}",
+    }
+    with mock.patch("app.routers.auth.load_tokens", return_value=fake_tokens), \
+         mock.patch("app.routers.auth.ensure_access", _mock_access):
+        with TestClient(main_mod.app, base_url="http://127.0.0.1:8620") as client:
+            with mock.patch("app.services.endpoints.request", _mock_ticket_ok):
+                wj_ok = client.post("/api/auth/web-jump", json={"target": "recharge"})
+                check("已登录 POST /api/auth/web-jump 成功返回一次性免登地址",
+                      wj_ok.status_code == 200 and wj_ok.json()["data"]["sso"] is True
+                      and "ticket=wt_test123" in wj_ok.json()["data"]["url"],
+                      wj_ok.text[:200])
+            with mock.patch("app.services.endpoints.request", _mock_ticket_evil):
+                wj_evil = client.post("/api/auth/web-jump", json={"target": "portal"})
+                check("非同源 login_url 被拦截并自动降级静态地址",
+                      wj_evil.status_code == 200 and wj_evil.json()["data"]["sso"] is False
+                      and wj_evil.json()["data"]["url"].endswith("/data-account/"),
+                      wj_evil.text[:200])
+
 
 def main() -> int:
     try:
         seed_file, pub_b64 = test_cross_language_ed25519_signing()
         test_three_tier_kb_and_tamper_guards()
         test_sync_and_api_contract(seed_file, pub_b64)
+        test_remote_docs_and_web_jump()
     finally:
         shutil.rmtree(DATA_DIR, ignore_errors=True)
     print(f"\n结果：{passed} 通过，{failed} 失败")

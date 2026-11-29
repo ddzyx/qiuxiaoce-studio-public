@@ -60,7 +60,24 @@ case "$HOST" in
 esac
 
 say() { printf '%s\n' "$*"; }
-die() { printf '错误：%s\n' "$*" >&2; exit 1; }
+show_rescue() {
+  [ -f "$ROOT/rescue.html" ] || return 0
+  say "提示：可直接在浏览器打开零依赖离线急救页（无需 Python/Node）：$ROOT/rescue.html"
+  say "      一键复制脱敏求救指令给 WorkBuddy / 豆包工作台 / 千问工作台 / Codex 协助排查。"
+  [ "${QXC_NO_BROWSER:-0}" = "1" ] && return 0
+  if grep -qi "microsoft" /proc/version 2>/dev/null && command -v cmd.exe >/dev/null 2>&1; then
+    local win_path=""
+    if command -v wslpath >/dev/null 2>&1; then
+      win_path="$(wslpath -w "$ROOT/rescue.html" 2>/dev/null || true)"
+    fi
+    [ -n "$win_path" ] && cmd.exe /c start "" "$win_path" >/dev/null 2>&1 || true
+  elif [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && command -v open >/dev/null 2>&1; then
+    open "$ROOT/rescue.html" >/dev/null 2>&1 || true
+  elif [ -n "${DISPLAY:-}" ] && command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$ROOT/rescue.html" >/dev/null 2>&1 || true
+  fi
+}
+die() { printf '错误：%s\n' "$*" >&2; show_rescue; exit 1; }
 
 [ -f "$HELPER" ] || die "缺少 scripts/launcher_check.py，安装包不完整，请重新下载。"
 
@@ -104,19 +121,16 @@ if ! find_python; then
     say "  Linux ：sudo apt install python3.13 python3.13-venv（Debian/Ubuntu）或 dnf install python3.12（RHEL/openEuler）"
     say "  国内镜像：https://mirrors.huaweicloud.com/python/"
   fi
+  show_rescue
   exit 1
 fi
 say "使用 Python：$(command -v "$PY")（$("$PY" -V 2>&1)）"
 
 # ---- 1.5 自动检测操作系统、架构、WSL/国产发行版与依赖兼容模式 -------------
+# ---- 1.5 自动检测操作系统与架构，并用统一 req-plan 决定依赖清单与指纹 ----
 run_helper env-detect --root "$ROOT" || true
-REC_REQ="$(run_helper env-detect --root "$ROOT" --json | "$PY" -c 'import json,sys; print(json.load(sys.stdin).get("recommended_req_file","server/requirements.txt"))' 2>/dev/null || printf 'server/requirements.txt')"
-if [ "$REC_REQ" = "server/requirements-core.txt" ] && [ -f "$REQ_CORE" ]; then
-  REQ="$REQ_CORE"
-  say "已自动切换纯 Python 轻量依赖清单（适配当前架构/系统，支持直出报告与数据复盘全部核心功能）。"
-fi
 
-# ---- 2. 虚拟环境与依赖（指纹变化才重装）------------------------------------
+# ---- 2. 虚拟环境与依赖（指纹变化才重装；四脚本统一 <文件名>:<sha256>）--------
 if [ ! -x "$VENV/bin/python" ]; then
   say "首次启动：创建虚拟环境 server/.venv …"
   "$PY" -m venv "$VENV" || die "创建虚拟环境失败。Debian/Ubuntu/统信/麒麟系可先安装 venv 模块：sudo apt install python3-venv"
@@ -133,21 +147,46 @@ install_deps() {
   "$VENV_PY" -m pip install --disable-pip-version-check -i "$MIRROR" -r "$req_file"
 }
 
-REQ_HASH="$(run_helper req-hash --file "$REQ")" || die "无法计算依赖指纹：$REQ"
-REQ_KEY="${REQ##*/}:${REQ_HASH}"
-if [ "$(cat "$HASH_FILE" 2>/dev/null || true)" != "$REQ_KEY" ]; then
-  if ! install_deps "$REQ"; then
-    if [ "$REQ" != "$REQ_CORE" ] && [ -f "$REQ_CORE" ]; then
+PLAN_MODE=""
+PLAN_REASON=""
+PLAN_REQ_FILE="$REQ"
+PLAN_REQ_KEY=""
+PLAN_FALLBACK_FILE=""
+PLAN_FALLBACK_KEY=""
+PLAN_UP_TO_DATE="0"
+while IFS='=' read -r k v; do
+  case "$k" in
+    MODE) PLAN_MODE="$v" ;;
+    REASON) PLAN_REASON="$v" ;;
+    REQ_FILE) PLAN_REQ_FILE="$v" ;;
+    REQ_KEY) PLAN_REQ_KEY="$v" ;;
+    FALLBACK_FILE) PLAN_FALLBACK_FILE="$v" ;;
+    FALLBACK_KEY) PLAN_FALLBACK_KEY="$v" ;;
+    UP_TO_DATE) PLAN_UP_TO_DATE="$v" ;;
+  esac
+done < <(run_helper req-plan --root "$ROOT" --hash-file "$HASH_FILE")
+[ -n "$PLAN_REQ_KEY" ] || die "无法计算统一依赖指纹（req-plan）：$REQ"
+
+if [ "$PLAN_MODE" = "core" ]; then
+  if [ "$PLAN_REASON" = "keep_downgraded_core" ]; then
+    say "检测到当前环境已启用纯 Python 轻量模式，沿用轻量依赖清单（如需强切完整版可设 QXC_FORCE_FULL_DEPS=1）。"
+  else
+    say "已自动切换纯 Python 轻量依赖清单（适配当前架构/系统，支持直出报告与数据复盘全部核心功能）。"
+  fi
+fi
+
+if [ "$PLAN_UP_TO_DATE" != "1" ]; then
+  FINAL_KEY="$PLAN_REQ_KEY"
+  if ! install_deps "$PLAN_REQ_FILE"; then
+    if [ -n "$PLAN_FALLBACK_FILE" ] && [ -f "$PLAN_FALLBACK_FILE" ]; then
       say "提示：完整版 dsh 二进制在当前系统安装失败，自动降级尝试纯 Python 轻量模式（直出报告/数据导入/复盘校准全部可用）…"
-      REQ="$REQ_CORE"
-      REQ_HASH="$(run_helper req-hash --file "$REQ")" || die "无法计算轻量依赖指纹：$REQ"
-      REQ_KEY="${REQ##*/}:${REQ_HASH}"
-      install_deps "$REQ" || die "后端依赖安装失败，请检查网络后重试（国内网络可先 export PIP_INDEX_URL=$MIRROR）。"
+      install_deps "$PLAN_FALLBACK_FILE" || die "后端依赖安装失败，请检查网络后重试（国内网络可先 export PIP_INDEX_URL=$MIRROR）。"
+      FINAL_KEY="$PLAN_FALLBACK_KEY"
     else
       die "后端依赖安装失败，请检查网络后重试（国内网络可先 export PIP_INDEX_URL=$MIRROR）。"
     fi
   fi
-  printf '%s\n' "$REQ_KEY" > "$HASH_FILE" || die "写入依赖指纹失败：$HASH_FILE"
+  printf '%s\n' "$FINAL_KEY" > "$HASH_FILE" || die "写入依赖指纹失败：$HASH_FILE"
   say "后端依赖就绪。"
 else
   say "后端依赖已是最新（指纹未变），跳过安装。"
@@ -184,6 +223,7 @@ case "$PROBE_RC" in
     say "端口 ${PORT} 已被其他程序占用，球小策 Studio 无法启动（健康检查不像本程序）。"
     say "查看占用者：ss -tlnp | grep ':${PORT}'（macOS：lsof -nP -iTCP:${PORT} -sTCP:LISTEN）"
     say "处理办法：停掉占用该端口的程序，或换端口启动，例如 QXC_PORT=8630 ./start.sh"
+    show_rescue
     exit 1
     ;;
   *)
@@ -222,5 +262,6 @@ ENTRY_RC="${PIPESTATUS[0]}"
 
 if [ "$ENTRY_RC" -ne 0 ]; then
   say "服务已退出（退出码 ${ENTRY_RC}）。排障线索见日志：$LOG_FILE"
+  show_rescue
 fi
 exit "$ENTRY_RC"

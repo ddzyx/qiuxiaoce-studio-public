@@ -53,9 +53,9 @@ NOTES = {
         "卸包不会删除已生成的报告正文；后续追问若需要该场数据，要重新挂包。"
     ),
     "set_session_mode": (
-        "切换会话通路，data 为 {session_id, mode}（direct 直连模型出报告 / agent 深度研究）。"
-        "direct 是默认值：按「模板 + 数据包 + 会话历史」一次直连生成，快且省；"
-        "agent 沿用 dsh 引擎（会起子进程、可多 Agent 编排），耗时与费用明显更高，只在用户明确要求深度研究时切。"
+        "切换会话通路，data 为 {session_id, mode}（agent 深度推演 / direct 直接问答）。"
+        "agent 是默认值：结合足球数据工具、可用联网搜索与多 Agent 协同推演，同样支持挂载数据包与报告模板；"
+        "direct 走直连单次流式生成，适合三四句话快速直答或纯文本改写，不启动引擎子进程。"
         "mode 取值不合法返回 SESSION_MODE_INVALID，会话不存在返回 NOT_FOUND。"
         "切换只影响之后发送的消息，不改动已落库的历史；不要用本接口代替停止运行（POST /api/sessions/{id}/stop）。"
     ),

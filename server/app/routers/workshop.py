@@ -5,12 +5,14 @@ Skill 与自定义 Agent 写入引擎真实扫描目录（engine-assets/skills�
 全部端点走统一外壳（QxcRoute）：端点只返回业务数据，失败一律 raise QxcError；
 服务层 WorkshopError 的 kind 在路由层映射成稳定错误码，不再一律 400。
 """
+from typing import Literal
+
 from fastapi import APIRouter
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ..contract import QxcError, QxcRoute, ok
-from ..services import workshop_service
+from ..services import asset_override_service, asset_routing_service, workshop_service
 from ..services.store_service import StoreError
 from ..services.workshop_service import WorkshopError
 from .plugins import store_failure as _store_fail
@@ -250,6 +252,97 @@ def download_packed_plugin(filename: str):
     except WorkshopError as e:
         raise _fail(e) from e
     return FileResponse(path, media_type="application/zip", filename=path.name)
+
+
+class AssetToggleBody(BaseModel):
+    """Skill / Agent 角色启停开关请求体。"""
+
+    kind: Literal["skill", "agent"] = Field(..., description="资产类型：skill 或 agent")
+    key: str = Field(..., min_length=1, max_length=128, description="资产标识")
+    enabled: bool = Field(..., description="是否启用")
+
+
+class SceneBindingItem(BaseModel):
+    """单个业务场景的默认绑定配置。"""
+
+    skill_key: str = Field("", max_length=64, description="默认 Skill key（留空表示自动匹配）")
+    agent_key: str = Field("", max_length=128, description="默认 Agent 角色 key（留空表示自动匹配）")
+
+
+class RoutingBindingsBody(BaseModel):
+    """批量保存或重置场景默认绑定请求体。"""
+
+    bindings: dict[str, SceneBindingItem] = Field(default_factory=dict, description="场景 ID -> 绑定配置")
+    reset: bool = Field(False, description="为 True 时恢复推荐默认绑定")
+
+
+@router.get("/routing")
+def get_routing():
+    """获取 Skill / Agent 启停列表及 6 个核心场景默认绑定。"""
+    return asset_routing_service.get_routing_state()
+
+
+@router.put("/routing/toggle")
+def toggle_asset(body: AssetToggleBody):
+    """启用或停用指定 Skill 或 Agent 角色，并同步引擎挂载。"""
+    try:
+        return asset_routing_service.set_asset_enabled(body.kind, body.key, body.enabled)
+    except WorkshopError as e:
+        raise _fail(e) from e
+
+
+@router.put("/routing/bindings")
+def update_routing_bindings(body: RoutingBindingsBody):
+    """保存或重置核心业务场景的默认 Skill / 专家角色绑定。"""
+    try:
+        raw = {k: v.model_dump() for k, v in (body.bindings or {}).items()}
+        return asset_routing_service.save_scene_bindings(raw, reset=body.reset)
+    except WorkshopError as e:
+        raise _fail(e) from e
+
+
+class AssetOverrideBody(BaseModel):
+    """内置资产本地覆写保存请求体（不改 engine-assets 原件，落盘至 user-assets/overrides）。"""
+
+    kind: Literal["skill", "agent", "rule", "report_template", "prompt"] = Field(
+        ..., description="资产类型：skill / agent / rule / report_template / prompt"
+    )
+    key: str = Field(..., min_length=1, max_length=128, description="资产唯一标识")
+    name: str = Field("", max_length=100, description="显示名称（skill/agent/rule/prompt 使用）")
+    title: str = Field("", max_length=100, description="报告模板名称（report_template 使用）")
+    description: str = Field("", max_length=500, description="描述/触发说明")
+    when_to_use: str = Field("", max_length=500, description="何时使用（skill 可选）")
+    needs_pack: bool = Field(True, description="是否需要挂载比赛数据包（report_template 使用）")
+    pack_kind: str = Field("prematch", max_length=32, description="视角分类（prematch/intel/postmatch/plain）")
+    body: str = Field("", description="Markdown 正文或提示词内容")
+    content: str = Field("", description="快捷 Prompt 正文（prompt 使用，兼容传 body）")
+
+
+@router.get("/overrides/detail")
+def get_asset_override_detail(kind: str, key: str):
+    """获取内置或自建资产的完整编辑详情（含是否已本地覆写 customized 标记）。"""
+    try:
+        return asset_override_service.get_asset_detail(kind, key)
+    except WorkshopError as e:
+        raise _fail(e) from e
+
+
+@router.put("/overrides")
+def save_asset_override(body: AssetOverrideBody):
+    """保存对内置资产的本地覆写（或兼容编辑自建资产），并即时同步生效。"""
+    try:
+        return asset_override_service.save_override(body.kind, body.key, body.model_dump())
+    except WorkshopError as e:
+        raise _fail(e) from e
+
+
+@router.delete("/overrides")
+def reset_asset_override(kind: str, key: str):
+    """移除指定内置资产的本地覆写，恢复为随版内置默认内容。"""
+    try:
+        return asset_override_service.reset_override(kind, key)
+    except WorkshopError as e:
+        raise _fail(e) from e
 
 
 @router.post("/submit-plugin")

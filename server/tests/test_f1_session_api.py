@@ -2,9 +2,8 @@
 
 前置：singleton.py 已在 8620 运行，且 server/.env 已配 CPA_API_KEY（服务端持有凭据）。
 
-模式口径（2026-10-28 报告直出改造后必须显式指定）：新会话默认 mode=direct（直连模型出报告），
-本套件验证的是**引擎通路**（tool_call / 引擎事件），所以建会话后先 PUT /api/sessions/{id}/mode
-切到 agent。直连通路的离线覆盖在 tests/test_direct_chat.py。
+模式口径：新会话默认 mode=agent（深度推演），可直接验证引擎通路（tool_call / 引擎事件），
+同时验证切换到 direct（直接问答）再切回 agent。直连通路的离线覆盖在 tests/test_direct_chat.py。
 
 用法：
     cd studio/server
@@ -43,10 +42,11 @@ def test_crud() -> int:
     check("成功说明非空", bool(body.get("ai_note")), r.text[:200])
     sid = body["data"]["id"]
     check("dsh_session_id 不外泄", "dsh_session_id" not in body["data"])
-    check("新会话默认 mode=direct", body["data"].get("mode") == "direct", str(body["data"].get("mode")))
-    # 本套件验证引擎通路，显式切到 agent（direct 默认值由 test_direct_chat 覆盖）
+    check("新会话默认 mode=agent", body["data"].get("mode") == "agent", str(body["data"].get("mode")))
+    r = httpx.put(f"{BASE}/api/sessions/{sid}/mode", json={"mode": "direct"}, timeout=10)
+    check("切到 direct 模式 200", r.status_code == 200 and r.json()["data"]["mode"] == "direct", r.text[:200])
     r = httpx.put(f"{BASE}/api/sessions/{sid}/mode", json={"mode": "agent"}, timeout=10)
-    check("切到 agent 模式 200", r.status_code == 200 and r.json()["data"]["mode"] == "agent", r.text[:200])
+    check("切回 agent 模式 200", r.status_code == 200 and r.json()["data"]["mode"] == "agent", r.text[:200])
 
     r = httpx.get(f"{BASE}/api/sessions", timeout=10)
     check("列表含新会话", any(s["id"] == sid for s in r.json()["data"]))

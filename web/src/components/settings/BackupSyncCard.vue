@@ -23,7 +23,8 @@
         </button>
       </div>
       <p class="card-sub">
-        导出或恢复本地研究数据（会话、成果、判断库、账本、Prompt、材料、校准卡、自建资产与插件清单）；
+        导出或恢复本地足球研究数据（推演会话、成果、判断库、账本、Prompt、材料、校准卡、用户资产、本地标准足球库与插件清单）；
+        <b>不含二开工作台会话（<code>data/dev-sessions/</code>）、AI 管家排障会话（<code>data/ops-sessions/</code>）及两者独立引擎运行记忆</b>（刻意保留在本机），
         <b>绝不打包或覆盖任何 API Key 与登录凭据</b>。恢复前会先在内存做 SHA256 与凭据特征校验，并在暂存区完成 SQLite 完整性检查后原子替换。
       </p>
 
@@ -99,19 +100,21 @@
       <!-- 本机滚动备份清单 -->
       <div class="sub-block">
         <h4>本机滚动备份文件（data/backups）</h4>
-        <table v-if="localBackups.length" class="qxc-table">
-          <thead>
-            <tr><th>文件名</th><th>大小</th><th>创建时间</th><th>摘要</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="b in localBackups" :key="b.filename">
-              <td><code>{{ b.filename }}</code></td>
-              <td class="num">{{ formatBytes(b.size) }}</td>
-              <td class="num">{{ fmtTs(b.created_at) }}</td>
-              <td>{{ formatCounts(b.counts) }}</td>
-            </tr>
-          </tbody>
-        </table>
+        <div v-if="localBackups.length" class="table-wrap">
+          <table class="qxc-table">
+            <thead>
+              <tr><th>文件名</th><th>大小</th><th>创建时间</th><th>摘要</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="b in localBackups" :key="b.filename">
+                <td><code>{{ b.filename }}</code></td>
+                <td class="num">{{ formatBytes(b.size) }}</td>
+                <td class="num">{{ fmtTs(b.created_at) }}</td>
+                <td>{{ formatCounts(b.counts) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
         <p v-else class="hint">暂无本机自动备份文件（可在「定时任务」标签页开启定期滚动备份）</p>
       </div>
     </section>

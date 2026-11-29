@@ -139,6 +139,9 @@ def apply_verified_remote_kb(bundle: dict[str, Any], source_url: str = "") -> di
     if not isinstance(bundle, dict):
         raise ValueError("知识库包载荷必须是 JSON 对象")
     kb_version = int(bundle.get("kb_version") or 0)
+    local_kb_version = int(remote_kb_meta().get("kb_version") or 0)
+    if local_kb_version > 0 and kb_version < local_kb_version:
+        raise ValueError(f"云端知识库版本回滚（本地 v{local_kb_version}，收到 v{kb_version}），已拒绝应用")
     files = bundle.get("files")
     if not isinstance(files, list):
         raise ValueError("知识库包缺少 files 数组")

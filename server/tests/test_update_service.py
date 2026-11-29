@@ -197,8 +197,10 @@ def main() -> int:
     check("默认 auth 地址取 config.AUTH_ISSUER", endpoints.get("auth") == AUTH_URL)
 
     async def fetch_new_endpoints(url: str) -> dict:
-        return sign(manifest(cloud=["https://cloud2.example/cloud/v1",
-                                    "https://cloud3.example/cloud/v1"]))
+        return sign(manifest(
+            issued_at="2026-12-21T00:00:00+08:00",
+            cloud=["https://cloud2.example/cloud/v1", "https://cloud3.example/cloud/v1"],
+        ))
 
     update_service.set_sources(["https://a.example/releases/manifest.json"])
     run_check(fetch_new_endpoints)

@@ -14,6 +14,7 @@ QXC_DATA_DIR / QXC_ASSETS_DIR 语义不变（唯一隔离入口）。
 PID 文件仍写 data/server.pid，`python singleton.py stop` 对本入口同样有效。
 """
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -122,6 +123,7 @@ def _start_embedded_mcp() -> threading.Thread | None:
     import traceback
 
     from app.config import STUDIO_ROOT
+    from app.services import mcp_client
 
     mcp_path = STUDIO_ROOT / "mcp-football" / "server.py"
     print(f"[entry] mcp embed: entry exists={mcp_path.is_file()} path={mcp_path}", file=sys.stderr, flush=True)
@@ -133,7 +135,10 @@ def _start_embedded_mcp() -> threading.Thread | None:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)  # 只注册工具与 FastMCP 实例；run 有 __main__ 守卫
         print("[entry] mcp embed: module loaded", file=sys.stderr, flush=True)
-        mcp_app = module.mcp.http_app(path="/mcp", transport="http")
+        tok = secrets.token_urlsafe(32)
+        module.set_internal_token(tok)
+        mcp_client.set_internal_token(tok)
+        mcp_app = module.wrap_http_app(module.mcp.http_app(path="/mcp", transport="http"))
         print("[entry] mcp embed: asgi app ready", file=sys.stderr, flush=True)
     except Exception:  # noqa: BLE001
         print("[entry] mcp embed: INIT FAILED\n" + traceback.format_exc(), file=sys.stderr, flush=True)

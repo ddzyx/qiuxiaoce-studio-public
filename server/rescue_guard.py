@@ -56,20 +56,40 @@ _SECRET_PATTERNS = (
 )
 
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"}
-SKIP_DIR_NAMES = {"__pycache__", ".pytest_cache", "node_modules", ".venv", ".git", "dist"}
+SKIP_DIR_NAMES = {"__pycache__", ".pytest_cache", "node_modules", ".venv", ".git", ".vite"}
 TRACKED_SUBDIRS = (
     "server/app",
     "web/src",
+    "web/dist",
+    "mcp-football",
+    "judgments",
+    "ledger",
+    "config",
     "engine-assets/support-kb",
     "engine-assets/patches",
     "engine-assets/rules",
+    "engine-assets/report-prompts",
+    "engine-assets/skills",
+    "scripts",
+    "plugin-sdk",
     "ai-docs",
 )
 TRACKED_FILES = (
     "server/entry.py",
     "server/singleton.py",
+    "server/rescue_guard.py",
     "server/requirements.txt",
+    "server/requirements-core.txt",
+    "qxc_credentials.py",
+    "qxc_credit_log.py",
+    "qxc_football_store.py",
     "AGENTS.md",
+    "VERSION",
+    "start.sh",
+    "start.bat",
+    "update.sh",
+    "update.bat",
+    "web/package.json",
 )
 
 
@@ -217,6 +237,30 @@ def _is_secret_rel(rel: str) -> bool:
     return (name.startswith(".env") and name != ".env.example") or ("credentials" in low and low.endswith(".env"))
 
 
+def _is_safe_snapshot_rel(rel: object) -> bool:
+    """校验快照相对路径：非绝对、不含 .. / 反斜杠 / 冒号 / 空字节且非敏感文件。"""
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
+        return False
+    if rel.startswith(("/", "\\")) or "\\" in rel or ":" in rel:
+        return False
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    return not _is_secret_rel(rel)
+
+
+def _has_symlink_in_chain(base: Path, rel_posix: str) -> bool:
+    """从 base 到 base/rel_posix 逐级检查是否存在任何符号链接。"""
+    if base.is_symlink():
+        return True
+    cur = base
+    for part in rel_posix.split("/"):
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
+
+
 def _rollback_snapshot(snapshot_id: str) -> dict[str, Any]:
     sid = str(snapshot_id or "").strip()
     if not sid or "/" in sid or "\\" in sid or ".." in sid:
@@ -228,17 +272,20 @@ def _rollback_snapshot(snapshot_id: str) -> dict[str, Any]:
     manifest = json.loads(mf.read_text(encoding="utf-8"))
     expected: dict[str, str] = manifest.get("hashes") or {}
     files_dir = snap_dir / "files"
+    files_root = files_dir.resolve()
     studio_root = STUDIO_ROOT.resolve()
 
     restored = 0
     for rel in expected:
-        if _is_secret_rel(rel):
+        if not _is_safe_snapshot_rel(rel):
+            continue
+        if _has_symlink_in_chain(files_dir, rel) or _has_symlink_in_chain(studio_root, rel):
             continue
         src = (files_dir / rel).resolve()
         dst = (studio_root / rel).resolve()
-        try:
-            dst.relative_to(studio_root)
-        except ValueError:
+        if src == files_root or not src.is_relative_to(files_root):
+            continue
+        if dst == studio_root or not dst.is_relative_to(studio_root):
             continue
         if src.is_file():
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -246,7 +293,10 @@ def _rollback_snapshot(snapshot_id: str) -> dict[str, Any]:
             restored += 1
 
     deleted = 0
-    for sub in TRACKED_SUBDIRS:
+    raw_subdirs = manifest.get("tracked_subdirs") or TRACKED_SUBDIRS
+    allowed_subdirs = set(TRACKED_SUBDIRS)
+    cleanup_subdirs = tuple(s for s in raw_subdirs if isinstance(s, str) and s in allowed_subdirs) or TRACKED_SUBDIRS
+    for sub in cleanup_subdirs:
         base = studio_root / sub
         if not base.is_dir():
             continue
@@ -496,22 +546,60 @@ async function req(path, opts) {
   return await res.json();
 }
 function fmtTs(ts){ if(!ts) return '-'; return new Date(ts*1000).toLocaleString('zh-CN'); }
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
 async function refreshStatus() {
   const data = await req('/api/status');
   const main = data.main || {};
   const llm = data.llm || {};
-  document.getElementById('openMainLink').href = 'http://127.0.0.1:' + (main.port || 8620);
-  document.getElementById('statusList').innerHTML = [
-    `<div class="stat-row"><span>主服务（端口 ${main.port||8620}）</span><span class="pill ${main.healthy?'ok':'err'}">${main.healthy?'正常运行':(main.listening?'启动异常':'未运行')}</span></div>`,
-    `<div class="stat-row"><span>大模型保活通路</span><span class="pill ${llm.configured?'ok':'err'}">${llm.configured?('已就绪 · '+(llm.model||'')):'未配置密钥'}</span></div>`,
-    `<div class="stat-row"><span>可用源码快照</span><b>${(data.snapshots||[]).length} 份</b></div>`
-  ].join('');
+  const mainPort = Number(main.port) || 8620;
+  document.getElementById('openMainLink').href = 'http://127.0.0.1:' + mainPort;
+
+  const statusList = document.getElementById('statusList');
+  statusList.replaceChildren();
+  const rowMain = el('div', 'stat-row');
+  rowMain.append(
+    el('span', '', `主服务（端口 ${mainPort}）`),
+    el('span', 'pill ' + (main.healthy ? 'ok' : 'err'), main.healthy ? '正常运行' : (main.listening ? '启动异常' : '未运行'))
+  );
+  const rowLlm = el('div', 'stat-row');
+  rowLlm.append(
+    el('span', '', '大模型保活通路'),
+    el('span', 'pill ' + (llm.configured ? 'ok' : 'err'), llm.configured ? ('已就绪 · ' + String(llm.model || '')) : '未配置密钥')
+  );
+  const snaps = Array.isArray(data.snapshots) ? data.snapshots : [];
+  const rowSnaps = el('div', 'stat-row');
+  rowSnaps.append(
+    el('span', '', '可用源码快照'),
+    el('b', '', `${snaps.length} 份`)
+  );
+  statusList.append(rowMain, rowLlm, rowSnaps);
+
   document.getElementById('logsBox').textContent = data.logs || '暂无日志';
-  const snaps = data.snapshots || [];
-  document.getElementById('snapList').innerHTML = snaps.length ? snaps.map(s =>
-    `<div class="snap-item"><div><b>${s.id}</b><div class="sub">${fmtTs(s.created_at)} · ${s.reason}</div></div>` +
-    `<button type="button" onclick="rollbackById('${s.id}')">回滚到此</button></div>`
-  ).join('') : '<div class="sub">暂无历史快照</div>';
+  const snapList = document.getElementById('snapList');
+  snapList.replaceChildren();
+  if (!snaps.length) {
+    snapList.append(el('div', 'sub', '暂无历史快照'));
+    return;
+  }
+  for (const s of snaps) {
+    const sid = String(s && s.id ? s.id : '');
+    const item = el('div', 'snap-item');
+    const info = el('div');
+    info.append(
+      el('b', '', sid),
+      el('div', 'sub', `${fmtTs(s && s.created_at)} · ${String(s && s.reason ? s.reason : '')}`)
+    );
+    const btn = el('button', '', '回滚到此');
+    btn.type = 'button';
+    btn.addEventListener('click', () => rollbackById(sid));
+    item.append(info, btn);
+    snapList.append(item);
+  }
 }
 async function rollbackById(id) {
   if(!confirm('确定把受控源码恢复到快照 ' + id + ' 吗？')) return;
@@ -556,23 +644,50 @@ refreshStatus();
 
 
 def _host_allowed(host_header: str) -> bool:
+    """严格解析 authority，拒绝缺失、含认证/路径/反斜杠或非法端口的歧义 Host 头。"""
     if not host_header or any(c.isspace() for c in host_header):
         return False
     try:
         parsed = urllib.parse.urlsplit(f"//{host_header}")
-        return bool(parsed.hostname and parsed.hostname.lower() in ALLOWED_HOSTS)
+        if (
+            not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or "\\" in host_header
+            or host_header.endswith(":")
+            or (parsed.port is not None and not 1 <= parsed.port <= 65535)
+        ):
+            return False
+        return parsed.hostname.lower() in ALLOWED_HOSTS
     except ValueError:
         return False
 
 
-def _origin_allowed(origin: str) -> bool:
-    if not origin:
-        return True
+def _origin_allowed(origin: str, expected_port: int | None = None) -> bool:
+    """严格校验写请求 Origin：必须存在、为 http 回环源且端口与当前救援台端口一致。"""
+    if not origin or any(c.isspace() for c in origin):
+        return False
     try:
         parsed = urllib.parse.urlsplit(origin)
-        return (parsed.hostname or "").lower() in ALLOWED_HOSTS
+        if parsed.scheme.lower() != "http":
+            return False
+        if (parsed.hostname or "").lower() not in ALLOWED_HOSTS:
+            return False
+        port = parsed.port if parsed.port is not None else 80
     except ValueError:
         return False
+    if expected_port is not None and int(port) != int(expected_port):
+        return False
+    return True
+
+
+def _is_json_content_type(header_val: str) -> bool:
+    """校验请求 Content-Type 主类型是否为 application/json。"""
+    media_type = (header_val or "").split(";", 1)[0].strip().lower()
+    return media_type == "application/json"
 
 
 class RescueHandler(BaseHTTPRequestHandler):
@@ -605,22 +720,35 @@ class RescueHandler(BaseHTTPRequestHandler):
         if not _host_allowed(self.headers.get("Host", "")):
             self._send_json(403, {"ok": False, "error": "拒绝非回环 Host 访问"})
             return False
-        if is_write and not _origin_allowed(self.headers.get("Origin", "")):
-            self._send_json(403, {"ok": False, "error": "拒绝跨站写请求"})
-            return False
+        if is_write:
+            expected_port = None
+            try:
+                expected_port = int(self.server.server_address[1])
+            except Exception:  # noqa: BLE001
+                expected_port = None
+            if not _origin_allowed(self.headers.get("Origin", ""), expected_port=expected_port):
+                self._send_json(403, {"ok": False, "error": "拒绝跨站、跨端口或缺少 Origin 的写请求"})
+                return False
+            if not _is_json_content_type(self.headers.get("Content-Type", "")):
+                self._send_json(415, {"ok": False, "error": "写请求必须使用 Content-Type: application/json"})
+                return False
         return True
 
     def _read_json(self) -> dict[str, Any]:
         try:
-            length = min(int(self.headers.get("Content-Length") or "0"), 1024 * 1024)
-        except ValueError:
-            length = 0
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError as exc:
+            raise ValueError("Content-Length 非法") from exc
+        if length < 0 or length > 1024 * 1024:
+            raise ValueError("请求体体积超出允许范围")
         raw = self.rfile.read(length) if length > 0 else b"{}"
         try:
-            obj = json.loads(raw.decode("utf-8", "replace") or "{}")
-            return obj if isinstance(obj, dict) else {}
-        except ValueError:
-            return {}
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("请求体不是合法 JSON") from exc
+        if not isinstance(obj, dict):
+            raise ValueError("请求体必须是 JSON 对象")
+        return obj
 
     def do_GET(self) -> None:  # noqa: N802
         if not self._check_security(is_write=False):
@@ -652,7 +780,11 @@ class RescueHandler(BaseHTTPRequestHandler):
         if not self._check_security(is_write=True):
             return
         path = urllib.parse.urlsplit(self.path).path
-        body = self._read_json()
+        try:
+            body = self._read_json()
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
         try:
             if path in ("/rescue/api/rollback", "/api/rescue/rollback"):
                 res = _rollback_snapshot(str(body.get("snapshot_id") or ""))

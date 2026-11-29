@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<!--
+  球小策 Studio 零依赖离线急救台（rescue.html）
+  所属模块：项目根目录独立离线急救入口
+  主要职责：
+  1. 不依赖 Python、Node 或主后端，支持本地双击（file://）或 HTTP 直接打开；
+  2. 本地前端脱敏终端与日志中的疑似密钥，生成结构化排障提示词供外部桌面 AI 协作；
+  3. 探测本机 8620 主服务与 8629 应急救援台在线状态（兼容 file:// 下 no-cors 连通性探测），全页纯 DOM 渲染无 innerHTML。
+-->
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>球小策 Studio · 零依赖离线急救台</title>
+  <style>
+    :root {
+      --bg: #f4f8f6;
+      --surface: #ffffff;
+      --surface-tint: #f8fbf9;
+      --ink-1: #0b1623;
+      --ink-2: #3b4b5c;
+      --ink-3: #6b7c8f;
+      --pitch-50: #ecfdf5;
+      --pitch-100: #d1fae5;
+      --pitch-600: #059669;
+      --pitch-700: #047857;
+      --gold-50: #fffbeb;
+      --gold-700: #b45309;
+      --rose-50: #fff1f2;
+      --rose-600: #e11d48;
+      --hairline: rgba(11, 22, 35, 0.09);
+      --hairline-strong: rgba(11, 22, 35, 0.16);
+      --shadow: 0 8px 28px rgba(11, 22, 35, 0.06);
+      --r-lg: 16px;
+      --r-md: 11px;
+      --r-pill: 999px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", Roboto, sans-serif;
+      color: var(--ink-1);
+      background:
+        radial-gradient(960px 420px at 10% -10%, rgba(16, 185, 129, 0.10), transparent 60%),
+        radial-gradient(880px 380px at 95% 0%, rgba(14, 165, 233, 0.08), transparent 55%),
+        var(--bg);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .wrap {
+      max-width: 1040px;
+      margin: 0 auto;
+      padding: 20px 18px 48px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--hairline);
+      border-radius: var(--r-lg);
+      box-shadow: var(--shadow);
+      padding: 20px 22px;
+    }
+
+    /* 顶栏状态卡 */
+    .hero {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      border-left: 4px solid var(--pitch-600);
+    }
+    .hero-main {
+      min-width: 0;
+      flex: 1 1 380px;
+    }
+    .badge-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 10px;
+      border-radius: var(--r-pill);
+      font-size: 12px;
+      font-weight: 700;
+      background: var(--pitch-50);
+      color: var(--pitch-700);
+      border: 1px solid rgba(5, 150, 105, 0.22);
+    }
+    .pill.warn {
+      background: var(--gold-50);
+      color: var(--gold-700);
+      border-color: rgba(180, 83, 9, 0.22);
+    }
+    .pill.err {
+      background: var(--rose-50);
+      color: var(--rose-600);
+      border-color: rgba(225, 29, 72, 0.22);
+    }
+    h1 {
+      margin: 0 0 4px;
+      font-size: 21px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+    }
+    .sub {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--ink-2);
+    }
+    .probe-box {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 6px;
+    }
+    .probe-note {
+      font-size: 12px;
+      color: var(--ink-3);
+      text-align: right;
+      max-width: 310px;
+    }
+
+    /* 分步标题 */
+    .step-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .step-num {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--pitch-600);
+      color: #fff;
+      font-size: 12.5px;
+      font-weight: 800;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .step-head h2 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 800;
+    }
+    .step-hint {
+      margin: 0 0 12px;
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+
+    /* 场景切换 */
+    .scene-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+    }
+    .scene-btn {
+      text-align: left;
+      padding: 12px 14px;
+      border-radius: var(--r-md);
+      border: 1px solid var(--hairline);
+      background: var(--surface-tint);
+      cursor: pointer;
+      transition: all 0.16s ease;
+      font-family: inherit;
+    }
+    .scene-btn:hover {
+      border-color: rgba(5, 150, 105, 0.45);
+      background: var(--pitch-50);
+    }
+    .scene-btn.active {
+      border-color: var(--pitch-600);
+      background: var(--pitch-50);
+      box-shadow: 0 0 0 2px rgba(5, 150, 105, 0.16);
+    }
+    .scene-title {
+      display: block;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink-1);
+      margin-bottom: 2px;
+    }
+    .scene-desc {
+      display: block;
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    /* 表单输入与脱敏提示 */
+    .row-2 {
+      display: grid;
+      grid-template-columns: 1fr 240px;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    label.fld {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink-2);
+    }
+    input.inp, select.inp, textarea.inp {
+      width: 100%;
+      border: 1px solid var(--hairline-strong);
+      border-radius: var(--r-md);
+      padding: 9px 12px;
+      font-size: 13px;
+      font-family: inherit;
+      color: var(--ink-1);
+      background: #fff;
+      outline: none;
+    }
+    input.inp:focus, select.inp:focus, textarea.inp:focus {
+      border-color: var(--pitch-600);
+      box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.12);
+    }
+    textarea.inp {
+      min-height: 112px;
+      resize: vertical;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+    .scrub-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--pitch-700);
+    }
+
+    /* 提示词预览与主按钮 */
+    .prompt-box {
+      background: #0f172a;
+      color: #e2e8f0;
+      border-radius: var(--r-md);
+      padding: 14px 16px;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 310px;
+      overflow-y: auto;
+      margin: 0;
+    }
+    .act-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 38px;
+      padding: 0 18px;
+      border-radius: var(--r-pill);
+      font-size: 13.5px;
+      font-weight: 700;
+      cursor: pointer;
+      border: 1px solid var(--hairline-strong);
+      background: var(--surface);
+      color: var(--ink-1);
+      font-family: inherit;
+      text-decoration: none;
+      transition: all 0.16s ease;
+    }
+    .btn:hover { background: var(--surface-tint); }
+    .btn-primary {
+      background: var(--pitch-600);
+      border-color: var(--pitch-600);
+      color: #fff;
+      box-shadow: 0 4px 14px rgba(5, 150, 105, 0.28);
+    }
+    .btn-primary:hover { background: var(--pitch-700); border-color: var(--pitch-700); }
+    .btn-sm { height: 32px; padding: 0 13px; font-size: 12.5px; }
+    .copy-msg {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--pitch-700);
+    }
+
+    /* 外部 AI 工具推荐清单 */
+    .ai-warn {
+      margin: 14px 0 10px;
+      padding: 10px 14px;
+      border-radius: var(--r-md);
+      background: var(--gold-50);
+      border: 1px solid rgba(180, 83, 9, 0.22);
+      border-left: 3.5px solid #d97706;
+      font-size: 13px;
+      color: #78350f;
+    }
+    .ai-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 10px;
+    }
+    .ai-card {
+      padding: 12px 13px;
+      border-radius: var(--r-md);
+      background: var(--surface-tint);
+      border: 1px solid var(--hairline);
+    }
+    .ai-card b {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 13.5px;
+      margin-bottom: 4px;
+    }
+    .ai-tag {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 7px;
+      border-radius: var(--r-pill);
+      background: var(--pitch-100);
+      color: var(--pitch-700);
+    }
+    .ai-card p {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+
+    /* 本机常用路径与端口直达 */
+    .ref-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 10px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .ref-list li {
+      padding: 10px 12px;
+      border-radius: var(--r-md);
+      background: var(--surface-tint);
+      border: 1px solid var(--hairline);
+      font-size: 12.5px;
+    }
+    .ref-list code {
+      display: inline-block;
+      margin-top: 3px;
+      padding: 1px 6px;
+      border-radius: 6px;
+      background: rgba(11, 22, 35, 0.06);
+      font-family: var(--mono);
+      font-size: 11.5px;
+      word-break: break-all;
+    }
+    .ref-list a {
+      color: var(--pitch-700);
+      font-weight: 700;
+      text-decoration: none;
+    }
+    .ref-list a:hover { text-decoration: underline; }
+
+    @media (max-width: 680px) {
+      .wrap { padding: 12px 12px 32px; }
+      .card { padding: 16px 14px; }
+      .row-2 { grid-template-columns: 1fr; }
+      .probe-box { align-items: flex-start; }
+      .probe-note { text-align: left; }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <!-- 顶部状态条 -->
+    <section class="card hero">
+      <div class="hero-main">
+        <div class="badge-row">
+          <span class="pill">零环境依赖 · 离线可用</span>
+          <span class="pill">双击直开 · 密钥自动脱敏</span>
+        </div>
+        <h1>球小策 Studio · 离线急救台</h1>
+        <p class="sub">哪怕 Python 报错、依赖崩溃、前端白屏或服务完全打不开，本页面依然立即可用——10 秒生成脱敏求救指令，粘贴交给外部桌面 AI 帮你查日志、修复并重启。</p>
+      </div>
+      <div class="probe-box">
+        <button id="probeBtn" class="btn btn-sm" type="button">探测本机服务状态</button>
+        <div id="probeStatus" class="probe-note">未探测（服务打不开属正常急救场景，可直接按下方第 1～3 步复制发给外部 AI）</div>
+      </div>
+    </section>
+
+    <!-- 第 1 步：选择场景 -->
+    <section class="card">
+      <div class="step-head">
+        <span class="step-num">1</span>
+        <h2>选择你遇到的问题场景</h2>
+      </div>
+      <p class="step-hint">选一个最接近的症状，下方会自动拼出针对性排查重点与保护红线：</p>
+      <div id="sceneGrid" class="scene-grid"></div>
+    </section>
+
+    <!-- 第 2 步：路径与报错（自动脱敏） -->
+    <section class="card">
+      <div class="step-head">
+        <span class="step-num">2</span>
+        <h2>核对项目位置并粘贴报错日志（可选）</h2>
+      </div>
+      <div class="row-2">
+        <label class="fld">
+          <span>本机球小策 Studio 文件夹路径（自动识别，也可手改）</span>
+          <input id="rootPath" class="inp" type="text" placeholder="例如 D:\qiuxiaoce-studio 或 ~/qiuxiaoce-studio" />
+        </label>
+        <label class="fld">
+          <span>操作系统</span>
+          <select id="osSelect" class="inp">
+            <option value="Windows">Windows</option>
+            <option value="WSL / Linux">WSL / Linux（含 UOS / 麒麟）</option>
+            <option value="macOS">macOS</option>
+          </select>
+        </label>
+      </div>
+      <label class="fld">
+        <span>粘贴黑框终端报错 / 网页提示 / data/logs/server-*.log 末尾内容</span>
+        <textarea id="rawError" class="inp" placeholder="把出错时的终端输出或页面报错粘贴到这里（系统会自动把所有密钥/Token 替换为 ***，可放心粘贴）"></textarea>
+      </label>
+      <div class="scrub-bar">
+        <span id="scrubInfo">隐私安全：页面纯本地运行，无任何联网发送；已自动脱敏 0 处疑似密钥。</span>
+        <button id="clearErrBtn" class="btn btn-sm" type="button">清空日志栏</button>
+      </div>
+    </section>
+
+    <!-- 第 3 步：一键复制并选择外部 AI 工具 -->
+    <section class="card">
+      <div class="step-head">
+        <span class="step-num">3</span>
+        <h2>一键复制救援指令，粘贴发给外部桌面 AI</h2>
+      </div>
+      <pre id="promptPreview" class="prompt-box"></pre>
+      <div class="act-bar">
+        <button id="copyBtn" class="btn btn-primary" type="button">一键复制救援指令</button>
+        <span id="copyMsg" class="copy-msg" role="status" aria-live="polite"></span>
+      </div>
+
+      <div class="ai-warn">
+        <strong>关键提醒：</strong>网页版纯聊天 AI 无法读写你电脑上的文件或运行命令；请打开下方任意一款支持本机项目协作的<strong>桌面/工作台 AI 客户端</strong>，新建对话后直接粘贴发送。
+      </div>
+      <div class="ai-grid">
+        <article class="ai-card">
+          <b>WorkBuddy <span class="ai-tag">推荐</span></b>
+          <p>腾讯桌面端 AI 工作台，直接读写项目目录、查看日志并执行修复重启。</p>
+        </article>
+        <article class="ai-card">
+          <b>豆包工作台（桌面版） <span class="ai-tag">本地协作</span></b>
+          <p>打开桌面客户端的工作区/代码模式，让它按路径排查并验证 8620 健康检查。</p>
+        </article>
+        <article class="ai-card">
+          <b>千问工作台 / Qoder <span class="ai-tag">本地协作</span></b>
+          <p>在通义千问工作台或 Qoder 中打开本项目目录，粘贴指令后按知识库自修。</p>
+        </article>
+        <article class="ai-card">
+          <b>Codex <span class="ai-tag">命令行/桌面</span></b>
+          <p>OpenAI Codex CLI 或桌面端，在项目根目录下粘贴指令直接诊断并回归测试。</p>
+        </article>
+        <article class="ai-card">
+          <b>Trae / Cursor / Claude Code <span class="ai-tag">通用桌面 AI</span></b>
+          <p>同样具备本机文件与终端权限，打开本项目根目录即可照指令自动完成排障。</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- 第 4 步：本机常用位置与服务入口 -->
+    <section class="card">
+      <div class="step-head">
+        <span class="step-num">4</span>
+        <h2>本机常用急救文件与入口速查</h2>
+      </div>
+      <ul class="ref-list">
+        <li>
+          <strong>工作台主界面（正常时访问）</strong><br/>
+          <a href="http://127.0.0.1:8620/" target="_blank" rel="noopener noreferrer">http://127.0.0.1:8620/</a>
+        </li>
+        <li>
+          <strong>零依赖应急救援后台（8629）</strong><br/>
+          <a href="http://127.0.0.1:8629/" target="_blank" rel="noopener noreferrer">http://127.0.0.1:8629/</a>（可一键回滚源码快照）
+        </li>
+        <li>
+          <strong>启动与服务日志目录</strong><br/>
+          <code>data/logs/server-YYYYMMDD.log</code>
+        </li>
+        <li>
+          <strong>AI 管家改前源码快照目录</strong><br/>
+          <code>data/ops-backups/</code>
+        </li>
+        <li>
+          <strong>升级指南与更新日志</strong><br/>
+          <code>UPGRADING.md</code> · <code>CHANGELOG.md</code>
+        </li>
+        <li>
+          <strong>内置官方排障知识库</strong><br/>
+          <code>engine-assets/support-kb/INDEX.md</code>
+        </li>
+      </ul>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const SCENES = [
+        {
+          id: 'startup',
+          title: '启动失败 / 闪退 / 端口起不来',
+          desc: '双击 start.bat 或 ./start.sh 报错退出、8620 无响应',
+          focus: [
+            '读取 data/logs/ 下最新的 server-*.log 与启动脚本输出，定位退出码与卡住环节；',
+            '检查 8620 / 8601 / 8629 端口占用与 Python 3.12/3.13 虚拟环境完整性；',
+            '如果是代码改坏导致 uvicorn 无法启动，先检查 data/ops-backups/ 是否有改前快照可回滚。',
+          ],
+        },
+        {
+          id: 'env',
+          title: 'Python / 虚拟环境 / 依赖安装失败',
+          desc: '缺 Python 3.12/3.13、venv 损坏或 pip 安装失败',
+          focus: [
+            '运行 launcher_check.py env-detect 检查系统架构、Python 候选与兼容模式；',
+            '优先使用 server/.venv 内 Python，必要时切清华 PyPI 镜像或 server/requirements-core.txt 轻量模式；',
+            '不要擅自修改全局系统 Python 环境，缺 Python 本体时给出清晰下载安装引导。',
+          ],
+        },
+        {
+          id: 'frontend',
+          title: '页面白屏 / 界面打不开 / 构建失败',
+          desc: '打开 8620 白屏、样式错乱或 npm run build 报错',
+          focus: [
+            '核对 web/dist/index.html 是否存在且与当前代码匹配；',
+            '若需重建前端：先清理 web/node_modules/.vite 缓存后在 web/ 目录执行 npm run build；',
+            '检查浏览器控制台是否有 404/JS 异常并确认单端口静态托管正常。',
+          ],
+        },
+        {
+          id: 'llm',
+          title: '大模型报错 / API Key 连不上',
+          desc: '报 400/401/403/404、超时或提示模型不支持',
+          focus: [
+            '读取 engine-assets/support-kb/01-模型配置与网关报错.md，先检查 data/config/llm.json 与 wb_settings.default_model；',
+            '调用 POST /api/settings/llm/discover-models 检查当前网关真实可用模型列表，确认 default_model 存在且拼写正确；',
+            '不得把真实 API Key 打印在日志、输出或任何代码文件中。',
+          ],
+        },
+        {
+          id: 'upgrade',
+          title: '版本升级或二次开发代码合并冲突',
+          desc: 'update 报本地改动拒绝、git pull 分叉或合并冲突',
+          focus: [
+            '严格按 UPGRADING.md 与 engine-assets/support-kb/05-版本升级与二开代码合并.md 操作；',
+            '严禁执行 git reset --hard 丢弃本地二次开发改动；先导出 .qxcbackup 备份并创建 backup-before-upgrade-* 保护分支；',
+            '执行 git fetch + git merge --no-ff 安全合并：安全与凭据底座以官方新版为准，定制功能迁入新骨架。',
+          ],
+        },
+        {
+          id: 'rollback',
+          title: '改坏代码需要快照回滚或数据恢复',
+          desc: '误改文件想恢复改前状态，或导入 .qxcbackup 备份',
+          focus: [
+            '检查 data/ops-backups/ 下的最新源码快照或通过 http://127.0.0.1:8629 执行快照回滚；',
+            '若需还原研究数据：确认用户本地 .qxcbackup 备份文件位置，走工作台「系统设置 → 备份与同步」预览差异后原子恢复；',
+            '恢复后验证 http://127.0.0.1:8620/api/health 返回 200 并保留全部 .env 凭据不被覆盖。',
+          ],
+        },
+      ];
+
+      // 优先匹配 Authorization: Bearer/Basic/Token <真实令牌>，避免把方案名误替换而漏掉真实令牌
+      const AUTH_SCHEME_RE = /(authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)([^\s"'`,;}\r\n]+)(["']?)/gi;
+      const KEY_VALUE_RE = /((?:api[_-]?key|apikey|token|secret|password|passwd|pwd|authorization|x-api-key|x-abv2-token|qxc_cloud_api_key|deepseek_api_key|cpa_api_key)["']?\s*[:=]\s*["']?)(?!(?:bearer|basic|token)\s+\*\*\*)([^\s"'`,;}\r\n]{4,})(["']?)/gi;
+      const TOKEN_PATTERNS = [
+        new RegExp('sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}', 'g'),
+        new RegExp('gh[pousr]_[A-Za-z0-9]{20,}', 'g'),
+        new RegExp('AIza[A-Za-z0-9_-]{30,}', 'g'),
+        new RegExp('eyJ[A-Za-z0-9_-]{12,}\\.[A-Za-z0-9_-]{12,}\\.[A-Za-z0-9_-]{12,}', 'g'),
+        new RegExp('-----BEG' + 'IN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----', 'g'),
+      ];
+
+      let activeSceneId = 'startup';
+      const sceneGrid = document.getElementById('sceneGrid');
+      const rootInput = document.getElementById('rootPath');
+      const osSelect = document.getElementById('osSelect');
+      const rawErrorEl = document.getElementById('rawError');
+      const scrubInfoEl = document.getElementById('scrubInfo');
+      const promptPreviewEl = document.getElementById('promptPreview');
+      const copyBtn = document.getElementById('copyBtn');
+      const copyMsgEl = document.getElementById('copyMsg');
+      const clearErrBtn = document.getElementById('clearErrBtn');
+      const probeBtn = document.getElementById('probeBtn');
+      const probeStatusEl = document.getElementById('probeStatus');
+
+      function detectEnv() {
+        const ua = (navigator.userAgent || '').toLowerCase();
+        if (ua.includes('mac')) osSelect.value = 'macOS';
+        else if (ua.includes('linux')) osSelect.value = 'WSL / Linux';
+        else osSelect.value = 'Windows';
+
+        const href = window.location.href || '';
+        if (href.startsWith('file://')) {
+          try {
+            let p = decodeURIComponent(href.replace(/^file:\/\//i, ''));
+            p = p.replace(/[?#].*$/, '').replace(/\/rescue\.html$/i, '');
+            if (/^\/[A-Za-z]:\//.test(p)) p = p.slice(1).replace(/\//g, '\\');
+            rootInput.value = p || '';
+          } catch (_) {
+            rootInput.value = '';
+          }
+        }
+      }
+
+      function scrubText(raw) {
+        let text = String(raw || '');
+        let hits = 0;
+        text = text.replace(AUTH_SCHEME_RE, (whole, p1, val, p3) => {
+          if (val === '***') return whole;
+          hits += 1;
+          return `${p1}***${p3}`;
+        });
+        TOKEN_PATTERNS.forEach((re) => {
+          text = text.replace(re, () => {
+            hits += 1;
+            return '***';
+          });
+        });
+        text = text.replace(KEY_VALUE_RE, (whole, p1, val, p3) => {
+          if (val === '***') return whole;
+          hits += 1;
+          return `${p1}***${p3}`;
+        });
+        return { text: text.trim(), hits };
+      }
+
+      /**
+       * 使用纯 DOM API 渲染故障场景选择卡片，禁止使用 innerHTML。
+       */
+      function renderScenes() {
+        while (sceneGrid.firstChild) {
+          sceneGrid.removeChild(sceneGrid.firstChild);
+        }
+        SCENES.forEach((s) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'scene-btn' + (s.id === activeSceneId ? ' active' : '');
+          btn.dataset.scene = s.id;
+          const titleEl = document.createElement('span');
+          titleEl.className = 'scene-title';
+          titleEl.textContent = s.title;
+          const descEl = document.createElement('span');
+          descEl.className = 'scene-desc';
+          descEl.textContent = s.desc;
+          btn.appendChild(titleEl);
+          btn.appendChild(descEl);
+          btn.addEventListener('click', () => {
+            activeSceneId = s.id;
+            renderScenes();
+            updatePrompt();
+          });
+          sceneGrid.appendChild(btn);
+        });
+      }
+
+      function updatePrompt() {
+        const scene = SCENES.find((s) => s.id === activeSceneId) || SCENES[0];
+        const rootText = (rootInput.value || '').trim() || '当前「球小策 Studio」项目根目录';
+        const osText = osSelect.value || 'Windows';
+        const scrubbed = scrubText(rawErrorEl.value);
+        scrubInfoEl.textContent = `隐私安全：页面纯本地运行，无任何联网发送；已自动脱敏 ${scrubbed.hits} 处疑似密钥。`;
+
+        const clippedLog = scrubbed.text.length > 1800
+          ? '...\n' + scrubbed.text.slice(-1800)
+          : scrubbed.text;
+
+        const lines = [
+          '请帮我排查并修复本机「球小策 Studio」的问题（主程序可能暂时无法启动，请按以下步骤谨慎操作）：',
+          '',
+          `【环境与症状】`,
+          `- 项目目录：${rootText}`,
+          `- 操作系统：${osText}`,
+          `- 问题场景：${scene.title}`,
+          '',
+          '【安全底线（必须严格遵守）】',
+          '1. 动手前先读根目录 AGENTS.md、UPGRADING.md 与 engine-assets/support-kb/INDEX.md（按症状读取对应 01~05 知识库）；',
+          '2. 严禁读取、打印或写入任何真实密钥（server/.env*、data/config/credentials.env）；',
+          '3. 严禁删除或覆盖 data/、judgments/*.db、ledger/*.db，严禁替我运行 git reset --hard 丢弃本地代码；',
+          '4. 修改代码前如有条件请说明影响面，修完后必须重新启动服务并实际验证可用。',
+          '',
+          '【本次重点排查步骤】',
+          ...scene.focus.map((item, idx) => `${idx + 1}. ${item}`),
+          '',
+          '【验证标准】',
+          '- 确认 http://127.0.0.1:8620/api/health 返回 HTTP 200；若前端改动则构建 web/ 并确认浏览器能正常打开。',
+        ];
+
+        if (clippedLog) {
+          lines.push('', '【我收集到的报错 / 日志片段（已脱敏）】', '```text', clippedLog, '```');
+        }
+
+        promptPreviewEl.textContent = lines.join('\n');
+      }
+
+      async function copyText(text) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(text);
+            return true;
+          }
+        } catch (_) {}
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.setAttribute('readonly', '');
+          ta.style.position = 'fixed';
+          ta.style.left = '-9999px';
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand('copy');
+          document.body.removeChild(ta);
+          return !!ok;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      copyBtn.addEventListener('click', async () => {
+        const ok = await copyText(promptPreviewEl.textContent || '');
+        if (ok) {
+          copyMsgEl.textContent = '已复制 ✓，直接粘贴发给下方外部桌面 AI 即可';
+          setTimeout(() => { copyMsgEl.textContent = ''; }, 3200);
+        } else {
+          copyMsgEl.textContent = '自动复制受限，请全选上方黑框内容手动 Ctrl+C 复制';
+        }
+      });
+
+      clearErrBtn.addEventListener('click', () => {
+        rawErrorEl.value = '';
+        updatePrompt();
+      });
+
+      /**
+       * 探测本机服务端点是否在线运行。
+       * 非 file: 协议且同源时优先读取 JSON 状态与版本号；
+       * file: 协议双击打开或跨域受限时，降级通过 no-cors 模式检测 TCP/HTTP 连通性（未启动抛异常返回 null，在线返回 opaque）。
+       * @param {string} url 待探测的本机 HTTP 地址
+       * @returns {Promise<{ok?: boolean, opaque?: boolean, version?: string, data?: object}|null>}
+       */
+      async function probeUrl(url) {
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 1800);
+        try {
+          let isSameOrigin = false;
+          if (window.location.protocol !== 'file:') {
+            try {
+              isSameOrigin = new URL(url, window.location.href).origin === window.location.origin;
+            } catch (_) {
+              isSameOrigin = false;
+            }
+          }
+          if (isSameOrigin) {
+            try {
+              const res = await fetch(url, { cache: 'no-store', signal: ctrl.signal });
+              if (!res.ok) return null;
+              const json = await res.json().catch(() => null);
+              return json && typeof json === 'object' ? { ok: true, ...json } : { ok: true };
+            } catch (_) {
+              if (ctrl.signal.aborted) return null;
+            }
+          }
+          const res = await fetch(url, { mode: 'no-cors', cache: 'no-store', signal: ctrl.signal });
+          if (res && (res.type === 'opaque' || res.ok)) {
+            return { ok: true, opaque: true };
+          }
+          return null;
+        } catch (_) {
+          return null;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      probeBtn.addEventListener('click', async () => {
+        probeBtn.disabled = true;
+        probeStatusEl.textContent = '正在探测 8620 主服务与 8629 应急救援台…';
+        const [mainRes, rescueRes] = await Promise.all([
+          probeUrl('http://127.0.0.1:8620/api/health'),
+          probeUrl('http://127.0.0.1:8629/rescue/api/status'),
+        ]);
+        probeBtn.disabled = false;
+        const mainVer = mainRes && !mainRes.opaque && (mainRes.data?.version || mainRes.version);
+        if (mainRes) {
+          probeStatusEl.textContent = mainVer
+            ? `主服务 8620 在线运行中（版本 ${mainVer}），可直接点击下方链接打开工作台。`
+            : '主服务 8620 在线运行中，可直接点击下方链接打开工作台。';
+        } else if (rescueRes) {
+          probeStatusEl.textContent = '主服务 8620 未响应；8629 应急救援台在线，可点击进入执行回滚诊断，或继续复制给外部 AI。';
+        } else {
+          probeStatusEl.textContent = '8620 与 8629 均未运行（属正常离线急救场景），按第 1～3 步复制发给外部 AI 即可。';
+        }
+      });
+
+      rootInput.addEventListener('input', updatePrompt);
+      osSelect.addEventListener('change', updatePrompt);
+      rawErrorEl.addEventListener('input', updatePrompt);
+
+      detectEnv();
+      renderScenes();
+      updatePrompt();
+    })();
+  </script>
+</body>
+</html>

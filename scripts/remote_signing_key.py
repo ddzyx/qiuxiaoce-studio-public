@@ -20,6 +20,8 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 def _pub_b64_from_seed_or_sk(raw: bytes) -> str:
     """从 32 字节种子或 64 字节 libsodium 私钥文本中导出 base64 编码的 32 字节 Ed25519 公钥。"""
@@ -46,12 +48,18 @@ def _pub_b64_from_seed_or_sk(raw: bytes) -> str:
 
 
 def cmd_generate(path_str: str, force: bool = False) -> int:
-    """生成 0600 权限的新 Ed25519 私钥种子文件并只输出公钥。"""
-    target = Path(path_str).expanduser()
+    """生成 0600 权限的新 Ed25519 私钥种子文件并只输出公钥（拒绝生成到仓库目录内）。"""
+    target = Path(path_str).expanduser().resolve()
+    if target.is_relative_to(ROOT):
+        print(
+            f"错误：拒绝把签名私钥生成到仓库目录内（{target}），请改用仓库外路径（如 ~/.qxc-keys/）",
+            file=sys.stderr,
+        )
+        return 2
     if target.exists() and not force:
         print(f"错误：私钥文件已存在（{target}），如需覆盖请显式传 --force", file=sys.stderr)
         return 2
-    target.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     seed = secrets.token_bytes(32)
     b64_seed = (base64.b64encode(seed).decode("ascii") + "\n").encode("ascii")
 

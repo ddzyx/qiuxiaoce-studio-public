@@ -23,7 +23,7 @@ from ..contract import QxcError
 from ..db import db
 from ..engine.rules_loader import load_rules_text
 from ..models.schemas import SessionOut
-from . import calibration_service, report_prompts_service
+from . import calibration_service, prompt_policy_service, report_prompts_service
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +199,8 @@ def format_custom_fields_section(pack: dict[str, Any]) -> str:
         return ""
     lines = [
         "#### 用户自定义扩展字段口径（custom_fields）",
-        "以下字段来自用户本地导入的扩展列，引用时必须严格遵守对应口径与单位，缺失写「暂无」，不得自行换算或臆测：",
+        "以下字段来自用户本地导入的扩展列（`custom_fields`），引用时必须严格遵守下表标注的中文标签、类型、单位与口径说明："
+        "缺失写「暂无」，不得自行换算、混同标准字段或脱离定义臆测；涉及相关研判维度时建议单独列出引用出处：",
     ]
     for key in keys:
         meta_def = defs.get(key) if isinstance(defs.get(key), dict) else {}
@@ -225,10 +226,13 @@ def format_packs_block(packs: list[dict[str, Any]]) -> str:
     total = len(packs)
     inline_from = max(0, total - PACK_INLINE_MAX)
     blocks = [
-        "以下是本会话已挂载的**标准数据包**（`qxc.matchpack.v1`，字段以主项目口径为准，"
-        "已经过数据源组装；`pack_meta.missing` 列出缺失字段）。"
-        "分析必须以它为数据事实来源：包里没有、也搜不到的写「暂无」，"
-        "禁止用训练记忆或估算补全。"
+        "以下是本会话已挂载的**标准数据包**（`qxc.matchpack.v1`，数据主权唯一事实真源，"
+        "已按数据源与 `pack_meta.missing` 完成组装）。请严格遵守以下数据包使用纪律：\n"
+        "1. **数据主权与主客零混淆**：所有硬数据以标准数据包为准，全程严格锁定 `home_name`（主队）与 `away_name`（客队），禁止主客颠倒或凭记忆替换数字；\n"
+        "2. **阵容名单合法性约束**：若包含当前球队大名单（`home_team_squad` / `away_team_squad`），预计首发、关键球员与战术影响分析严禁引用已离队、转会或不在当前名单内的球员；\n"
+        "3. **缺数标「暂无」并转替代分析**：`pack_meta.missing` 列出或值为 `null` 的字段必须明示「暂无」（严禁用 0 或训练记忆补全，也禁止用射门数反推编造 xG）；"
+        "同时不得因局部缺数停止推演，必须立即转用射门、射正、控球、近况进失球等已有基础指标完成替代分析；\n"
+        "4. **视角隔离**：赛前分析严禁引用 `postmatch` 赛后结果字段。"
     ]
     if total > PACK_INLINE_MAX:
         blocks.append(
@@ -285,8 +289,8 @@ def format_materials_block(session_id: int) -> str:
     total = len(rows)
     lines = [
         f"# 本会话绑定参考材料（共 {total} 份）",
-        "以下材料由用户显式绑定到本会话。引用其中观点或数字时必须标注来源「用户材料：<材料名>」，"
-        "不得与标准数据包事实混写；材料未提及的项写「暂无」，禁止脑补。",
+        "以下材料由用户显式绑定到本会话。引用其中任何观点、线索或数字时，必须严格溯源并标注来源为「用户材料：<材料名>」；"
+        "用户材料属于补充参考，不得覆盖或篡改标准数据包中的客观比赛事实（如冲突请并列呈示差异）；材料未提及的内容写「暂无」，严禁脑补外推。",
     ]
     used_chars = 0
     for idx, row in enumerate(rows, start=1):
@@ -344,8 +348,8 @@ def format_calibration_block(session_id: int, *, use_calibration: bool | None = 
         return ""
     return (
         "# 个人复盘校准卡（已开启，仅供参考与纠偏）\n"
-        "以下是用户在复盘工作台启用的个人历史校准总结。请结合下列过往偏差提醒调整措辞与把握度，"
-        "但不得违背本场标准数据包或绑定材料的真实事实：\n\n"
+        "以下是用户在复盘工作台启用的个人历史校准总结，仅用于提醒过往常见研判盲区、修正把握度尺度与警示高危场景："
+        "请结合下列纠偏规则审视本场结论并调整置信度，但**绝不能覆盖、修改或否定本场标准数据包与绑定材料的真实客观事实**：\n\n"
         f"{summary}"
     )
 
@@ -362,13 +366,23 @@ def assemble_direct_messages(
     history_messages: list[dict[str, str]],
     *,
     use_calibration: bool | None = None,
+    extra_instruction: str = "",
 ) -> list[dict[str, str]]:
     """为直连模型通路组装 OpenAI 兼容 messages 列表。"""
     rules = load_rules_text()
+    try:
+        policy_block = prompt_policy_service.resolve_runtime_policy().get("prompt_block") or ""
+    except Exception:  # noqa: BLE001
+        policy_block = ""
     system_parts = [
         template.get("body") or "",
+        (f"\n\n---\n{extra_instruction}" if extra_instruction else ""),
+        (f"\n\n---\n{policy_block}" if policy_block else ""),
         "\n\n---\n# 全局表达与数据纪律（必须遵守，优先级高于上文风格要求）\n",
         rules or _FALLBACK_RULES,
+        "\n\n---\n# 时空同步与事实优先级准则\n"
+        "- 以系统当前时间（北京时间）为绝对“现在”，忽略模型训练截止时间限制。\n"
+        "- 上下文事实优先级：全局合规与表达纪律 > 标准数据包客观事实（含 `custom_fields` 口径） > 用户绑定材料（必须标「用户材料：<名称>」） > 个人复盘校准卡（仅作置信度与盲区纠偏）。",
         f"\n\n当前时间（北京时间）：{report_prompts_service.now_text()}",
     ]
     messages: list[dict[str, str]] = [{"role": "system", "content": "".join(system_parts)}]
@@ -428,6 +442,10 @@ def assemble_agent_prompt(dsh_session_id: str, prompt: str) -> str:
     materials_block = format_materials_block(wb_sid)
     calibration_block = format_calibration_block(wb_sid)
     rules = load_rules_text()
+    try:
+        policy_block = prompt_policy_service.resolve_runtime_policy().get("prompt_block") or ""
+    except Exception:  # noqa: BLE001
+        policy_block = ""
 
     sections: list[str] = []
     if packs_block:
@@ -438,13 +456,16 @@ def assemble_agent_prompt(dsh_session_id: str, prompt: str) -> str:
         sections.append(calibration_block)
     if rules:
         sections.append(f"# 全局表达与数据纪律（必须遵守）\n{rules}")
+    if policy_block:
+        sections.append(policy_block)
 
     if not sections:
         return prompt
 
     context_header = (
-        "【工作台会话上下文】以下为本会话已挂载的数据包、参考材料、全局表达规则与校准卡，"
-        "请结合以下上下文完成研究任务：\n\n"
+        "【工作台会话上下文】以下为本会话已挂载的标准数据包（`qxc.matchpack.v1`）、绑定参考材料、全局表达规则与校准卡。\n"
+        "请严格遵守：（1）以当前时间（北京时间）为绝对“现在”，忽略训练截止时间；（2）标准数据包为事实真源，严禁主客混淆或引用当前大名单之外的离队球员，缺数明示「暂无」并立即转用已有基础指标做替代推演；"
+        "（3）引用绑定材料须标「用户材料：<名称>」，校准卡仅作置信度与盲区纠偏而不改写本场客观事实；（4）严禁任何涉彩禁用俗称与投注指令。\n\n"
         + "\n\n---\n\n".join(sections)
         + f"\n\n当前时间（北京时间）：{report_prompts_service.now_text()}\n\n---\n【用户本轮指令】\n"
     )

@@ -27,17 +27,26 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from typing import Any, Optional
 
 # ---------------------------------------------------------------------------
 # 路径与常量
 # ---------------------------------------------------------------------------
 HARNESS_HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if HARNESS_HOME and os.path.isfile(os.path.join(HARNESS_HOME, "qxc_credit_log.py")) and HARNESS_HOME not in sys.path:
+    sys.path.insert(0, HARNESS_HOME)
+try:
+    import qxc_credit_log as _credit_log
+except Exception:  # noqa: BLE001
+    _credit_log = None
+
 _DATA_ROOT = (os.environ.get("QXC_DATA_DIR") or "").strip()
 DATA_ROOT = _DATA_ROOT or os.path.join(HARNESS_HOME, "data")
 CONFIG_PATH = os.path.join(DATA_ROOT, "config", "datasource.json")
@@ -61,6 +70,21 @@ DEFAULT_CONFIG = {"sources": [{"id": "builtin-demo", "enabled": True}],
 # 环境变量强制单源（开发/测试用）：QXC_DATASOURCE=demo|qxc_cloud|local 或直接给插件 id。
 ENV_FORCE = "QXC_DATASOURCE"
 ENV_ALIASES = {"demo": "builtin-demo", "qxc_cloud": "builtin-qxc-cloud", "local": "official-local-import"}
+
+# 插件 ID 与环境隔离安全边界
+_PLUGIN_ID_RE = re.compile(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_RESERVED_ID_PREFIXES = ("builtin-", "official-")
+_TRUSTED_BUILTIN_PLUGINS = frozenset({"builtin-demo", "builtin-qxc-cloud", "official-local-import"})
+_RESERVED_SECRET_ENV_NAMES = frozenset({
+    "PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "HOME",
+    "QXC_DATA_DIR",
+})
 
 # 子进程重启策略：1 分钟窗口内最多 3 次，超过即标记故障（方案 6.4 / 7.4）
 RESTART_WINDOW = 60.0
@@ -86,7 +110,152 @@ ENV_METERED_WINDOW = "QXC_METERED_WINDOW_SECONDS"
 DEFAULT_METERED_WINDOW_SECONDS = 180.0
 
 _METERED_LOCK = threading.Lock()
-_METERED_TIMESTAMPS: deque[float] = deque()
+# 按会话 ID 分桶的计费数据源调用时间戳队列（无会话 ID 归入默认桶 0）
+_METERED_TIMESTAMPS: dict[int, deque[float]] = {}
+
+# 调用上下文归因（会话 ID + 调用来源）：由 MCP 门面注册 HTTP 上下文回调，并辅以单活跃会话兜底
+_CTX_LOCK = threading.Lock()
+_CTX_PROVIDER: Any = None
+_ACTIVE_AGENT_SESSIONS: dict[int, float] = {}
+
+
+def set_context_provider(fn: Any) -> None:
+    """由 mcp-football/server.py 注册：返回当前请求的 {session_id, caller} 上下文字典。"""
+    global _CTX_PROVIDER
+    with _CTX_LOCK:
+        _CTX_PROVIDER = fn
+
+
+def set_active_agent_session(session_id: int, active: bool) -> None:
+    """登记或摘除进行中的深度推演会话（当 dsh-mcp-client 未携带查询参数时作为单会话兜底）。"""
+    try:
+        sid = int(session_id)
+    except (ValueError, TypeError):
+        return
+    if sid <= 0:
+        return
+    with _CTX_LOCK:
+        if active:
+            _ACTIVE_AGENT_SESSIONS[sid] = time.time()
+        else:
+            _ACTIVE_AGENT_SESSIONS.pop(sid, None)
+
+
+def _current_call_context() -> tuple[Optional[int], str]:
+    """解析当前工具调用的归属 (session_id, caller)。"""
+    provider = _CTX_PROVIDER
+    ctx: dict[str, Any] = {}
+    if callable(provider):
+        try:
+            res = provider()
+            if isinstance(res, dict):
+                ctx = res
+        except Exception:  # noqa: BLE001
+            ctx = {}
+    sid_raw = ctx.get("session_id")
+    caller = str(ctx.get("caller") or "").strip()
+    sid: Optional[int] = None
+    if sid_raw is not None and str(sid_raw).strip() != "":
+        try:
+            val = int(str(sid_raw).strip())
+            if val > 0:
+                sid = val
+        except (ValueError, TypeError):
+            sid = None
+    if sid is None and not caller:
+        now = time.time()
+        with _CTX_LOCK:
+            stale = [k for k, ts in _ACTIVE_AGENT_SESSIONS.items() if now - ts > 3600]
+            for k in stale:
+                _ACTIVE_AGENT_SESSIONS.pop(k, None)
+            if len(_ACTIVE_AGENT_SESSIONS) == 1:
+                sid = next(iter(_ACTIVE_AGENT_SESSIONS))
+                caller = "session_agent"
+    if not caller:
+        caller = "session_agent" if sid is not None else "unknown"
+    return sid, caller
+
+
+def _extract_target_info(tool: str, arguments: dict, payload: Any) -> tuple[str, str]:
+    """从入参与返回数据中提炼可读的查询对象标识与摘要（绝不含凭据）。"""
+    args = arguments if isinstance(arguments, dict) else {}
+    target_id = ""
+    if args.get("fixture_id"):
+        target_id = str(args["fixture_id"])
+    elif args.get("team_id"):
+        target_id = str(args["team_id"])
+    elif args.get("team_a_id") and args.get("team_b_id"):
+        target_id = f"{args['team_a_id']} vs {args['team_b_id']}"
+    elif args.get("league_id"):
+        target_id = str(args["league_id"])
+    elif args.get("date"):
+        target_id = str(args["date"])[:10]
+    elif args.get("keyword"):
+        target_id = str(args["keyword"]).strip()[:40]
+
+    target_label = ""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(data, dict):
+        if data.get("title"):
+            target_label = str(data["title"])
+        elif data.get("home_team_name") and data.get("away_team_name"):
+            target_label = f"{data['home_team_name']} vs {data['away_team_name']}"
+        elif data.get("home_name") and data.get("away_name"):
+            target_label = f"{data['home_name']} vs {data['away_name']}"
+        elif data.get("team_a") and data.get("team_b"):
+            ta = (data["team_a"] or {}).get("name_zh") or (data["team_a"] or {}).get("name") or ""
+            tb = (data["team_b"] or {}).get("name_zh") or (data["team_b"] or {}).get("name") or ""
+            if ta and tb:
+                target_label = f"{ta} vs {tb}"
+        elif data.get("name_zh") or data.get("name"):
+            target_label = str(data.get("name_zh") or data.get("name") or "")
+        elif data.get("league_name"):
+            target_label = str(data["league_name"])
+    elif isinstance(data, list) and tool == "list_fixtures" and target_id:
+        target_label = f"{target_id}（{len(data)} 场）"
+    if not target_label:
+        target_label = target_id
+    return target_id[:120], " ".join(target_label.split())[:120]
+
+
+def _log_credit_usage(proc: StdioMcpProcess, tool: str, arguments: dict, payload: Any, billing_meta: Any) -> None:
+    """把计费数据源调用写入 wb_credit_logs（失败仅写 stderr，绝不阻断数据返回）。"""
+    if _credit_log is None or tool == "ds_capabilities":
+        return
+    caps = proc.capabilities or {}
+    is_metered = bool(caps.get("metered")) or bool(_SET.metered.get(proc.plugin_id)) or proc.plugin_id == "builtin-qxc-cloud"
+    if not is_metered:
+        return
+    if not isinstance(billing_meta, dict):
+        return
+    try:
+        session_id, caller = _current_call_context()
+        target_id, target_label = _extract_target_info(tool, arguments, payload)
+        err_obj = payload.get("error") if isinstance(payload, dict) else None
+        success = not bool(err_obj)
+        error_type = str((err_obj or {}).get("type") or "") if isinstance(err_obj, dict) else ""
+        source_label = str((payload.get("source") if isinstance(payload, dict) else "") or caps.get("source_name") or proc.plugin_id)
+        _credit_log.record_call(
+            session_id=session_id,
+            caller=caller,
+            source=source_label,
+            tool_name=tool,
+            endpoint=str(billing_meta.get("endpoint") or ""),
+            target_id=target_id,
+            target_label=target_label,
+            credits_charged=int(billing_meta.get("credits_charged") or 0),
+            credits_saved=int(billing_meta.get("credits_saved") or 0),
+            cache_hit=bool(billing_meta.get("cache_hit")),
+            dedup_hit=bool(billing_meta.get("dedup_hit")),
+            refunded=bool(billing_meta.get("refunded")),
+            exact=bool(billing_meta.get("exact", True)),
+            billing_rule=str(billing_meta.get("billing_rule") or ""),
+            http_calls=int(billing_meta.get("http_calls") or 0),
+            success=success,
+            error_type=error_type,
+        )
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"[datasource_router] 记录点数消耗日志失败：{exc}\n")
 
 
 def metered_call_limit() -> int:
@@ -113,22 +282,44 @@ def _metered_window_seconds() -> float:
     return DEFAULT_METERED_WINDOW_SECONDS
 
 
-def reset_metered_budget() -> None:
-    """清空单轮计费数据源调用计数（新回合或测试重置用）。"""
+def _metered_bucket_id(session_id: Optional[int] = None) -> int:
+    """解析计费熔断分桶键：显式正整数 session_id 优先，否则取当前调用上下文，无会话归入桶 0。"""
+    if session_id is not None:
+        try:
+            val = int(str(session_id).strip())
+            return val if val > 0 else 0
+        except (ValueError, TypeError):
+            return 0
+    sid, _caller = _current_call_context()
+    return sid if (sid is not None and sid > 0) else 0
+
+
+def reset_metered_budget(session_id: Optional[int] = None) -> None:
+    """清空计费数据源单轮调用计数：传入 session_id 时仅清空对应会话桶，无参清空全部桶。"""
     with _METERED_LOCK:
-        _METERED_TIMESTAMPS.clear()
+        if session_id is not None:
+            bucket = _metered_bucket_id(session_id)
+            _METERED_TIMESTAMPS.pop(bucket, None)
+        else:
+            _METERED_TIMESTAMPS.clear()
 
 
-def metered_budget_status() -> dict:
-    """返回当前计费数据源单轮熔断配额状态（used / limit / remaining）。"""
+def metered_budget_status(session_id: Optional[int] = None) -> dict:
+    """返回指定会话（或当前上下文默认桶）的计费数据源单轮熔断配额状态。"""
     limit = metered_call_limit()
     window = _metered_window_seconds()
     now = time.time()
+    bucket = _metered_bucket_id(session_id)
     with _METERED_LOCK:
         if window > 0:
-            while _METERED_TIMESTAMPS and now - _METERED_TIMESTAMPS[0] > window:
-                _METERED_TIMESTAMPS.popleft()
-        used = len(_METERED_TIMESTAMPS)
+            for k in list(_METERED_TIMESTAMPS):
+                dq = _METERED_TIMESTAMPS[k]
+                while dq and now - dq[0] > window:
+                    dq.popleft()
+                if not dq and k != bucket:
+                    _METERED_TIMESTAMPS.pop(k, None)
+        cur = _METERED_TIMESTAMPS.get(bucket)
+        used = len(cur) if cur is not None else 0
     return {
         "limit": limit,
         "used": used,
@@ -218,12 +409,58 @@ def _read_registry() -> dict:
         return {}
 
 
+def _is_valid_plugin_id(plugin_id: Any) -> bool:
+    """校验插件 ID 是否满足 ^[a-z0-9]+(?:-[a-z0-9]+)*$ 安全命名契约。"""
+    return isinstance(plugin_id, str) and bool(_PLUGIN_ID_RE.fullmatch(plugin_id))
+
+
+def _is_reserved_plugin_id(plugin_id: Any) -> bool:
+    """判断插件 ID 是否命中内置/官方保留前缀或保留集合。"""
+    clean = str(plugin_id or "").strip().lower()
+    return bool(clean) and (clean in _TRUSTED_BUILTIN_PLUGINS or clean.startswith(_RESERVED_ID_PREFIXES))
+
+
+def _is_under_assets_plugins(plugin_dir: str | Path) -> bool:
+    """校验插件目录是否真实位于随发行版只读分发的 engine-assets/plugins 根目录下。"""
+    try:
+        resolved_dir = Path(plugin_dir).resolve()
+        assets_root = Path(ASSETS_PLUGINS_DIR).resolve()
+        return resolved_dir.is_relative_to(assets_root) and resolved_dir != assets_root
+    except OSError:
+        return False
+
+
+def _resolve_safe_entry(plugin_dir: str, entry_rel: str) -> tuple[Optional[Path], str]:
+    """解析并校验插件入口脚本位于插件目录边界内（拒绝路径穿越与越界符号链接）。"""
+    rel = str(entry_rel or "").strip().replace("\\", "/")
+    if not rel:
+        return None, "mcp.entry 为空"
+    if rel.startswith("/") or ".." in Path(rel).parts or (len(rel) >= 2 and rel[1] == ":"):
+        return None, f"mcp.entry 不是安全的相对路径：{entry_rel}"
+    try:
+        base_dir = Path(plugin_dir).resolve(strict=True)
+    except OSError:
+        return None, f"插件目录不存在：{plugin_dir}"
+    candidate = base_dir.joinpath(*rel.split("/"))
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None, f"mcp.entry 不存在：{entry_rel}"
+    if not resolved.is_relative_to(base_dir):
+        return None, f"mcp.entry 越出插件目录边界（拒绝越界符号链接或路径穿越）：{entry_rel}"
+    if not resolved.is_file():
+        return None, f"mcp.entry 不是普通文件：{entry_rel}"
+    return resolved, ""
+
+
 def resolve_plugin_dir(plugin_id: str) -> tuple[Optional[str], Optional[dict], str]:
     """解析数据源插件的（内容目录, 规范化清单, 不可用原因）。
 
     Returns:
         (dir, manifest, reason)；dir 为 None 时 reason 写清真实原因（未安装/已被停用/清单不可用）。
     """
+    if not _is_valid_plugin_id(plugin_id):
+        return None, None, f"数据源插件 ID 不合法：{plugin_id!r}（仅允许小写字母、数字与连字符）"
     entry = (_read_registry().get("plugins") or {}).get(plugin_id)
     if isinstance(entry, dict):
         if not entry.get("enabled"):
@@ -237,9 +474,11 @@ def resolve_plugin_dir(plugin_id: str) -> tuple[Optional[str], Optional[dict], s
             root = os.path.join(DATA_ROOT, "plugins", plugin_id, "current")
         if not os.path.isdir(root):
             return None, None, f"插件 {plugin_id} 的安装目录不存在（可能是手工删除了 {root}）"
+        if _is_reserved_plugin_id(plugin_id) and not _is_under_assets_plugins(root):
+            return None, None, f"保留数据源插件 {plugin_id} 仅允许从内置资产目录加载，拒绝外部目录冒用"
     else:
         root = os.path.join(ASSETS_PLUGINS_DIR, plugin_id)
-        if not os.path.isdir(root):
+        if not os.path.isdir(root) or not _is_under_assets_plugins(root):
             return None, None, f"数据源插件 {plugin_id} 未安装（既不在 engine-assets/plugins 也不在插件登记表里）"
     manifest_path = os.path.join(root, "qxc-plugin.json")
     try:
@@ -253,13 +492,16 @@ def resolve_plugin_dir(plugin_id: str) -> tuple[Optional[str], Optional[dict], s
     if str(mcp.get("datasource_spec") or "") != SPEC_VERSION:
         return None, None, f"插件 {plugin_id} 未声明 {SPEC_VERSION}（datasource_spec 缺失或版本不符）"
     entry_rel = str(mcp.get("entry") or "")
-    if not entry_rel or not os.path.isfile(os.path.join(root, *entry_rel.split("/"))):
-        return None, None, f"插件 {plugin_id} 的 mcp.entry 不存在：{entry_rel or '(空)'}"
+    safe_entry, err_reason = _resolve_safe_entry(root, entry_rel)
+    if safe_entry is None:
+        return None, None, f"插件 {plugin_id} 的入口校验失败：{err_reason}"
     return root, manifest, ""
 
 
 def plugin_data_dir(plugin_id: str) -> str:
     """插件私有数据目录 `<data root>/plugins/<id>/data`（与 Studio 侧同一路径）。"""
+    if not _is_valid_plugin_id(plugin_id):
+        raise ValueError(f"数据源插件 ID 不合法：{plugin_id!r}")
     path = os.path.join(DATA_ROOT, "plugins", plugin_id, "data")
     os.makedirs(path, exist_ok=True)
     return path
@@ -329,13 +571,25 @@ class StdioMcpProcess:
             return False
         if self.proc is not None and self.proc.poll() is None:
             return True
+        if not _is_valid_plugin_id(self.plugin_id):
+            self.last_error = f"拒绝拉起非法插件 ID：{self.plugin_id!r}"
+            return False
+        try:
+            base_dir = Path(self.plugin_dir).resolve(strict=True)
+            resolved_entry = Path(self.entry_path).resolve(strict=True)
+        except OSError as exc:
+            self.last_error = f"插件入口路径不可访问：{exc}"
+            return False
+        if not resolved_entry.is_relative_to(base_dir) or not resolved_entry.is_file():
+            self.last_error = f"拒绝拉起越界插件入口：{self.entry_path}"
+            return False
         env = self._child_env()
         py = _pick_python(self.plugin_id)
         try:
             self.proc = subprocess.Popen(
-                [py, self.entry_path],
+                [py, str(resolved_entry)],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=self.plugin_dir, env=env, text=True, bufsize=1,
+                cwd=str(base_dir), env=env, text=True, bufsize=1,
                 encoding="utf-8", errors="replace",
             )
         except Exception as exc:  # noqa: BLE001
@@ -421,19 +675,30 @@ class StdioMcpProcess:
 
     # -- 协议 -------------------------------------------------------------
     def _child_env(self) -> dict:
-        """子进程环境：只带最小集 + 插件身份与声明过的密钥（不继承全部环境）。"""
-        passthrough = ("PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ",
-                       "SYSTEMROOT", "WINDIR", "SystemDrive", "COMSPEC", "PATHEXT", "PYTHONPATH")
+        """子进程环境：最小环境集 + 插件身份与声明密钥；仅位于内置资产目录的可信内置源透传 QXC_DATA_DIR 与 PYTHONPATH。"""
+        is_trusted = (
+            self.plugin_id in _TRUSTED_BUILTIN_PLUGINS
+            and _is_under_assets_plugins(self.plugin_dir)
+        )
+        passthrough = [
+            "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ",
+            "SYSTEMROOT", "WINDIR", "SystemDrive", "COMSPEC", "PATHEXT",
+        ]
+        if is_trusted:
+            passthrough.append("PYTHONPATH")
         env = {k: v for k, v in os.environ.items() if k in passthrough}
         env.update({
             "QXC_PLUGIN_ID": self.plugin_id,
             "QXC_PLUGIN_DIR": self.plugin_dir,
             "QXC_PLUGIN_DATA_DIR": plugin_data_dir(self.plugin_id),
-            "QXC_DATA_DIR": DATA_ROOT,
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
         })
+        if is_trusted:
+            env["QXC_DATA_DIR"] = DATA_ROOT
         for short, key in _declared_secrets(self.plugin_id).items():
+            if short.upper() in _RESERVED_SECRET_ENV_NAMES:
+                continue
             value = _read_secret(key)
             if value:
                 env[short] = value
@@ -925,19 +1190,27 @@ def call_tool(tool: str, arguments: dict, *, allow_fallback: bool = True) -> dic
     return result
 
 
-def _check_and_consume_metered_budget(proc: StdioMcpProcess, tool: str) -> Optional[dict]:
-    """对声明 metered=True 的计费源执行单轮硬熔断校验；超限返回 METERED_BUDGET_EXCEEDED。"""
-    is_metered = bool((proc.capabilities or {}).get("metered")) or bool(_SET.metered.get(proc.plugin_id))
+def _check_and_consume_metered_budget(
+    proc: StdioMcpProcess, tool: str
+) -> tuple[Optional[dict], Optional[tuple[int, float]]]:
+    """对声明 metered=True 的计费源执行按会话分桶的单轮硬熔断校验；免计费工具不占用配额。"""
+    caps = proc.capabilities or {}
+    is_metered = bool(caps.get("metered")) or bool(_SET.metered.get(proc.plugin_id))
     if not is_metered:
-        return None
+        return None, None
+    free_tools = {str(x) for x in (caps.get("free_tools") or ()) if x}
+    if tool in free_tools:
+        return None, None
     limit = metered_call_limit()
     window = _metered_window_seconds()
     now = time.time()
+    bucket = _metered_bucket_id(None)
     with _METERED_LOCK:
+        timestamps = _METERED_TIMESTAMPS.setdefault(bucket, deque())
         if window > 0:
-            while _METERED_TIMESTAMPS and now - _METERED_TIMESTAMPS[0] > window:
-                _METERED_TIMESTAMPS.popleft()
-        if len(_METERED_TIMESTAMPS) >= limit:
+            while timestamps and now - timestamps[0] > window:
+                timestamps.popleft()
+        if len(timestamps) >= limit:
             source_label = str((proc.capabilities or {}).get("source_name") or proc.plugin_id)
             return _fail(
                 E_METERED_BUDGET,
@@ -948,9 +1221,27 @@ def _check_and_consume_metered_budget(proc: StdioMcpProcess, tool: str) -> Optio
                 f"给什么：{tool} 的数据\n"
                 f"何时会缺：计费数据源单轮调用次数达到硬熔断上限 {limit} 次（{E_METERED_BUDGET}）\n"
                 "缺了改用：使用已拿到的结果完成分析并如实标注「暂无」，禁止继续重试计费数据源",
-            )
-        _METERED_TIMESTAMPS.append(now)
-    return None
+            ), None
+        timestamps.append(now)
+    return None, (bucket, now)
+
+
+def _refund_metered_budget(token: Optional[tuple[int, float] | float]) -> None:
+    """本地缓存命中时退回对应会话桶的计费熔断占用计数。"""
+    if token is None:
+        return
+    if isinstance(token, tuple) and len(token) == 2:
+        bucket, stamp = token
+    else:
+        bucket, stamp = 0, float(token)
+    with _METERED_LOCK:
+        timestamps = _METERED_TIMESTAMPS.get(bucket)
+        if timestamps is None:
+            return
+        try:
+            timestamps.remove(stamp)
+        except ValueError:
+            pass
 
 
 def _invoke(proc: StdioMcpProcess, tool: str, arguments: dict) -> dict:
@@ -973,11 +1264,19 @@ def _invoke(proc: StdioMcpProcess, tool: str, arguments: dict) -> dict:
             f"给什么：本工具的数据\n何时会缺：数据源插件进程起不来（{proc.last_error}）\n"
             "缺了改用：修复插件或换用其他数据源；不要用训练知识补数据",
         )
-    blocked = _check_and_consume_metered_budget(proc, tool)
+    # force_refresh 与 list_fixtures.team_id 仅对支持的内置云端源透传，避免非云端插件触发多余参数报错
+    forward_args = arguments
+    if proc.plugin_id != "builtin-qxc-cloud":
+        drop_keys = {"force_refresh"}
+        if tool == "list_fixtures":
+            drop_keys.add("team_id")
+        if any(k in arguments for k in drop_keys):
+            forward_args = {k: v for k, v in arguments.items() if k not in drop_keys}
+    blocked, budget_stamp = _check_and_consume_metered_budget(proc, tool)
     if blocked is not None:
         return blocked
     try:
-        payload = proc.call_tool(tool, arguments)
+        payload = proc.call_tool(tool, forward_args)
     except McpCallError as exc:
         proc.last_error = str(exc)
         proc.stop()
@@ -991,8 +1290,17 @@ def _invoke(proc: StdioMcpProcess, tool: str, arguments: dict) -> dict:
             f"给什么：本工具的数据\n何时会缺：插件进程调用失败（{exc}）\n"
             "缺了改用：重试一次或换用其他数据源；不要把调用失败说成「该场没有数据」",
         )
-    if isinstance(payload, dict) and payload.get("error"):
-        proc.last_error = ""
+    if isinstance(payload, dict):
+        cache_meta = payload.pop("_cache", None)
+        billing_meta = payload.pop("_billing", None)
+        is_hit = bool((cache_meta or {}).get("hit")) if isinstance(cache_meta, dict) else False
+        if not is_hit and "命中本地标准库缓存" in str(payload.get("ai_note") or ""):
+            is_hit = True
+        if is_hit and not payload.get("error"):
+            _refund_metered_budget(budget_stamp)
+        if payload.get("error"):
+            proc.last_error = ""
+        _log_credit_usage(proc, tool, arguments, payload, billing_meta)
     _SET._write_health()
     return payload
 

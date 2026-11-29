@@ -11,7 +11,8 @@ squads / odds）暴露成 12 个数据工具（含从导入库组装的标准数
 - 只读：不写任何文件、不联网；导入与校验由 Studio 的导入服务负责，本插件只查询；
 - 实体 ID 一律带源前缀字符串（local:1001），名称只用于检索与展示；
 - 未导入任何数据时各工具返回 coverage=empty + 真实原因（不是故障），
-  `get_odds_movements` / `get_standings` 不实现，在 unsupported_tools 里如实声明；
+  `get_odds_movements` / `get_standings` / `get_league_topscorers` / `get_league_topassists` 不实现，
+  在 unsupported_tools 里如实声明；
   `get_match_pack` 从导入库组装标准数据包（qxc.matchpack.v1，赛前视角，本场比分只放 postmatch）。
 """
 from __future__ import annotations
@@ -42,7 +43,9 @@ REQUIRED_TOOLS = [
     "get_fixture", "get_team_recent_fixtures", "get_h2h",
 ]
 OPTIONAL_TOOLS = ["get_team_injuries", "get_team_squad", "get_fixture_odds", "get_match_pack"]
-UNSUPPORTED_TOOLS = ["get_odds_movements", "get_standings"]
+UNSUPPORTED_TOOLS = [
+    "get_odds_movements", "get_standings", "get_league_topscorers", "get_league_topassists",
+]
 
 E_NOT_FOUND = "ENTITY_NOT_FOUND"
 E_INVALID_ARGUMENT = "INVALID_ARGUMENT"

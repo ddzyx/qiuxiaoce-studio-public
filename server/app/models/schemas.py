@@ -14,6 +14,11 @@ class SessionCreate(BaseModel):
 
     title: str = Field(default="", max_length=200, description="会话标题，可空（首条消息自动命名）")
     model_main: str | None = Field(default=None, description="主模型标识，空则用服务端默认")
+    mode: str | None = Field(
+        default=None,
+        max_length=16,
+        description="会话通路：agent（默认，深度推演）/ direct（直接问答）",
+    )
 
 
 class SessionOut(BaseModel):
@@ -23,11 +28,27 @@ class SessionOut(BaseModel):
     title: str
     model_main: str | None
     status: str
-    # 会话通路：direct（直连模型出报告，默认）/ agent（dsh 引擎深度研究）
-    mode: str = "direct"
+    # 会话通路：agent（dsh 引擎深度推演，默认）/ direct（直连模型快速问答）
+    mode: str = "agent"
     use_calibration: bool = False
+    pinned: bool = False
+    pinned_at: int = 0
+    archived: bool = False
+    running: bool = False
+    run_started_at: int | None = None
+    credits_used: int = 0
+    cloud_calls: int = 0
+    cache_hits: int = 0
     created_at: int
     updated_at: int
+
+
+class SessionUpdate(BaseModel):
+    """会话局部更新请求（重命名 / 置顶 / 归档，均为可选字段）。"""
+
+    title: str | None = Field(default=None, max_length=200, description="新的会话名称（裁剪首尾空白，不能为空白）")
+    pinned: bool | None = Field(default=None, description="是否置顶（置顶已归档会话时自动恢复为活跃）")
+    archived: bool | None = Field(default=None, description="是否归档（归档时自动取消置顶）")
 
 
 class SessionMaterialsUpdate(BaseModel):
@@ -67,6 +88,16 @@ class MessageCreate(BaseModel):
         default=None, description="本轮绑定的材料 ID 列表（传入时全量覆盖会话绑定）")
     use_calibration: bool | None = Field(
         default=None, description="是否注入个人复盘校准卡（传入时更新会话开关）")
+    skill_key: str | None = Field(
+        default=None, max_length=64, description="手动指定的 Skill key（可选，优先级高于场景默认绑定）")
+    agent_key: str | None = Field(
+        default=None, max_length=128, description="手动指定的 Agent 角色 key（可选，如 football-agent-roles/intel-verifier）")
+
+
+class MessageInject(BaseModel):
+    """会话运行中途插入补充指令请求。"""
+
+    content: str = Field(min_length=1, max_length=20000, description="要中途注入的用户补充内容")
 
 
 class MessageOut(BaseModel):

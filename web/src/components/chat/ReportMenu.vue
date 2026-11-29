@@ -4,8 +4,8 @@
   主要职责：在直连模式下提供报告模板下拉浮层（内置预设 + 自建/插件模板），点击后按需建会话/选比赛/直连生成。
 -->
 <template>
-  <!-- 分析菜单：报告模板下拉（模板清单来自 GET /api/report/templates）；agent 模式不渲染 -->
-  <div v-if="!agentMode" ref="rootEl" class="report-menu">
+  <!-- 分析菜单：报告模板下拉（模板清单来自 GET /api/report/templates；深度推演与直接问答双模可用） -->
+  <div ref="rootEl" class="report-menu">
     <button
       type="button"
       class="qxc-btn qxc-btn-sm menu-btn"
@@ -26,7 +26,11 @@
             <QxcIcon name="studio-file" :size="16" mount="tinted" />
             <div>
               <b>选择分析模板</b>
-              <span>基于 <em class="tabular">{{ store.packs.length ? `已挂的 ${store.packs.length} 场数据` : '会话已挂数据包' }}</em> 直连生成</span>
+              <span>
+                基于
+                <em class="tabular">{{ store.packs.length ? `已挂的 ${store.packs.length} 场数据` : '会话已挂数据包' }}</em>
+                {{ agentMode ? ' + 联网/数据工具 深度推演生成' : ' 直连快速生成' }}
+              </span>
             </div>
           </div>
         </div>
@@ -164,16 +168,17 @@ function updatePosition() {
 }
 
 /**
- * 深度研究（agent）模式下菜单整体隐藏：模板直连与引擎 Agent 通路互斥，
- * 留着只会让用户点到「没反应」的按钮；提示文案由输入区负责。
+ * 报告模板菜单同时服务「深度 Agent 推演」与「直接问答」双模式。
  */
-const agentMode = computed(() => !!store.currentId && store.currentMode === 'agent')
+const agentMode = computed(() => store.currentMode === 'agent')
 
 const disabled = computed(() => app.readonly || store.running)
 const disabledTip = computed(() => {
   if (app.readonly) return app.readonlyHint
   if (store.running) return '本轮推演进行中，完成或停止后再选模板'
-  return '选择一份报告模板，按当前数据包直连生成'
+  return agentMode.value
+    ? '选择一份报告模板，结合数据包与联网/数据工具深度推演'
+    : '选择一份报告模板，按当前数据包直连快速生成'
 })
 
 /** 模板分组：内置预设在前，用户自建与已启用插件模板在后 */

@@ -21,8 +21,8 @@
 
       <template v-else-if="auth.linked">
         <div class="acct-row">
-          <span v-if="auth.profile.avatar_url" class="acct-avatar">
-            <img :src="auth.profile.avatar_url" alt="" />
+          <span v-if="safeAvatarUrl" class="acct-avatar">
+            <img :src="safeAvatarUrl" alt="" referrerpolicy="no-referrer" />
           </span>
           <QxcIcon v-else name="nav-mine" mount="tinted" size="24" />
           <div class="acct-main">
@@ -36,7 +36,7 @@
         </div>
         <ul class="kv-list">
           <li>
-            <span>点数余额</span>
+            <span>账号通用积分（站内）</span>
             <code class="tabular">{{ auth.profile.points_balance ?? '暂无' }}</code>
           </li>
           <li>
@@ -49,11 +49,11 @@
             </span>
           </li>
           <li>
-            <span>接口套餐</span>
+            <span>数据服务套餐</span>
             <span>
               <code>{{ tierText }}</code>
               <template v-if="auth.profile.creator_credits != null">
-                （剩余额度 {{ auth.profile.creator_credits }}）
+                （数据服务剩余额度 {{ auth.profile.creator_credits }}）
               </template>
             </span>
           </li>
@@ -77,7 +77,7 @@
           <button class="qxc-btn qxc-btn-primary qxc-btn-sm" type="button" :disabled="app.readonly" @click="auth.login()">
             微信登录 / 注册球小策账号
           </button>
-          <a class="qxc-btn qxc-btn-ghost qxc-btn-sm" :href="REGISTER_URL" target="_blank" rel="noopener">前往控制台领取点数</a>
+          <a class="qxc-btn qxc-btn-ghost qxc-btn-sm" :href="REGISTER_URL" target="_blank" rel="noopener noreferrer">前往控制台领取点数</a>
         </div>
         <ErrorNotice v-if="auth.error" compact :error="auth.errorDetail || auth.error" title="账号操作未完成" />
       </template>
@@ -170,11 +170,23 @@
         </div>
       </div>
 
+      <div v-if="ds.runtime_policy" class="policy-preview-box">
+        <div class="policy-head">
+          <span class="policy-title">当前自动生效的 AI 推演取数预设</span>
+          <span class="qxc-pill emerald">{{ ds.runtime_policy.title }}</span>
+          <span class="qxc-pill" :class="ds.runtime_policy.web_search_enabled ? 'emerald' : 'gold'">
+            {{ ds.runtime_policy.web_search_enabled ? '联网已开' : '未开联网' }}
+          </span>
+        </div>
+        <p class="policy-summary">{{ ds.runtime_policy.summary }}</p>
+        <p class="policy-tip">切数据源、改回退策略或开关联网后即时自动切换并注入每次对话，无需手工改提示词。</p>
+      </div>
+
       <div v-if="ds.cloud" class="cloud-box">
         <ul class="kv-list">
           <li><span>云端密钥</span><code>{{ ds.cloud.api_key_mask || '未领取（登录后可刷新领取）' }}</code></li>
           <li>
-            <span>点数余额</span>
+            <span>数据服务剩余额度</span>
             <span>
               <code class="tabular">{{ ds.cloud.credits_remaining ?? '暂无' }}</code>
               <template v-if="ds.cloud.credits_expire_at">（{{ ds.cloud.credits_expire_at }} 到期）</template>
@@ -186,13 +198,28 @@
             <QxcIcon name="studio-sync" size="14" />
             <span>{{ dsBusy ? '领取中…' : '刷新云端密钥' }}</span>
           </button>
-          <a v-if="ds.cloud.recharge_url" class="qxc-btn qxc-btn-ghost qxc-btn-sm" :href="ds.cloud.recharge_url" target="_blank" rel="noopener">
-            充值点数
-          </a>
-          <a v-if="ds.cloud.portal_url" class="qxc-btn qxc-btn-ghost qxc-btn-sm" :href="ds.cloud.portal_url" target="_blank" rel="noopener">
-            我的数据服务
-          </a>
-          <a class="qxc-btn qxc-btn-ghost qxc-btn-sm" :href="SKILL_DOCS_URL" target="_blank" rel="noopener">开放平台 Skill 包</a>
+          <button
+            v-if="ds.cloud.recharge_url"
+            class="qxc-btn qxc-btn-ghost qxc-btn-sm"
+            type="button"
+            :disabled="!!jumpBusy"
+            @click="openWebPortal('recharge', ds.cloud.recharge_url)"
+          >
+            {{ jumpBusy === 'recharge' ? '跳转中…' : '充值点数' }}
+          </button>
+          <button
+            v-if="ds.cloud.portal_url"
+            class="qxc-btn qxc-btn-ghost qxc-btn-sm"
+            type="button"
+            :disabled="!!jumpBusy"
+            @click="openWebPortal('portal', ds.cloud.portal_url)"
+          >
+            {{ jumpBusy === 'portal' ? '跳转中…' : '我的数据服务' }}
+          </button>
+          <a class="qxc-btn qxc-btn-ghost qxc-btn-sm" :href="SKILL_DOCS_URL" target="_blank" rel="noopener noreferrer">开放平台 Skill 包</a>
+          <button class="qxc-btn qxc-btn-ghost qxc-btn-sm" type="button" @click="router.push('/data?tab=cache')">
+            本地标准库缓存与定时预拉取 →
+          </button>
         </div>
       </div>
 
@@ -210,13 +237,14 @@
 /**
  * 账号权益与可插拔数据源配置卡片组件。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api } from '../../api/client'
 import { useAppStore } from '../../stores/app'
 import { useAuthStore } from '../../stores/auth'
 import QxcIcon from '../common/QxcIcon.vue'
 import ErrorNotice from '../common/ErrorNotice.vue'
+import { sanitizeAuthRedirectUrl, sanitizeHttpUrl } from '../../utils/safeUrl'
 
 const REGISTER_URL = 'https://www.qiuxiaoce.com/data-account/'
 const SKILL_DOCS_URL = 'https://www.qiuxiaoce.com/data-docs/'
@@ -231,6 +259,7 @@ const auth = useAuthStore()
 const router = useRouter()
 
 // ---- 账号 ----
+const safeAvatarUrl = computed(() => sanitizeHttpUrl(auth.profile?.avatar_url || auth.account?.avatar))
 const subText = computed(() => {
   const s = auth.profile.subscription_status
   return s === 'active' ? '生效中' : s === 'expired' ? '已过期' : '无订阅'
@@ -262,6 +291,65 @@ const ds = ref({ strategy: 'primary_only', sources: [], enabled: [], primary: nu
 const dsBusy = ref(false)
 const dsMsg = ref('')
 const dsErrorDetail = ref(null)
+const jumpBusy = ref('')
+
+/**
+ * 跳转官网「充值点数 / 我的数据服务」：已登录时先同步开窗再向后端换取一次性免登 SSO 链接，
+ * 避免异步弹窗拦截，并在官网接口不可用或未登录时平滑降级为静态直达地址。
+ * 所有跳转地址均经协议白名单校验（仅允许 https:// 或本机回环 http://127.0.0.1 / http://localhost）。
+ */
+async function openWebPortal(target, fallbackUrl) {
+  if (!fallbackUrl || jumpBusy.value) return
+  const safeFallback = sanitizeAuthRedirectUrl(fallbackUrl)
+  if (!auth.linked) {
+    if (!safeFallback) {
+      dsErrorDetail.value = {
+        msg: '跳转地址协议不受信任，已阻止打开',
+        fix: '仅允许打开 https:// 或本机回环 http://127.0.0.1 / http://localhost 链接，请检查数据源配置。',
+      }
+      return
+    }
+    window.open(safeFallback, '_blank', 'noopener,noreferrer')
+    return
+  }
+  jumpBusy.value = target
+  const win = window.open('', '_blank')
+  if (win) win.opener = null
+  try {
+    const res = await api.post('/api/auth/web-jump', { target })
+    const rawUrl = res?.url ? res.url : fallbackUrl
+    const safeUrl = sanitizeAuthRedirectUrl(rawUrl)
+    if (!safeUrl) {
+      if (win && !win.closed) win.close()
+      dsErrorDetail.value = {
+        msg: '跳转地址协议不受信任，已阻止打开',
+        fix: '仅允许打开 https:// 或本机回环 http://127.0.0.1 / http://localhost 链接，请检查服务端返回地址。',
+      }
+      return
+    }
+    if (win && !win.closed) {
+      win.location.href = safeUrl
+    } else {
+      window.open(safeUrl, '_blank', 'noopener,noreferrer')
+    }
+  } catch {
+    if (!safeFallback) {
+      if (win && !win.closed) win.close()
+      dsErrorDetail.value = {
+        msg: '跳转地址协议不受信任，已阻止打开',
+        fix: '仅允许打开 https:// 或本机回环 http://127.0.0.1 / http://localhost 链接，请检查数据源配置。',
+      }
+      return
+    }
+    if (win && !win.closed) {
+      win.location.href = safeFallback
+    } else {
+      window.open(safeFallback, '_blank', 'noopener,noreferrer')
+    }
+  } finally {
+    jumpBusy.value = ''
+  }
+}
 
 const kindLabel = (kind) => KIND_LABELS[kind] || kind || ''
 
@@ -387,6 +475,10 @@ function fmtDay(s) {
 onMounted(() => {
   auth.loadStatus().catch(() => null)
   loadDatasource()
+  window.addEventListener('qxc:llm-updated', loadDatasource)
+})
+onUnmounted(() => {
+  window.removeEventListener('qxc:llm-updated', loadDatasource)
 })
 </script>
 
@@ -554,6 +646,38 @@ onMounted(() => {
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-2);
+}
+
+.policy-preview-box {
+  padding: 12px 14px;
+  border-radius: var(--r-lg);
+  background: var(--surface-tint);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.policy-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.policy-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-1);
+}
+.policy-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--ink-2);
+}
+.policy-tip {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--ink-3);
 }
 
 .cloud-box {

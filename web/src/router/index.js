@@ -1,5 +1,5 @@
 /**
- * 路由表：5 大核心工作区 + 插件整页 + 旧路径兼容重定向。
+ * 路由表：核心工作区 + 二次开发指南 + 插件整页 + 旧路径兼容重定向。
  */
 import { createRouter, createWebHistory } from 'vue-router'
 
@@ -41,6 +41,13 @@ const routes = [
     component: () => import('../views/SettingsView.vue'),
     meta: { title: '系统设置' },
   },
+  {
+    path: '/dev-guide',
+    name: 'dev-guide',
+    component: () => import('../views/DevGuideView.vue'),
+    meta: { title: '二次开发' },
+  },
+  { path: '/dev', redirect: '/dev-guide' },
   {
     // L3 插件整页：/p/<插件 id>/<插件内路径>（空路径 = 该插件注册到 sidebar 的面板）
     path: '/p/:pluginId/:subpath(.*)*',

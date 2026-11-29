@@ -284,21 +284,43 @@ def _skill_dirs(root: Path, *, skip_user_marked: bool) -> list[Path]:
     return out
 
 
+def _disabled_sets() -> tuple[set[str], set[str]]:
+    """容错读取已停用的 Skill 与 Agent 集合（避免循环导入与未初始化库报错）。"""
+    try:
+        from . import asset_routing_service
+
+        return asset_routing_service.disabled_skills(), asset_routing_service.disabled_agents()
+    except Exception:  # noqa: BLE001
+        return set(), set()
+
+
+def _override_helpers():
+    """容错引入本地覆写辅助函数（避免循环导入）。"""
+    try:
+        from . import asset_override_service
+
+        return asset_override_service
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def list_skills() -> list[dict]:
-    """扫描已装 Skill：内置 engine-assets/skills + 用户 <数据根>/user-assets/skills。
+    """扫描已装 Skill：内置 engine-assets/skills（本地覆写优先）+ 用户 <数据根>/user-assets/skills。
 
     每项字段与旧版一致（key/name/description/when_to_use/user/editable/reserved/roles），
-    另加 conflict：该 key 在另一个来源里也存在（内置优先，用户同名资产不会挂给引擎，
-    需要改名才能生效）。user/editable 仍按 .qxc-user 标记判定，导出行为不变。
+    另加 conflict、enabled、toggleable、customized。
     """
     ensure_user_assets_ready()
+    off_skills, _ = _disabled_sets()
+    ov_svc = _override_helpers()
     builtin = _skill_dirs(BUILTIN_SKILLS_DIR, skip_user_marked=True)
     user = _skill_dirs(USER_SKILLS_DIR, skip_user_marked=False)
     builtin_keys = {d.name for d in builtin}
     user_keys = {d.name for d in user}
     out: list[dict] = []
     for d, is_builtin in [(d, True) for d in builtin] + [(d, False) for d in user]:
-        skill_md = d / "SKILL.md"
+        ov_dir = ov_svc.skill_override_dir(d.name) if (is_builtin and ov_svc) else None
+        skill_md = (ov_dir / "SKILL.md") if ov_dir else (d / "SKILL.md")
         try:
             fields, raw_body = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
         except OSError:
@@ -316,6 +338,9 @@ def list_skills() -> list[dict]:
                 # 宿主 Skill 由「Agent 角色」面板间接维护，不在此处改写/删除
                 "editable": user_asset and not reserved,
                 "reserved": reserved,
+                "enabled": True if reserved else (d.name not in off_skills),
+                "toggleable": not reserved,
+                "customized": ov_dir is not None,
                 "roles": len(list((d / ROLES_DIRNAME).glob("*.md"))) if (d / ROLES_DIRNAME).is_dir() else 0,
                 # 同名冲突：内置优先，用户资产不覆盖内置（列表如实标注，不静默丢弃）
                 "conflict": (d.name in user_keys) if is_builtin else (d.name in builtin_keys),
@@ -333,7 +358,14 @@ def _plain_inline(text: str) -> str:
     return re.sub(r"\*\*|__|`", "", text).strip()
 
 
-def _role_row(skill_name: str, f: Path, editable: bool) -> dict:
+def _role_row(
+    skill_name: str,
+    f: Path,
+    editable: bool,
+    off_agents: set[str],
+    *,
+    customized: bool = False,
+) -> dict:
     """把一份角色档案整理成列表行（显示名取首个标题行，摘要取首段正文）。"""
     try:
         text = f.read_text(encoding="utf-8")
@@ -345,24 +377,25 @@ def _role_row(skill_name: str, f: Path, editable: bool) -> dict:
             title = line.lstrip("#").strip()
             break
     body_lines = [ln for ln in text.splitlines()[1:] if ln.strip()]
+    role_key = f"{skill_name}/{f.stem}"
     return {
-        "key": f"{skill_name}/{f.stem}",
+        "key": role_key,
         "name": title.replace("角色：", "") or f.stem,
         "source": f"Skill：{skill_name}",
         "desc": _plain_inline(body_lines[0])[:120] if body_lines else "",
         "editable": editable,
+        "enabled": role_key not in off_agents,
+        "toggleable": True,
+        "customized": customized,
     }
 
 
 def list_agents() -> list[dict]:
-    """Agent 角色清单：内置主编排者 + 各 Skill 目录下 roles/*.md + 用户自建角色。
-
-    内置与用户 Skill 目录下的 roles/*.md 统一按「Skill：<名>」来源展示；
-    用户自建角色（<数据根>/user-assets/agents/*.md）按宿主 Skill 名 user-agents 展示，
-    一律可编辑（它们就在用户数据根里，不存在内置只读问题）。
-    """
+    """Agent 角色清单：内置主编排者 + 各 Skill 目录下 roles/*.md（内置支持本地覆写）+ 用户自建角色。"""
     ensure_user_assets_ready()
-    agents = list(BUILTIN_AGENTS)
+    _, off_agents = _disabled_sets()
+    ov_svc = _override_helpers()
+    agents = [{**a, "enabled": True, "toggleable": False, "customized": False} for a in BUILTIN_AGENTS]
     for root, skip_user_marked in ((BUILTIN_SKILLS_DIR, True), (USER_SKILLS_DIR, False)):
         for skill_dir in _skill_dirs(root, skip_user_marked=skip_user_marked):
             roles_dir = skill_dir / ROLES_DIRNAME
@@ -370,29 +403,102 @@ def list_agents() -> list[dict]:
                 continue
             editable = _is_user_asset(skill_dir)
             for f in sorted(roles_dir.glob("*.md")):
-                agents.append(_role_row(skill_dir.name, f, editable))
+                role_key = f"{skill_dir.name}/{f.stem}"
+                ov_file = ov_svc.agent_override_file(role_key) if (not editable and ov_svc) else None
+                agents.append(
+                    _role_row(
+                        skill_dir.name,
+                        ov_file or f,
+                        editable,
+                        off_agents,
+                        customized=ov_file is not None,
+                    )
+                )
     if USER_AGENTS_DIR.is_dir():
         for f in sorted(USER_AGENTS_DIR.glob("*.md")):
-            agents.append(_role_row(USER_AGENTS_SKILL, f, True))
+            agents.append(_role_row(USER_AGENTS_SKILL, f, True, off_agents, customized=False))
     return agents
 
 
-def list_rules() -> list[dict]:
-    """内置全局规则清单（只读展示）：文件名 + 首个 H1 标题 + 正文。
+def read_skill_content(key: str) -> dict | None:
+    """只读读取指定 Skill 的展示名与正文（本地覆写优先，供资产路由组装提示词使用）。"""
+    key = (key or "").strip()
+    if not key or len(key) > MAX_KEY_LEN or not ENGINE_SKILL_NAME_RE.match(key):
+        return None
+    skill_dir = _resolve_skill_dir(key)
+    if skill_dir is None:
+        return None
+    ov_svc = _override_helpers()
+    if ov_svc and not _is_user_asset(skill_dir):
+        ov_dir = ov_svc.skill_override_dir(key)
+        if ov_dir is not None:
+            skill_dir = ov_dir
+    try:
+        fields, raw_body = _parse_frontmatter((skill_dir / "SKILL.md").read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    title, body = _split_title(raw_body)
+    return {
+        "key": key,
+        "name": title or fields.get("name", key),
+        "description": fields.get("description", ""),
+        "body": body,
+    }
 
-    规则由 rules_loader 在引擎启动时拼进 system prompt，工作台只展示不做编辑
-    （本批不做规则编辑器 UI）。每条附注入状态（injection），供 GUI 如实展示
-    规则是否真的并入了引擎配置——避免无条件宣称"始终生效"。
-    """
+
+def read_agent_content(key: str) -> dict | None:
+    """只读读取指定 Agent 角色（形如 `<skill>/<role>`）的显示名与全文（本地覆写优先）。"""
+    key = (key or "").strip()
+    if "/" not in key:
+        return None
+    skill_name, role_name = key.split("/", 1)
+    if (
+        len(skill_name) > MAX_KEY_LEN
+        or len(role_name) > MAX_KEY_LEN
+        or not ENGINE_SKILL_NAME_RE.match(skill_name)
+        or not ENGINE_SKILL_NAME_RE.match(role_name)
+    ):
+        return None
+    if skill_name == USER_AGENTS_SKILL:
+        path = _role_file(role_name)
+    else:
+        skill_dir = _resolve_skill_dir(skill_name)
+        if skill_dir is None:
+            return None
+        path = skill_dir / ROLES_DIRNAME / f"{role_name}.md"
+        ov_svc = _override_helpers()
+        if ov_svc and not _is_user_asset(skill_dir):
+            ov_file = ov_svc.agent_override_file(key)
+            if ov_file is not None:
+                path = ov_file
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    lines = text.splitlines()
+    title = lines[0].lstrip("#").strip().replace("角色：", "") if lines else role_name
+    return {
+        "key": key,
+        "name": title or role_name,
+        "body": text.strip(),
+    }
+
+
+def list_rules() -> list[dict]:
+    """内置全局规则清单：文件名 + 首个 H1 标题 + 正文（支持本地覆写）+ 注入状态。"""
     from ..engine.rules_loader import RULES_DIR, injection_status
 
     out: list[dict] = []
     if not RULES_DIR.is_dir():
         return out
     status = injection_status()
+    ov_svc = _override_helpers()
     for f in sorted(RULES_DIR.glob("*.md")):
+        ov_file = ov_svc.rule_override_file(f.name) if ov_svc else None
         try:
-            text = f.read_text(encoding="utf-8")
+            text = (ov_file or f).read_text(encoding="utf-8")
         except OSError:
             continue
         title, body = _split_title(text)
@@ -402,6 +508,7 @@ def list_rules() -> list[dict]:
                 "name": title or f.stem,
                 "body": body,
                 "file": f.name,
+                "customized": ov_file is not None,
                 "injection": status,
             }
         )
@@ -745,33 +852,38 @@ def delete_agent(key: str) -> bool:
 # 个人 Prompt CRUD
 # ---------------------------------------------------------------------------
 
-def _row_to_prompt(r) -> dict:
+def _row_to_prompt(r, ov_map: dict | None = None) -> dict:
     source = r["source"] or "user"
+    bkey = r["builtin_key"]
+    ov = ov_map.get(str(bkey)) if (ov_map and source == "builtin" and bkey) else None
     return {
         "id": r["id"],
-        "name": r["name"],
-        "content": r["content"],
+        "name": (ov.get("name") if ov else None) or r["name"],
+        "content": (ov.get("content") if ov else None) if ov else r["content"],
         "source": source,
-        "builtin_key": r["builtin_key"],
+        "builtin_key": bkey,
         "editable": source != "builtin",
+        "customized": ov is not None,
         "created_at": r["created_at"],
-        "updated_at": r["updated_at"],
+        "updated_at": (ov.get("updated_at") if ov else None) or r["updated_at"],
     }
 
 
 def list_prompts() -> list[dict]:
-    """Prompt 列表：内置快捷指令在前（按种子序），用户自建按更新时间倒序。
+    """Prompt 列表：内置快捷指令在前（按种子序，支持本地覆写），用户自建按更新时间倒序。
 
     分组键单一表达式：内置 = "0-<key>"，用户恒为 "1"——用户行即使异常携带
     builtin_key 也不会混进内置组。
     """
+    ov_svc = _override_helpers()
+    ov_map = ov_svc.prompt_overrides_map() if ov_svc else {}
     with db() as conn:
         rows = conn.execute(
             "SELECT * FROM wb_prompts"
             " ORDER BY CASE WHEN source = 'builtin' THEN '0-' || builtin_key ELSE '1' END,"
             " updated_at DESC"
         ).fetchall()
-    return [_row_to_prompt(r) for r in rows]
+    return [_row_to_prompt(r, ov_map) for r in rows]
 
 
 def create_prompt(name: str, content: str, source: str = "user") -> dict:
@@ -1166,7 +1278,12 @@ def pack_plugin(
             prompts=prompts,
             report_prompts=report_prompts,
         )
-        zip_bytes, manifest = store_service.pack_dir(staging)
+        try:
+            zip_bytes, manifest = store_service.pack_dir(staging)
+        except store_service.StoreError as exc:
+            if exc.kind == "unsafe" and ("凭据" in str(exc) or "密钥" in str(exc)):
+                raise WorkshopError(str(exc), kind="rejected") from exc
+            raise
         audit = _audit_staged_package(staging, manifest, zip_bytes)
 
     filename = f"{manifest['id']}-{manifest['version']}.zip"
@@ -1252,7 +1369,12 @@ async def submit_plugin(
             prompts=prompts,
             report_prompts=report_prompts,
         )
-        zip_bytes, manifest = store_service.pack_dir(staging)
+        try:
+            zip_bytes, manifest = store_service.pack_dir(staging)
+        except store_service.StoreError as exc:
+            if exc.kind == "unsafe" and ("凭据" in str(exc) or "密钥" in str(exc)):
+                raise WorkshopError(str(exc), kind="rejected") from exc
+            raise
         _audit_staged_package(staging, manifest, zip_bytes)
         res = await store_service.submit(str(staging), category=cat, summary=sum_text)
 

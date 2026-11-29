@@ -21,8 +21,8 @@ import api from '../api/client'
 import { createPluginApi } from './api'
 import { pushNotification, startNotificationPolling } from './notifications'
 
-/** 首期开放给插件的插槽（与 plugin-sdk/frontend/qxc-host.d.ts 保持一致） */
-export const SLOTS = ['sidebar', 'session.panel', 'report.actions', 'settings.section', 'today.card']
+/** 开放给 L3 插件挂载的前端插槽列表 */
+export const SLOTS = ['sidebar', 'session.panel', 'report.actions', 'settings.section']
 
 /** 插槽的中文名（插件页与报错文案用） */
 export const SLOT_LABELS = {
@@ -30,7 +30,6 @@ export const SLOT_LABELS = {
   'session.panel': '会话右侧面板',
   'report.actions': '报告操作',
   'settings.section': '设置页分区',
-  'today.card': '首页卡片',
 }
 
 /** 当前 Studio 版本（vite define 注入；开发期缺失时按 0.0.0 处理） */
@@ -56,24 +55,68 @@ export const hostState = reactive({
 const hosts = new Map()
 
 /**
- * 把插件给的 pages 路径规范成宿主内的插件页面路径。
+ * 把插件给的 pages 路径规范成宿主内的插件页面路径，并强制锁定在 `/p/<本插件 id>/...` 命名空间内。
  *
  * 允许三种写法（插件的构建产物里常见三种混用，统一在这里收口）：
- * - '/plugins/<id>/report' → '/p/<id>/report'
- * - '/p/<id>/report'       → 原样
- * - 'report'               → '/p/<本插件 id>/report'
+ * - '/plugins/<本插件 id>/report' → '/p/<本插件 id>/report'
+ * - '/p/<本插件 id>/report'       → '/p/<本插件 id>/report'
+ * - 'report'                      → '/p/<本插件 id>/report'
+ *
+ * 安全约束：
+ * 1. 禁止插件通过 '/p/<otherId>/...' 或 '/plugins/<otherId>/...' 劫持其他插件的路由；
+ * 2. 禁止包含 `..` 路径段、反斜杠或 `%2e` 编码穿越。
  *
  * @param {string} pluginId 插件 id
  * @param {string} path 插件声明的路径
- * @returns {string} 形如 '/p/<id>/report' 的宿主路由
+ * @returns {string} 形如 '/p/<pluginId>/report' 的宿主路由
  */
-function normalizePluginRoute(pluginId, path) {
-  const text = String(path ?? '').trim().replace(/^\/+/, '')
+export function normalizePluginRoute(pluginId, path) {
+  const ownId = String(pluginId ?? '').trim()
+  if (!ownId || ownId.includes('/') || ownId.includes('\\') || ownId === '..') {
+    throw new Error(`插件 ID 非法，无法注册路由：${pluginId}`)
+  }
+  const rawText = String(path ?? '').trim()
+  const pathPart = rawText.split(/[?#]/)[0]
+  if (pathPart.includes('\\') || /%2e/i.test(pathPart) || /%5c/i.test(pathPart)) {
+    throw new Error(`插件 ${ownId} 注册的路由包含非法字符（反斜杠或编码点号），已拒绝：${path}`)
+  }
+  const text = pathPart.replace(/^\/+/, '')
+  let sub = text
   const viaPlugins = text.match(/^plugins\/([^/]+)\/?(.*)$/)
-  if (viaPlugins) return `/p/${viaPlugins[1]}/${viaPlugins[2] || ''}`.replace(/\/$/, '/')
   const viaP = text.match(/^p\/([^/]+)\/?(.*)$/)
-  if (viaP) return `/p/${viaP[1]}/${viaP[2] || ''}`.replace(/\/$/, '/')
-  return `/p/${pluginId}/${text}`.replace(/\/$/, '/')
+  if (viaPlugins) {
+    if (viaPlugins[1] !== ownId) {
+      throw new Error(`插件 ${ownId} 禁止注册其他插件（${viaPlugins[1]}）的路由，路由必须位于 /p/${ownId}/ 命名空间内`)
+    }
+    sub = viaPlugins[2] || ''
+  } else if (viaP) {
+    if (viaP[1] !== ownId) {
+      throw new Error(`插件 ${ownId} 禁止注册其他插件（${viaP[1]}）的路由，路由必须位于 /p/${ownId}/ 命名空间内`)
+    }
+    sub = viaP[2] || ''
+  }
+  const segments = sub.split('/')
+  if (segments.some((seg) => seg === '..')) {
+    throw new Error(`插件 ${ownId} 注册的路由禁止包含上级目录穿越段（..），已拒绝：${path}`)
+  }
+  let decoded = sub
+  for (let i = 0; i < 2; i += 1) {
+    try {
+      const next = decodeURIComponent(decoded)
+      if (next === decoded) break
+      decoded = next
+    } catch {
+      throw new Error(`插件 ${ownId} 注册的路由包含非法 URL 编码，已拒绝：${path}`)
+    }
+    if (decoded.includes('\\') || decoded.split('/').some((seg) => seg === '..')) {
+      throw new Error(`插件 ${ownId} 注册的路由解码后包含非法穿越段，已拒绝：${path}`)
+    }
+  }
+  const normalized = `/p/${ownId}/${sub.replace(/^\/+/, '')}`
+  if (!normalized.startsWith(`/p/${ownId}/`)) {
+    throw new Error(`插件 ${ownId} 注册的路由超出自身命名空间，已拒绝：${path}`)
+  }
+  return normalized
 }
 
 /**

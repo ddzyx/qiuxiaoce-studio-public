@@ -15,7 +15,7 @@
           <div class="head-meta">
             <span class="qxc-kicker">插件扩展页面</span>
             <h2 class="qxc-page-title">{{ title }}</h2>
-            <p class="qxc-page-sub">插件页面 · <code>{{ pluginId }}</code> · 由插件提供，宿主仅负责渲染与安全隔离外壳</p>
+            <p class="qxc-page-sub">插件页面 · <code>{{ pluginId }}</code> · L3 界面扩展与主工作台同源运行、拥有完整工作台接口权限，请仅对受信任插件启用</p>
           </div>
         </div>
         <button class="qxc-btn qxc-btn-ghost" type="button" @click="router.push('/extensions?tab=plugins')">

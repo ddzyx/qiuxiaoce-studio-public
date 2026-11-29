@@ -16,17 +16,27 @@
 - POST /api/system/notices/{kind}/seen      标记某类提醒已读
 """
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .. import config
 from ..config import REPO_URL
 from ..contract import QxcError, QxcRoute, ok
-from ..services import docs_drawer_service, doctor_service, remote_config_service, scheduler_service, settings_service
+from ..services import (
+    docs_drawer_service,
+    doctor_service,
+    remote_config_service,
+    scheduler_service,
+    settings_service,
+    workspace_files_service,
+)
 from ..services.docs_drawer_service import DocNotFoundError
+from ..services.remote_config_service import RemoteDocNotFound, RemoteSyncError
 from ..services.scheduler_service import SchedulerError
+from ..services.workspace_files_service import WorkspaceFileError
 
 router = APIRouter(prefix="/api/system", tags=["system"], route_class=QxcRoute)
 
@@ -148,6 +158,7 @@ async def get_ai_context():
     ]
     base_url = str(llm_cfg.get("base_url") or "").strip()
     has_key = bool(llm_cfg.get("has_key"))
+    policy_meta = ds_cfg.get("runtime_policy") if isinstance(ds_cfg.get("runtime_policy"), dict) else {}
     return {
         "app_name": "球小策 Studio",
         "version": _read_version(),
@@ -159,8 +170,12 @@ async def get_ai_context():
         "engine_configured": bool(base_url and has_key),
         "engine_model": str(llm_cfg.get("model_main") or ""),
         "llm_base_host": _extract_host(base_url),
+        "llm_web_search_enabled": bool(llm_cfg.get("web_search_enabled")),
+        "llm_has_extra_body": bool(llm_cfg.get("extra_body")),
         "primary_datasource": str(ds_cfg.get("primary") or ""),
         "datasource_strategy": str(ds_cfg.get("strategy") or "primary_only"),
+        "runtime_policy_id": str(policy_meta.get("id") or ""),
+        "runtime_policy_title": str(policy_meta.get("title") or ""),
         "issues": issues,
         "ai_docs": {
             "rules": "AGENTS.md",
@@ -297,3 +312,73 @@ def update_remote_config_settings(body: RemoteConfigSettingsBody):
     res = remote_config_service.set_auto_sync_enabled(body.auto_sync_enabled)
     state_txt = "已开启" if body.auto_sync_enabled else "已关闭（纯离线）"
     return ok(res, msg=f"远端公告与知识库自动拉取{state_txt}")
+
+
+@router.get("/remote-docs")
+async def list_remote_docs(refresh: bool = Query(False)):
+    """获取远端官网发布的教程与文章目录树（含置顶推荐；离线时返回 offline=true 不报错）。"""
+    return await remote_config_service.fetch_remote_help_docs(force=refresh)
+
+
+@router.get("/remote-docs/{slug}")
+async def get_remote_doc(slug: str):
+    """按 slug 拉取单篇远端官方文章正文。"""
+    try:
+        return await remote_config_service.fetch_remote_help_doc_detail(slug)
+    except RemoteDocNotFound as e:
+        raise QxcError("SYSTEM_REMOTE_DOC_NOT_FOUND", slug=slug) from e
+    except RemoteSyncError as e:
+        raise QxcError("UPSTREAM_UNAVAILABLE", service="球小策帮助中心", detail=_clip(str(e))) from e
+
+
+def _raise_workspace_file_error(exc: WorkspaceFileError) -> None:
+    """将工作区文件服务业务异常统一映射到契约错误码。"""
+    if exc.kind == "forbidden":
+        raise QxcError("WORKSPACE_FILE_FORBIDDEN", path=exc.path or str(exc)) from exc
+    if exc.kind == "not_found":
+        raise QxcError("WORKSPACE_FILE_NOT_FOUND", path=exc.path or str(exc)) from exc
+    raise QxcError("WORKSPACE_FILE_INVALID_PATH", detail=_clip(str(exc))) from exc
+
+
+@router.get("/workspace-files")
+def list_workspace_files(
+    category: str = Query("", max_length=40),
+    q: str = Query("", max_length=120),
+    limit: int = Query(200, ge=1, le=500),
+):
+    """枚举推演工作区（data/workspace）可浏览的文件清单，按修改时间倒序返回。"""
+    return workspace_files_service.list_workspace_files(category=category, q=q, limit=limit)
+
+
+@router.get("/workspace-files/content")
+def get_workspace_file_content(
+    path: str = Query(..., min_length=1, max_length=500),
+    scope: str = Query("workspace", pattern="^(workspace|repo)$"),
+):
+    """读取工作区或项目文件的预览元数据、Markdown 大纲与安全文本正文。"""
+    try:
+        return workspace_files_service.read_workspace_file(path, scope=scope)
+    except WorkspaceFileError as e:
+        _raise_workspace_file_error(e)
+
+
+@router.get("/workspace-files/download")
+def download_workspace_file(
+    path: str = Query(..., min_length=1, max_length=500),
+    scope: str = Query("workspace", pattern="^(workspace|repo)$"),
+    inline: bool = Query(False),
+):
+    """安全下载工作区或项目文件（FileResponse 流；仅光栅图片允许 inline）。"""
+    try:
+        fp, filename, media_type, use_inline = workspace_files_service.resolve_download_file(
+            path, scope=scope, inline=inline
+        )
+    except WorkspaceFileError as e:
+        _raise_workspace_file_error(e)
+    disp = "inline" if use_inline else "attachment"
+    quoted = quote(filename)
+    return FileResponse(
+        fp,
+        media_type=media_type,
+        headers={"Content-Disposition": f"{disp}; filename*=UTF-8''{quoted}"},
+    )

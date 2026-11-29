@@ -124,27 +124,6 @@ async def exchange_code(issuer: str, client_id: str, code: str, verifier: str, p
     }
 
 
-async def exchange_code_web(issuer: str, client_id: str, code: str, verifier: str, redirect_uri: str) -> dict:
-    """授权码换令牌（远程接入 R2，Web 回调形态）：redirect_uri 替代 port 参与绑定校验。
-
-    服务端（abv2-workbench-auth）需为工作台 client 放行该 web 回调地址；
-    与 loopback 形态共用同一 client 与 scope，仅回调承载方式不同。
-    """
-    resp = await _call(issuer, "POST", TOKEN_PATH, timeout=15,
-                       json={"grant_type": "authorization_code", "code": code,
-                             "code_verifier": verifier, "client_id": client_id,
-                             "redirect_uri": redirect_uri})
-    if resp.status_code != 200:
-        raise TokenError(f"换令牌失败（HTTP {resp.status_code}）")
-    data = resp.json()
-    return {
-        "access_token": data["access_token"],
-        "refresh_token": data["refresh_token"],
-        "access_expires_at": time.time() + float(data.get("expires_in", 7200)),
-        "scope": data.get("scope", ""),
-    }
-
-
 async def refresh(issuer: str, client_id: str, tokens: dict) -> dict:
     """刷新令牌（轮换制）：旧 refresh 作废。
     400/401/403 = 确定性拒绝（refresh 不合法/已撤销），按整链失效处理：清本地令牌。

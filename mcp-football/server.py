@@ -38,15 +38,25 @@
 - 数据缺失 ≠ 数值为零：查不到一律显式标注，不编造（伤停/指数类工具尤为关键）
 - 措辞合规：对外只用「指数 / 市场参考值 / 研判倾向」，不使用博彩俗称
 
-工具清单（23 个）：数据工具 14（其中 latest_fixture_date 为门面便利工具、build_match_pack 为
-标准数据包统一组装入口）+ 用量账本 3 + 判断冻结 6。
+工具清单（27 个）：数据工具 17（其中 latest_fixture_date 为门面便利工具、build_match_pack 为
+标准数据包统一组装入口）+ 联网检索 1（web_search）+ 用量账本 3 + 判断冻结 6。
 
-最后更新：2026-10-28
+最后更新：2026-11-28
 """
+import hmac
+import html
+import ipaddress
+import json
 import os
+import re
+import socket
 import sqlite3
 import sys
 import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from fastmcp import FastMCP
@@ -77,6 +87,52 @@ import matchpack as mp  # noqa: E402  （标准数据包组装助手，与本文
 
 mcp = FastMCP("football-data")
 
+_HTTP_CTX_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _resolve_http_call_context() -> dict[str, Any]:
+    """从当前 FastMCP HTTP 请求头/查询参数解析工作台会话 ID 与调用来源，并按 mcp-session-id 缓存。"""
+    try:
+        from fastmcp.server.dependencies import get_http_request
+
+        req = get_http_request()
+    except Exception:  # noqa: BLE001
+        return {}
+
+    headers = req.headers
+    params = req.query_params
+    sid_raw = headers.get("x-qxc-session-id") or params.get("qxc_session_id") or ""
+    caller = str(headers.get("x-qxc-caller") or params.get("qxc_caller") or "").strip()
+    mcp_sid = str(headers.get("mcp-session-id") or "").strip()
+
+    sid: Optional[int] = None
+    if str(sid_raw).strip():
+        try:
+            val = int(str(sid_raw).strip())
+            if val > 0:
+                sid = val
+        except (ValueError, TypeError):
+            sid = None
+
+    if (sid is not None or caller) and mcp_sid:
+        if len(_HTTP_CTX_CACHE) >= 256:
+            _HTTP_CTX_CACHE.clear()
+        _HTTP_CTX_CACHE[mcp_sid] = {"session_id": sid, "caller": caller}
+    elif mcp_sid and mcp_sid in _HTTP_CTX_CACHE:
+        cached = _HTTP_CTX_CACHE[mcp_sid]
+        sid = cached.get("session_id")
+        caller = str(cached.get("caller") or "")
+
+    out: dict[str, Any] = {}
+    if sid is not None:
+        out["session_id"] = sid
+    if caller:
+        out["caller"] = caller
+    return out
+
+
+dsr.set_context_provider(_resolve_http_call_context)
+
 
 # ---------------------------------------------------------------------------
 # 统一返回外壳（门面自己产出的部分：账本、判断库、门面便利工具）
@@ -95,12 +151,15 @@ SOURCE_CLOUD = "qxc_cloud"
 SOURCE_LOCAL = "local"
 SOURCE_LEDGER = "ledger"
 SOURCE_JUDGMENTS = "judgments"
+SOURCE_WEB = "web_search"
 
 # 门面侧稳定错误码（调用方据此分支，不解析自由文本）。
 # 数据源插件给出的错误码（ENTITY_NOT_FOUND / CLOUD_KEY_MISSING / CAPABILITY_UNSUPPORTED /
 # DATASOURCE_UNAVAILABLE / DATASOURCE_PLUGIN_FAULTED …）由路由层原样透传，不在这里重复登记。
 E_NOT_FOUND = "ENTITY_NOT_FOUND"           # 实体 id 在当前数据源不存在
 E_INVALID_ARGUMENT = "INVALID_ARGUMENT"    # 参数取值不合法
+E_WEB_SEARCH_DISABLED = "WEB_SEARCH_DISABLED"        # 联网核实开关已关闭
+E_WEB_SEARCH_UNAVAILABLE = "WEB_SEARCH_UNAVAILABLE"  # 联网检索端点当前不可达
 E_LEDGER_MISSING = "LEDGER_DB_MISSING"     # 账本库尚未创建
 E_LEDGER_UNAVAILABLE = "LEDGER_UNAVAILABLE"  # 账本同步/读取失败
 E_JUDGMENT_NOT_FOUND = "JUDGMENT_NOT_FOUND"  # 判断 id 不存在
@@ -220,6 +279,27 @@ _STATUS_SHORT = {"scheduled": "NS", "finished": "FT", "postponed": "PST",
                  "cancelled": "CANC", "live": "1H"}
 
 
+def _parse_unix_ts(val: Any) -> Optional[int]:
+    """把 int/float/数字串/ISO8601 字符串统一转为 Unix 秒级整数，无法解析返回 None。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return int(val)
+    text = str(val).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    try:
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    except ValueError:
+        return None
+
+
 def _normalize_fixture(row: Any) -> Any:
     """把一行赛程补齐到门面口径（只补缺的字段，不改已有值）。"""
     if not isinstance(row, dict):
@@ -233,9 +313,14 @@ def _normalize_fixture(row: Any) -> Any:
             out[f"{side}_zh"] = out[f"{side}_team_name"]
     if not out.get("league_zh") and out.get("league_name"):
         out["league_zh"] = out["league_name"]
-    if out.get("timestamp") is None and isinstance(out.get("kickoff_ts"), (int, float)):
-        out["timestamp"] = int(out["kickoff_ts"])
-    if not out.get("date") and isinstance(out.get("kickoff_ts"), str) and len(out["kickoff_ts"]) >= 10:
+    parsed_ts = _parse_unix_ts(out.get("timestamp"))
+    if parsed_ts is not None:
+        out["timestamp"] = parsed_ts
+    elif out.get("timestamp") is None:
+        kickoff_parsed = _parse_unix_ts(out.get("kickoff_ts"))
+        if kickoff_parsed is not None:
+            out["timestamp"] = kickoff_parsed
+    if not out.get("date") and isinstance(out.get("kickoff_ts"), str) and len(out.get("kickoff_ts")) >= 10:
         out["date"] = out["kickoff_ts"][:10]
     return out
 
@@ -299,7 +384,7 @@ def _limit_list(items: Any, limit: Optional[int]) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# 数据工具（14 个）：基础数据工具全部经数据源路由；build_match_pack 在下方单独实现
+# 数据工具（17 个）：基础数据工具全部经数据源路由；build_match_pack 在下方单独实现
 # ---------------------------------------------------------------------------
 
 @mcp.tool
@@ -324,6 +409,25 @@ def latest_fixture_date() -> dict[str, Any]:
     span = caps.get("time_range") or {}
     date = str(span.get("to") or "")[:10]
     label = str(caps.get("source_name") or "datasource")
+    if not date and caps.get("realtime"):
+        # 实时数据源（如 qxc_cloud）不预设固定止期，改按北京时间当日/次日实时探测最近比赛日
+        today_cn = datetime.now(timezone(timedelta(hours=8))).date()
+        for offset in (0, 1):
+            cand = (today_cn + timedelta(days=offset)).isoformat()
+            payload = dsr.call_tool("list_fixtures", {"date": cand, "limit": 100})
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(rows, list) and len(rows) > 0:
+                total = len(rows)
+                return _ok(
+                    {"date": cand, "total": total, "source": label},
+                    label,
+                    "最近比赛日 data.date（YYYY-MM-DD）与当日场次 data.total",
+                    "实时数据源今日与明日均无赛程时 total=0",
+                    "改用 list_fixtures(date=...) 查其他日期；单场请用 search_teams + list_fixtures",
+                    status="full",
+                    extra=f"{cand} 返回 {total} 场",
+                )
+        date = today_cn.isoformat()
     if not date:
         return _ok({"date": "", "total": 0, "source": label}, label,
                    "最近比赛日 data.date（YYYY-MM-DD）与当日场次 data.total",
@@ -395,15 +499,16 @@ def search_leagues(keyword: str = "", limit: int = 10) -> dict[str, Any]:
 
 @mcp.tool
 def list_fixtures(date: str, league_id: Optional[str] = None,
-                  team_id: Optional[str] = None, limit: int = 50) -> dict[str, Any]:
+                  team_id: Optional[str] = None, limit: int = 50,
+                  force_refresh: bool = False) -> dict[str, Any]:
     """按日期查询赛程（北京时间当日 00:00-24:00），可按联赛或球队过滤。
 
     给什么：`data[]` 每场含 fixture_id（带前缀）、date、status / status_short、
     league_id / league_name / league_zh、主客队带前缀 id 与中英文名（home_team_id / home_name /
-    home_zh、away_*）、比分、场馆、竞彩编号。
+    home_zh、away_*）、比分、场馆、竞彩编号。球小策云端未带过滤且单日 <=60 场走 0 点数公共赛程接口。
     何时会缺：`date` 必须是 YYYY-MM-DD，格式不对返回 `INVALID_DATE`；当天没有比赛返回空列表
     （正常空态，不是故障）；演示源只覆盖 2020/21～2025/26 赛季（比赛日期 2020-08～2026-05），查今天/本赛季一定为空；
-    本地导入源只有你导入的那几天有数据。`team_id` 过滤在门面本地完成（只看当页结果）。
+    本地导入源只有你导入的那几天有数据。云端源按 `team_id`/`league_id` 走服务端精确过滤；非云端源的 `team_id` 过滤在门面本地完成。
     缺了改用：要当前赛季请启用球小策云端数据源；要知道源里哪天有球用 latest_fixture_date；
     空结果改用 get_team_recent_fixtures / get_h2h 看历史；禁止凭训练知识列出"今天应该有的比赛"。
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
@@ -411,9 +516,11 @@ def list_fixtures(date: str, league_id: Optional[str] = None,
     cap = 200
     eff = max(1, min(int(limit or 50), cap))
     args: dict[str, Any] = {"date": date, "league_id": league_id,
-                            # team_id 过滤在门面本地做：qxc.datasource.v1 的 list_fixtures 只有
-                            # date/league_id/from_date/to_date/limit，没有 team_id 参数
                             "limit": cap if team_id else eff}
+    if team_id:
+        args["team_id"] = team_id
+    if force_refresh:
+        args["force_refresh"] = True
     payload = _route("list_fixtures", args, rows=True)
     if team_id and isinstance(payload.get("data"), list):
         wanted = str(team_id)
@@ -428,7 +535,7 @@ def list_fixtures(date: str, league_id: Optional[str] = None,
 
 
 @mcp.tool
-def get_fixture(fixture_id: str) -> dict[str, Any]:
+def get_fixture(fixture_id: str, force_refresh: bool = False) -> dict[str, Any]:
     """按带源前缀的 fixture_id（demo:1544371）获取单场比赛详情。
 
     给什么：`data` 的 status / status_short、比分（home_goals / away_goals）、半场与加时点球分段
@@ -439,7 +546,10 @@ def get_fixture(fixture_id: str) -> dict[str, Any]:
     天气缺失如实写"暂无天气数据"；要一次取齐赛前全景改用 get_match_pack（仅球小策云端）。
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
-    return _route("get_fixture", {"fixture_id": fixture_id})
+    args: dict[str, Any] = {"fixture_id": fixture_id}
+    if force_refresh:
+        args["force_refresh"] = True
+    return _route("get_fixture", args)
 
 
 @mcp.tool
@@ -479,7 +589,7 @@ def get_team_recent_fixtures(team_id: str, limit: int = 10) -> dict[str, Any]:
 
 
 @mcp.tool
-def get_team_injuries(team_id: str, limit: int = 30) -> dict[str, Any]:
+def get_team_injuries(team_id: str, limit: int = 30, force_refresh: bool = False) -> dict[str, Any]:
     """查询球队最新快照的伤停/停赛名单。
 
     给什么：`data.matched`（是否关联到伤停源）、`data.sync_date`（快照日期）、`data.count`、
@@ -493,7 +603,10 @@ def get_team_injuries(team_id: str, limit: int = 30) -> dict[str, Any]:
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
     eff = max(1, min(int(limit or 30), 100))
-    payload = _route("get_team_injuries", {"team_id": team_id})
+    args: dict[str, Any] = {"team_id": team_id}
+    if force_refresh:
+        args["force_refresh"] = True
+    payload = _route("get_team_injuries", args)
     data = payload.get("data")
     if isinstance(data, dict) and isinstance(data.get("injuries"), list):
         data = dict(data)
@@ -593,7 +706,64 @@ def get_odds_movements(fixture_id: str, market_type: Optional[str] = None,
 
 
 @mcp.tool
-def get_match_pack(fixture_id: str) -> dict[str, Any]:
+def get_standings(league_id: str, season: Optional[str] = None,
+                  force_refresh: bool = False) -> dict[str, Any]:
+    """查询联赛积分榜（球小策云端为 0 点数免费接口，不触发计费熔断）。
+
+    给什么：`data.league_id`（带源前缀）、`data.league_name`、`data.season`、`data.count` 与
+    `data.standings[]`（rank / team_id / team_name / points / matches_played / wins / draws /
+    losses / goals_for / goals_against / goals_diff），team_id 带数据源前缀。
+    何时会缺：仅有实现了该能力的源支持（当前为球小策云端；演示源与本地导入源不提供，返回
+    `CAPABILITY_UNSUPPORTED`）；杯赛或尚未开榜的赛季返回 empty；league_id 不存在返回 `ENTITY_NOT_FOUND`；
+    未配云端密钥返回 `CLOUD_KEY_MISSING`。
+    缺了改用：若只需单场主客队排名可看 get_match_pack 的 home_standings / away_standings；
+    当前源不支持或暂无数据时如实写「暂无积分榜」，禁止凭训练知识补充排名。
+    数据缺失时如实说明「暂无」，禁止凭训练知识补全。
+    """
+    args: dict[str, Any] = {"league_id": league_id, "season": season}
+    if force_refresh:
+        args["force_refresh"] = True
+    return _route("get_standings", args)
+
+
+@mcp.tool
+def get_league_topscorers(league_id: str, season: Optional[str] = None,
+                          limit: int = 20) -> dict[str, Any]:
+    """查询联赛射手榜前 N 名球员（球小策云端为 0 点数免费接口，不触发计费熔断）。
+
+    给什么：`data.league_id`、`data.league_name`、`data.season`、`data.metric=goals`、`data.count`
+    与 `data.players[]`（rank / player_id / player_name / team_id / team_name / appearances /
+    minutes / rating / goals / assists / penalties），player_id 与 team_id 均带数据源前缀。
+    何时会缺：当前仅球小策云端实现（演示源与本地导入源返回 `CAPABILITY_UNSUPPORTED`）；
+    低级别联赛或部分杯赛无球员统计时返回 empty；单次最多 50 条。
+    缺了改用：先用 search_leagues 确认带前缀 league_id，或改看球队近况与伤停名单评估锋线；
+    缺失如实写「暂无射手榜」，禁止凭记忆编造球员进球数。
+    数据缺失时如实说明「暂无」，禁止凭训练知识补全。
+    """
+    eff = max(1, min(int(limit or 20), 50))
+    return _route("get_league_topscorers", {"league_id": league_id, "season": season, "limit": eff})
+
+
+@mcp.tool
+def get_league_topassists(league_id: str, season: Optional[str] = None,
+                          limit: int = 20) -> dict[str, Any]:
+    """查询联赛助攻榜前 N 名球员（球小策云端为 0 点数免费接口，不触发计费熔断）。
+
+    给什么：`data.league_id`、`data.league_name`、`data.season`、`data.metric=assists`、`data.count`
+    与 `data.players[]`（rank / player_id / player_name / team_id / team_name / appearances /
+    minutes / rating / goals / assists / penalties），player_id 与 team_id 均带数据源前缀。
+    何时会缺：当前仅球小策云端实现（演示源与本地导入源返回 `CAPABILITY_UNSUPPORTED`）；
+    低级别联赛或部分杯赛无球员统计时返回 empty；单次最多 50 条。
+    缺了改用：先用 search_leagues 确认带前缀 league_id，或结合 get_team_squad / 伤停判断核心组织者缺阵；
+    缺失如实写「暂无助攻榜」，禁止凭记忆编造助攻数据。
+    数据缺失时如实说明「暂无」，禁止凭训练知识补全。
+    """
+    eff = max(1, min(int(limit or 20), 50))
+    return _route("get_league_topassists", {"league_id": league_id, "season": season, "limit": eff})
+
+
+@mcp.tool
+def get_match_pack(fixture_id: str, force_refresh: bool = False) -> dict[str, Any]:
     """单场全景数据包（数据源直供版）：把数据源自己实现的单场包原样取回，不做兜底组装。
 
     给什么：`data` 即标准数据包 `qxc.matchpack.v1`（`pack_meta.spec` 可核对），关键块为
@@ -609,7 +779,10 @@ def get_match_pack(fixture_id: str) -> dict[str, Any]:
     缺块如实标注"源侧未提供"，禁止凭训练知识补全。
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
-    payload = _route("get_match_pack", {"fixture_id": fixture_id})
+    args: dict[str, Any] = {"fixture_id": fixture_id}
+    if force_refresh:
+        args["force_refresh"] = True
+    payload = _route("get_match_pack", args)
     # 该能力只有部分数据源提供：启用源都不支持时按 CLOUD_ONLY 明确引导下一个动作，
     # 而不是让 Agent 误以为「这场没有数据」（当前数据源确实不含该能力）。
     if str(((payload.get("error") or {}) if isinstance(payload, dict) else {}).get("type") or "") \
@@ -972,7 +1145,7 @@ def _fixture_brief(fixture_id: str) -> Optional[dict[str, Any]]:
     return {
         "fixture_id": str(row.get("fixture_id") or fixture_id),
         "league_id": row.get("league_id"),
-        "timestamp": row.get("timestamp") or row.get("kickoff_ts"),
+        "timestamp": _parse_unix_ts(row.get("timestamp")) or _parse_unix_ts(row.get("kickoff_ts")),
         "home_name": row.get("home_team_name"),
         "away_name": row.get("away_team_name"),
         "status_short": row.get("status_short"),
@@ -1266,18 +1439,367 @@ def list_judgments(status: Optional[str] = None, limit: int = 50) -> dict[str, A
                extra=f"{len(rows)} 条")
 
 
+# ---------------------------------------------------------------------------
+# 跨模型通用联网新闻/情报检索（供所有兼容网关共享，不依赖特定大模型厂商私有搜索接口）
+# ---------------------------------------------------------------------------
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HAS_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_MAX_RSS_BYTES = 2 * 1024 * 1024
+
+
+def _is_forbidden_ip(ip_str: str | ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """判断 IP 地址是否属于非公网单播地址（拦截 CGNAT 100.64.0.0/10 并递归拆解 IPv6 映射/6to4/Teredo）。"""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return True
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None and _is_forbidden_ip(addr.ipv4_mapped):
+            return True
+        if addr.sixtofour is not None and _is_forbidden_ip(addr.sixtofour):
+            return True
+        if addr.teredo is not None:
+            server_ip, client_ip = addr.teredo
+            if _is_forbidden_ip(server_ip) or _is_forbidden_ip(client_ip):
+                return True
+    return not addr.is_global or addr.is_multicast
+
+
+def _validate_rss_redirect_url(target_url: str) -> None:
+    """校验 RSS 重定向目标：仅允许 https，且主机不得指向回环/私网/链路本地等内网地址。"""
+    parsed = urllib.parse.urlsplit(target_url)
+    if (parsed.scheme or "").lower() != "https":
+        raise ValueError(f"RSS 拒绝重定向到非 https 协议：{parsed.scheme or '(空)'}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("RSS 拒绝重定向到含认证凭据的 URL")
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise ValueError("RSS 重定向目标缺少主机名")
+    low_host = host.lower().rstrip(".")
+    if low_host in ("localhost", "localhost.localdomain") or low_host.endswith(".localhost"):
+        raise ValueError(f"RSS 拒绝重定向到本机主机名：{host}")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        port = parsed.port or 443
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"RSS 重定向目标域名解析失败：{host}") from exc
+        if not infos:
+            raise ValueError(f"RSS 重定向目标域名无有效解析：{host}")
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and _is_forbidden_ip(str(sockaddr[0])):
+                raise ValueError(f"RSS 拒绝重定向到内网/回环地址：{host}")
+    else:
+        if _is_forbidden_ip(host):
+            raise ValueError(f"RSS 拒绝重定向到内网/回环 IP：{host}")
+
+
+class _SafeRssRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """RSS 抓取重定向守卫：禁止重定向到非 https 或回环/私网/链路本地目标，防 SSRF。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """校验 30x 跳转目标安全性后再继续请求。"""
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_rss_redirect_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _web_search_enabled() -> bool:
+    """读取工作台「系统设置 → 模型网关」的 web_search_enabled 开关（缺省或损坏时默认 True）。"""
+    data_root = (os.environ.get("QXC_DATA_DIR") or "").strip() or os.path.join(HARNESS_HOME, "data")
+    cfg_path = os.path.join(data_root, "config", "llm.json")
+    try:
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, encoding="utf-8") as stream:
+                obj = json.load(stream)
+            if isinstance(obj, dict) and "web_search_enabled" in obj:
+                return bool(obj.get("web_search_enabled"))
+    except Exception:  # noqa: BLE001
+        pass
+    return True
+
+
+def _clean_html_text(raw: Any) -> str:
+    """剥离 RSS 摘要中的 HTML 标签并压平空白。"""
+    text = html.unescape(str(raw or ""))
+    text = _HTML_TAG_RE.sub(" ", text)
+    return " ".join(text.split())[:300]
+
+
+def _fetch_rss_items(url: str, engine: str, limit: int, timeout: float = 8.0) -> list[dict[str, Any]]:
+    """抓取并解析标准 RSS XML 列表为统一搜索结果结构（限制 2MB 上限并拦截不安全重定向）。"""
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme or "").lower() not in ("http", "https"):
+        raise ValueError(f"RSS 仅支持 http/https 协议，拒绝：{parsed.scheme or '(空)'}")
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; QiuXiaoCe-Studio/1.0)",
+            "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+        },
+    )
+    opener = urllib.request.build_opener(_SafeRssRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:  # noqa: S310 带重定向 SSRF 守卫与体积上限
+        raw = resp.read(_MAX_RSS_BYTES + 1)
+    if len(raw) > _MAX_RSS_BYTES:
+        raise ValueError(f"RSS 响应体积超过上限（{_MAX_RSS_BYTES // (1024 * 1024)}MB），已中止解析")
+    body = raw.decode("utf-8", errors="replace")
+    root = ET.fromstring(body)
+    rows: list[dict[str, Any]] = []
+    for item in root.findall(".//item"):
+        title = _clean_html_text(item.findtext("title"))
+        link = str(item.findtext("link") or "").strip()
+        if not title or not link:
+            continue
+        source_el = item.find("source")
+        source_name = (source_el.text or "").strip() if source_el is not None and source_el.text else ""
+        rows.append({
+            "title": title,
+            "url": link,
+            "source_name": source_name or engine,
+            "published_at": str(item.findtext("pubDate") or "").strip() or None,
+            "snippet": _clean_html_text(item.findtext("description")) or title,
+            "engine": engine,
+        })
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+@mcp.tool
+def web_search(query: str, max_results: int = 8) -> dict[str, Any]:
+    """联网检索公开网页与足球赛前新闻（伤停动态、记者消息、临场动态等）。
+
+    给什么：`data.query` 与 `data.results[]`（每条含 title、url、source_name、published_at、snippet、engine）。
+    何时会缺：已在「系统设置 → 模型网关」关闭联网开关时返回 `WEB_SEARCH_DISABLED`；
+    检索源网络不可达时返回 `WEB_SEARCH_UNAVAILABLE`；关键词无命中时返回空数组（coverage=empty）。
+    缺了改用：缩短或改用球队中文名/英文名重搜；要查详细赛程、积分榜与伤停库仍以球小策数据工具为准。
+    数据缺失时如实说明「暂无」，禁止凭训练知识补全。
+    """
+    q = " ".join(str(query or "").split()).strip()
+    eff = max(1, min(int(max_results or 8), 15))
+    what = "公开联网检索结果 data.results[]（title / url / source_name / published_at / snippet）"
+    missing = "关闭联网开关返回 WEB_SEARCH_DISABLED；检索源不可达返回 WEB_SEARCH_UNAVAILABLE；无命中返回 empty"
+    alternative = "精简关键词或换中英文队名重试；客观赛程与伤停仍优先调用数据工具核对"
+
+    if not q:
+        return _fail(E_INVALID_ARGUMENT,
+                     "请传入非空的 query 搜索关键词（如球队名 + 伤停/新闻）",
+                     SOURCE_WEB,
+                     what, "query 为空，无法发起检索", alternative)
+    if not _web_search_enabled():
+        return _fail(E_WEB_SEARCH_DISABLED,
+                     "到「系统设置 → 模型网关」开启「联网搜索与核实」后再使用联网检索，或改用已挂载的本地/云端数据工具",
+                     SOURCE_WEB,
+                     what, "当前在工作台设置中关闭了联网搜索开关", alternative)
+
+    encoded = urllib.parse.quote(q)
+    if _HAS_CJK_RE.search(q):
+        primary_url = f"https://news.google.com/rss/search?q={encoded}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
+    else:
+        primary_url = f"https://news.google.com/rss/search?q={encoded}&hl=en-US&gl=US&ceid=US:en"
+    secondary_url = f"https://cn.bing.com/search?q={encoded}&format=rss"
+
+    sources_plan = [("google_news_rss", primary_url), ("bing_rss", secondary_url)]
+    results: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    ok_fetches = 0
+    errors: list[str] = []
+
+    for engine, url in sources_plan:
+        if len(results) >= eff:
+            break
+        try:
+            items = _fetch_rss_items(url, engine, eff)
+            ok_fetches += 1
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"{engine}: {type(exc).__name__}")
+            continue
+        for row in items:
+            dedup = str(row.get("url") or row.get("title") or "").strip()
+            if dedup and dedup in seen_keys:
+                continue
+            if dedup:
+                seen_keys.add(dedup)
+            results.append(row)
+            if len(results) >= eff:
+                break
+
+    if ok_fetches == 0:
+        detail = "；".join(errors) or "全部检索源请求失败"
+        return _fail(E_WEB_SEARCH_UNAVAILABLE,
+                     "检查本机网络或代理连通性后重试，或仅依据球小策数据工具返回的客观数据进行分析",
+                     SOURCE_WEB,
+                     what, f"公开检索端点当前均不可达（{detail}）", alternative)
+
+    data = {"query": q, "results": results}
+    if not results:
+        return _ok(data, SOURCE_WEB, what, missing, alternative,
+                   status="empty", reason=f"公开检索未命中「{q}」相关结果", extra="0 条")
+    return _ok(data, SOURCE_WEB, what, missing, alternative, extra=f"返回 {len(results)} 条")
+
+
 @mcp.custom_route("/internal/reset-metered-budget", methods=["POST"])
-async def internal_reset_metered_budget(_request):
-    """内部回合重置端点：每轮对话开始由后端调用，清空计费数据源单轮计数（不暴露为 Agent MCP 工具）。"""
+async def internal_reset_metered_budget(request):
+    """内部回合重置端点：每轮对话开始由后端调用，按可选 session_id 清空计费数据源计数（不暴露为 Agent MCP 工具）。"""
     from starlette.responses import JSONResponse
 
-    dsr.reset_metered_budget()
-    return JSONResponse({"ok": True, **dsr.metered_budget_status()})
+    sid: Optional[int] = None
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = None
+    raw_sid = (
+        (body.get("session_id") if isinstance(body, dict) else None)
+        or request.headers.get("x-qxc-session-id")
+        or request.query_params.get("session_id")
+    )
+    if raw_sid is not None and str(raw_sid).strip() != "":
+        try:
+            sid = int(str(raw_sid).strip())
+        except (ValueError, TypeError):
+            sid = None
+    dsr.reset_metered_budget(session_id=sid)
+    return JSONResponse({"ok": True, **dsr.metered_budget_status(session_id=sid)})
+
+
+@mcp.custom_route("/internal/agent-session", methods=["POST"])
+async def internal_agent_session(request):
+    """内部活跃深度推演会话登记端点：为无查询参数的引擎调用提供单会话兜底归因。"""
+    from starlette.responses import JSONResponse
+
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    sid = body.get("session_id") if isinstance(body, dict) else None
+    active = bool(body.get("active")) if isinstance(body, dict) else False
+    if sid is not None:
+        dsr.set_active_agent_session(sid, active)
+    return JSONResponse({"ok": True})
+
+
+_INTERNAL_TOKEN: str = ""
+_ALLOWED_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def set_internal_token(token: str) -> None:
+    """设置本机 8601 内部管理端点（/internal/*）的一次性校验令牌。"""
+    global _INTERNAL_TOKEN
+    _INTERNAL_TOKEN = str(token or "").strip()
+
+
+def _is_allowed_local_host(host_header: str) -> bool:
+    """严格校验 HTTP Host 头仅指向本机回环（防 DNS Rebinding 与异常 Host 绕过）。"""
+    if not host_header or host_header.endswith(":"):
+        return False
+    if any(ch in host_header for ch in ("/", "\\", "?", "#", "@", " ", "\t", "\r", "\n")):
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in host_header):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(f"http://{host_header}")
+        port = parts.port
+    except ValueError:
+        return False
+    if parts.username is not None or parts.password is not None:
+        return False
+    if parts.path or parts.query or parts.fragment:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    hostname = (parts.hostname or "").lower()
+    return hostname in _ALLOWED_LOCAL_HOSTS
+
+
+async def _send_forbidden_json(send, detail: str) -> None:
+    """发送 403 JSON 拒绝响应（纯 ASGI，不依赖外层框架）。"""
+    body = json.dumps(
+        {"ok": False, "error": "FORBIDDEN", "detail": detail},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    await send({
+        "type": "http.response.start",
+        "status": 403,
+        "headers": [
+            (b"content-type", b"application/json; charset=utf-8"),
+            (b"content-length", str(len(body)).encode("ascii")),
+        ],
+    })
+    await send({
+        "type": "http.response.body",
+        "body": body,
+        "more_body": False,
+    })
+
+
+def wrap_http_app(app):
+    """用严格本地安全中间件包装 FastMCP ASGI 应用（防 CSRF / DNS Rebinding 并保护 /internal/*）。"""
+    async def _guarded_app(scope, receive, send):
+        scope_type = scope.get("type")
+        if scope_type not in ("http", "websocket"):
+            return await app(scope, receive, send)
+
+        raw_headers = scope.get("headers") or ()
+        hosts = [v.decode("latin-1") for k, v in raw_headers if k.lower() == b"host"]
+        origins = [v.decode("latin-1") for k, v in raw_headers if k.lower() == b"origin"]
+        sec_fetch_sites = [
+            v.decode("latin-1").strip().lower()
+            for k, v in raw_headers
+            if k.lower() == b"sec-fetch-site"
+        ]
+
+        reject_reason = ""
+        if len(hosts) != 1 or not _is_allowed_local_host(hosts[0]):
+            reject_reason = "非法或缺失 Host 请求头，仅允许本机回环访问"
+        elif origins:
+            reject_reason = "拒绝携带 Origin 头的浏览器跨域请求"
+        elif any(val != "none" for val in sec_fetch_sites):
+            reject_reason = "拒绝非直连的浏览器上下文请求（Sec-Fetch-Site）"
+        else:
+            path = str(scope.get("path") or "")
+            if path == "/internal" or path.startswith("/internal/"):
+                internal_flags = [
+                    v.decode("latin-1").strip()
+                    for k, v in raw_headers
+                    if k.lower() == b"x-qxc-internal"
+                ]
+                if len(internal_flags) != 1 or internal_flags[0] != "1":
+                    reject_reason = "内部端点缺少有效的 X-Qxc-Internal 请求头"
+                elif _INTERNAL_TOKEN:
+                    tokens = [
+                        v.decode("latin-1").strip()
+                        for k, v in raw_headers
+                        if k.lower() == b"x-qxc-mcp-token"
+                    ]
+                    if len(tokens) != 1 or not hmac.compare_digest(tokens[0], _INTERNAL_TOKEN):
+                        reject_reason = "内部端点校验令牌无效或缺失"
+
+        if reject_reason:
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return None
+            await _send_forbidden_json(send, reject_reason)
+            return None
+
+        return await app(scope, receive, send)
+
+    return _guarded_app
 
 
 if __name__ == "__main__":
     # streamable-http 传输，供 Harness mcp-client 接入；数据源插件由本门面以 stdio 子进程调用
+    import uvicorn
+
     try:
-        mcp.run(transport="http", host="127.0.0.1", port=8601, path="/mcp")
+        uvicorn.run(
+            wrap_http_app(mcp.http_app(path="/mcp", transport="http")),
+            host="127.0.0.1",
+            port=8601,
+        )
     finally:
         dsr.shutdown()

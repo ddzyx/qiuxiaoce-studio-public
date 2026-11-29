@@ -17,7 +17,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from ..contract import QxcError, QxcRoute, ok
-from ..services import chat_direct_service, report_prompts_service
+from ..services import chat_direct_service, credit_log_service, mcp_client, report_prompts_service
 from ..services.report_prompts_service import ReportTemplateError
 from ..services.session_service import MODES, MODE_DIRECT, SessionService
 
@@ -122,8 +122,12 @@ class AttachPackBody(BaseModel):
 @router.post("/api/sessions/{session_id}/packs", status_code=201)
 async def attach_session_pack(session_id: int, body: AttachPackBody):
     """把一场比赛的数据包挂到会话上（经数据门面构建，同一场重复挂载按覆盖处理）。"""
+    import time as _time
+
     _require_session(session_id)
-    pack = await chat_direct_service.build_pack(body.fixture_id, session_id=session_id)
+    started_ts = int(_time.time())
+    with mcp_client.call_context(session_id=session_id, caller="session_pack"):
+        pack = await chat_direct_service.build_pack(body.fixture_id, session_id=session_id)
     summary = report_prompts_service.pack_meta_summary(pack)
     info = SessionService.save_pack(
         session_id, body.fixture_id, pack,
@@ -132,10 +136,12 @@ async def attach_session_pack(session_id: int, body: AttachPackBody):
         built_at=chat_direct_service.as_int(summary.get("built_at")),
     )
     attached = dict(summary, **info)
+    credits_usage = credit_log_service.get_turn_credits(session_id, started_ts)
     # 顶层同时给摘要字段与嵌套 pack：前端「挂包回包」按顶层 fixture_id/title/missing_count 归一化，
     # 兼容两种读法的客户端（前端已有实现在用顶层写法），不必为返回结构改一遍界面。
     return ok({**attached, "session_id": session_id, "pack": attached,
-               "packs_total": len(SessionService.list_packs(session_id))},
+               "packs_total": len(SessionService.list_packs(session_id)),
+               "credits_usage": credits_usage if credits_usage.get("total_calls") else None},
               msg=f"已挂载数据包：{info['title'] or body.fixture_id}")
 
 
@@ -193,12 +199,12 @@ async def judgment_suggestion(session_id: int, body: Optional[JudgmentSuggestion
 class SessionModeBody(BaseModel):
     """会话通路切换请求。"""
 
-    mode: str = Field(min_length=1, max_length=16, description="direct（直连模型出报告）/ agent（深度研究）")
+    mode: str = Field(min_length=1, max_length=16, description="agent（默认，深度推演）/ direct（直接问答）")
 
 
 @router.put("/api/sessions/{session_id}/mode")
 def set_session_mode(session_id: int, body: SessionModeBody):
-    """切换会话通路；agent 模式完全沿用原 dsh 引擎能力，direct 走直连模型的报告直出。"""
+    """切换会话通路；默认 agent（深度推演 + 工具与联网核实），direct 用于快速直答或纯文本改写。"""
     _require_session(session_id)
     mode = (body.mode or "").strip().lower()
     if mode not in MODES:
@@ -211,9 +217,9 @@ def set_session_mode(session_id: int, body: SessionModeBody):
         raise QxcError("NOT_FOUND", resource="会话")
     note = None
     if current == MODE_DIRECT:
-        note = ("已切到直连模型：本轮起按「模板 + 数据包 + 会话历史」直接出报告，"
+        note = ("已切到直接问答：本轮起按「模板 + 数据包 + 会话历史」一次直连模型快速出结果，"
                 "不启动引擎子进程；已有的引擎会话历史仍保留，切回 agent 可继续用。")
     else:
-        note = ("已切到深度研究（dsh 引擎）：会启动子进程、可使用多 Agent 编排，耗时与费用明显高于直连模式；"
-                "直连模式下已挂的数据包仍留在会话里，报告核对可用。")
+        note = ("已切到深度 Agent 推演：自动调用足球数据工具与可用联网搜索交叉核实，支持多 Agent 协同与报告模板，"
+                "已挂载的数据包与直挂材料仍会注入上下文。")
     return ok({"session_id": session_id, "mode": current}, msg=f"会话模式已切换为 {current}", ai_note=note)

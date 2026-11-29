@@ -123,6 +123,44 @@ def _normalize_datasource(raw: object) -> dict:
     return {"sources": sources, "strategy": strategy}
 
 
+# 内置/官方数据源插件在未启动过健康检查文件时的静态兜底元数据
+# 注意：严格对齐各插件 mcp/server.py 的 SOURCE / PREFIX / REQUIRED_TOOLS + OPTIONAL_TOOLS，
+# 避免改动 plugin manifest schema。
+_BUILTIN_DS_META: dict[str, dict] = {
+    "builtin-demo": {
+        "source_label": "demo",
+        "prefix": "demo:",
+        "tools": [
+            "ds_capabilities", "search_teams", "get_team", "search_leagues",
+            "list_fixtures", "get_fixture", "get_team_recent_fixtures", "get_h2h",
+            "get_team_injuries", "get_team_squad", "get_fixture_odds",
+            "get_odds_movements", "get_match_pack",
+        ],
+    },
+    "builtin-qxc-cloud": {
+        "source_label": "qxc_cloud",
+        "prefix": "qxc:",
+        "tools": [
+            "ds_capabilities", "search_teams", "get_team", "search_leagues",
+            "list_fixtures", "get_fixture", "get_team_recent_fixtures", "get_h2h",
+            "get_team_injuries", "get_team_squad", "get_fixture_odds",
+            "get_odds_movements", "get_match_pack",
+            "get_standings", "get_league_topscorers", "get_league_topassists",
+        ],
+    },
+    "official-local-import": {
+        "source_label": "local",
+        "prefix": "local:",
+        "tools": [
+            "ds_capabilities", "search_teams", "get_team", "search_leagues",
+            "list_fixtures", "get_fixture", "get_team_recent_fixtures", "get_h2h",
+            "get_team_injuries", "get_team_squad", "get_fixture_odds",
+            "get_match_pack",
+        ],
+    },
+}
+
+
 def load_datasource_config() -> dict:
     """读数据源配置（文件缺失/损坏时用默认配置）。"""
     try:
@@ -187,6 +225,7 @@ def get_datasource() -> dict:
         available, reason = _source_ready(item, cloud)
         state = (health.get(pid) or {})
         run_state = str(state.get("state") or "")
+        fallback_meta = _BUILTIN_DS_META.get(pid) or {}
         options[pid] = {
             "id": pid,
             "name": item.get("name") or pid,
@@ -197,9 +236,9 @@ def get_datasource() -> dict:
                                  f"运行状态：{run_state}（{state.get('last_error') or '详见系统自检'}）"),
             "metered": pid in METERED_SOURCE_IDS,
             "restarts": int(state.get("restarts") or 0),
-            "source_label": state.get("source") or "",
-            "prefix": state.get("prefix") or "",
-            "tools": state.get("tools") or [],
+            "source_label": state.get("source") or fallback_meta.get("source_label") or "",
+            "prefix": state.get("prefix") or fallback_meta.get("prefix") or "",
+            "tools": state.get("tools") or list(fallback_meta.get("tools") or []),
             "installed": bool(item.get("installed")),
         }
     enabled = [item["id"] for item in cfg["sources"] if item["enabled"]]
@@ -220,7 +259,7 @@ def get_datasource() -> dict:
         "recharge_url": cloud.get("recharge_url"),
         "portal_url": cloud.get("portal_url"),
     }
-    return {
+    ds_out = {
         "strategy": cfg["strategy"],
         "strategies": list(DATASOURCE_STRATEGIES),
         "sources": cfg["sources"],
@@ -237,6 +276,11 @@ def get_datasource() -> dict:
             "改动即时生效，无需重启。演示数据源仅含虚构 2025/26 赛季示例赛程（2 个虚构联赛、64 场比赛，日期 2025-09～2026-05）；当前真实赛季需要「球小策云端」或「本地导入」。"
         ),
     }
+    from . import prompt_policy_service
+
+    policy = prompt_policy_service.resolve_runtime_policy(datasource_cfg=ds_out)
+    ds_out["runtime_policy"] = prompt_policy_service.public_policy_summary(policy)
+    return ds_out
 
 
 def set_datasource(sources: list[dict] | None = None,
@@ -439,12 +483,32 @@ def list_memory() -> dict:
 
 
 def delete_memory_file(filename: str) -> dict:
-    """清除一个记忆主题文件，并从索引中移除对应行（安全校验：仅 .md 且在记忆目录内）。"""
-    if not filename.endswith(".md") or "/" in filename or filename == "MEMORY.md":
+    """清除一个记忆主题文件，并从索引中移除对应行（严格防跨平台路径穿越与符号链接删除）。"""
+    if (
+        not isinstance(filename, str)
+        or not filename.endswith(".md")
+        or filename == "MEMORY.md"
+        or "/" in filename
+        or "\\" in filename
+        or ".." in filename
+        or ":" in filename
+        or "\x00" in filename
+    ):
         raise SettingsError(f"不允许清除的记忆文件：{filename}")
     target = MEMORY_DIR / filename
+    if target.is_symlink():
+        raise SettingsError(f"不允许清除的记忆文件：{filename}")
+    try:
+        mem_root = MEMORY_DIR.resolve()
+        resolved_target = target.resolve()
+    except OSError as exc:
+        raise SettingsError(f"不允许清除的记忆文件：{filename}") from exc
+    if resolved_target.parent != mem_root:
+        raise SettingsError(f"不允许清除的记忆文件：{filename}")
     if not target.exists():
         raise SettingsError(f"记忆文件不存在：{filename}")
+    if not target.is_file():
+        raise SettingsError(f"不允许清除的记忆文件：{filename}")
     target.unlink()
     if MEMORY_INDEX.exists():
         lines = MEMORY_INDEX.read_text(encoding="utf-8").splitlines()
@@ -475,12 +539,12 @@ def get_llm_config() -> dict:
     与 dsh_runner._load_llm_config 同源口径：llm.json 优先，环境变量兜底。
     用 `or` 而非 get 默认值：空串值视为未设置，逐级回退。
 
-    除网关与密钥外，还回直连通路的两个可编辑项：
-    - web_search_enabled：是否给直连请求附加联网参数（默认关）；
+    除网关与密钥外，还回直连/推演通路的可编辑项：
+    - web_search_enabled：是否启用联网核实（默认开，仅显式保存为 false 时关闭）；
     - extra_body：附加参数（JSON 对象），开启联网时深合并进请求体；
     - max_tokens：单次生成输出上限（默认 16384）。
     """
-    from ..engine.direct_llm import DEFAULT_EXTRA_BODY, DEFAULT_MAX_TOKENS
+    from ..engine.direct_llm import DEFAULT_MAX_TOKENS
     from ..engine.dsh_runner import (
         DEFAULT_LLM_BASE_URL,
         DEFAULT_LLM_MODEL,
@@ -489,20 +553,24 @@ def get_llm_config() -> dict:
 
     file_cfg = _llm_file_config()
     key = _engine_api_key()
+    base_url = file_cfg.get("base_url") or os.environ.get("QXC_LLM_BASE_URL") or DEFAULT_LLM_BASE_URL
+    model_main = effective_model() or os.environ.get("QXC_LLM_MODEL_MAIN") or DEFAULT_LLM_MODEL
     extra_body = file_cfg.get("extra_body")
     if not isinstance(extra_body, dict):
-        extra_body = DEFAULT_EXTRA_BODY
+        from . import llm_presets
+
+        extra_body = llm_presets.recommend_extra_body_for_model(base_url, model_main)
     try:
         max_tokens = int(file_cfg.get("max_tokens") or DEFAULT_MAX_TOKENS)
     except (TypeError, ValueError):
         max_tokens = DEFAULT_MAX_TOKENS
     return {
-        "base_url": file_cfg.get("base_url") or os.environ.get("QXC_LLM_BASE_URL") or DEFAULT_LLM_BASE_URL,
-        "model_main": effective_model() or os.environ.get("QXC_LLM_MODEL_MAIN") or DEFAULT_LLM_MODEL,
+        "base_url": base_url,
+        "model_main": model_main,
         "model_env_default": os.environ.get("QXC_LLM_MODEL_MAIN") or DEFAULT_LLM_MODEL,
         "api_key_masked": (key[:6] + "…" + key[-4:]) if len(key) > 12 else ("已配置" if key else "未配置"),
         "has_key": bool(key),
-        "web_search_enabled": bool(file_cfg.get("web_search_enabled")),
+        "web_search_enabled": bool(file_cfg.get("web_search_enabled", True)),
         "extra_body": extra_body,
         "max_tokens": max_tokens,
         "config_file": str(__import__("qxc_credentials").credential_file()),
@@ -632,12 +700,32 @@ def save_llm_config(base_url: str | None = None, api_key: str | None = None, *,
         raise SettingsError("没有可更新的配置项")
 
     payload = _read_llm_file()
+    old_base = (
+        str(payload.get("base_url") or "")
+        or os.environ.get("QXC_LLM_BASE_URL")
+        or ""
+    ).strip().rstrip("/")
+    origin_changed = False
     if "QXC_LLM_BASE_URL" in updates:
-        payload["base_url"] = updates.pop("QXC_LLM_BASE_URL")
+        new_base = updates.pop("QXC_LLM_BASE_URL")
+        old_origin = _url_origin(old_base)
+        new_origin = _url_origin(new_base)
+        if old_origin is not None and new_origin != old_origin:
+            origin_changed = True
+        payload["base_url"] = new_base
     if "QXC_LLM_API_KEY" in updates:
         from qxc_credentials import write_credentials
 
         write_credentials({"QXC_LLM_API_KEY": updates.pop("QXC_LLM_API_KEY")})
+    elif origin_changed:
+        # 网关变更到不同 (scheme, host, port) 且未同时传入新密钥：自动清空旧密钥与旧扩展头，
+        # 防止两步改 URL（先保存新 URL 留空 key，再触发探测/请求）套取旧网关凭据。
+        from qxc_credentials import write_credentials
+
+        write_credentials({"QXC_LLM_API_KEY": ""})
+        payload.pop("extra_headers", None)
+    if origin_changed and "extra_headers" in payload:
+        payload.pop("extra_headers", None)
     if web_search_enabled is not None:
         payload["web_search_enabled"] = bool(web_search_enabled)
     if extra_value is not None:
@@ -655,34 +743,139 @@ def save_llm_config(base_url: str | None = None, api_key: str | None = None, *,
 
 
 
-def test_llm_config(base_url: str | None = None, api_key: str | None = None) -> dict:
-    """连通性自检：请求 {base_url}/models（OpenAI 兼容探测端点），不回显密钥。"""
+def _url_origin(url: str) -> tuple[str, str, int] | None:
+    """提取 HTTP(S) URL 的 (scheme, hostname, port) 规范同源三元组（拒绝空白与凭据段）。"""
+    from urllib.parse import urlsplit
+
+    raw = (url or "").strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        return None
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, int(port))
+
+
+class _CrossOriginRedirectBlocked(Exception):
+    """测试模型连接时目标网关返回跨源 30x 重定向，拒绝携带凭据自动跳转。"""
+
+
+def test_llm_config(
+    base_url: str | None = None,
+    api_key: str | None = None,
+    *,
+    preset_id: str | None = None,
+) -> dict:
+    """连通性自检：请求 {base_url}/models（OpenAI 兼容探测端点），不回显密钥。
+
+    安全约束：
+    - 完整接入 llm_presets 的静态 SSRF 校验与 DNS 多记录校验（阻断私网、环回、链路本地、云元数据等非公网单播 IP，
+      仅豁免受保护端口之外的本机环回 Ollama）；
+    - 仅当测试地址与已保存网关地址完全同源（scheme/host/port 一致）时，才允许复用已保存密钥与
+      extra_headers；切换网关地址但留空密钥时明确拒绝，防止误把旧密钥发往其他网关；
+    - 禁止 urllib 在 30x 重定向时自动把 Authorization / 自定义头转发到不同源地址；
+    - 响应体严格有界读取（上限 2MB），超限立即中止报错防内存耗尽。
+    """
     import urllib.error
     import urllib.request
 
+    from . import llm_presets
     from ..engine.direct_llm import provider_extra_headers
     from ..engine.dsh_runner import DEFAULT_LLM_BASE_URL, _llm_file_config, _llm_provider
 
-    base = (base_url or os.environ.get("QXC_LLM_BASE_URL") or DEFAULT_LLM_BASE_URL).strip().rstrip("/")
+    file_cfg = _llm_file_config()
+    saved_base = (
+        str(file_cfg.get("base_url") or "")
+        or os.environ.get("QXC_LLM_BASE_URL")
+        or DEFAULT_LLM_BASE_URL
+    ).strip().rstrip("/")
+    base = (base_url or saved_base).strip().rstrip("/")
     if not _BASE_URL_RE.match(base):
         return {"ok": False, "error": "网关地址必须是 http(s):// 开头的合法 URL"}
-    key = (api_key or _engine_api_key()).strip()
-    if not key:
-        return {"ok": False, "error": "尚未配置访问密钥"}
 
-    file_cfg = _llm_file_config()
+    target_origin = _url_origin(base)
+    saved_origin = _url_origin(saved_base)
+    if target_origin is None:
+        return {"ok": False, "error": "网关地址格式无效，请检查协议、主机名与端口"}
+
+    is_ollama = llm_presets._is_ollama_target(base, preset_id)
+    allow_local_loopback = (
+        is_ollama
+        if preset_id
+        else llm_presets._is_allowed_local_loopback_gateway(base)
+    )
+    static_err = llm_presets._validate_probe_target_static(base, is_ollama=allow_local_loopback)
+    if static_err:
+        return {"ok": False, "error": static_err}
+
+    same_origin = bool(saved_origin is not None and target_origin == saved_origin)
+
+    provided_key = (api_key or "").strip()
+    if provided_key:
+        key = provided_key
+    elif same_origin:
+        key = _engine_api_key().strip()
+    elif is_ollama:
+        key = "ollama"
+    else:
+        return {
+            "ok": False,
+            "error": "已修改网关地址，请填写新网关的访问密钥后再测试（安全策略禁止向不同源网关复用已保存密钥）",
+        }
+    if not key:
+        if is_ollama:
+            key = "ollama"
+        else:
+            return {"ok": False, "error": "尚未配置访问密钥"}
+
+    # 仅字面量 localhost 允许解析至环回；外部域名若解析至 127.0.0.1 一律按 DNS Rebinding 阻断
+    dns_allow_loopback = allow_local_loopback and target_origin[1] == "localhost"
+    dns_err = llm_presets._validate_probe_target_dns(base, is_ollama=dns_allow_loopback)
+    if dns_err:
+        return {"ok": False, "error": dns_err}
+
+    custom_headers = (
+        file_cfg.get("extra_headers")
+        if same_origin and isinstance(file_cfg.get("extra_headers"), dict)
+        else None
+    )
     extra = provider_extra_headers(
         base,
-        provider=_llm_provider(),
-        custom_headers=file_cfg.get("extra_headers") if isinstance(file_cfg.get("extra_headers"), dict) else None,
+        provider=_llm_provider() if same_origin else "",
+        custom_headers=custom_headers,
     )
     req = urllib.request.Request(
         f"{base}/models",
         headers={"Authorization": f"Bearer {key}", **extra},
     )
+
+    class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req_obj, fp, code, msg, headers, newurl):
+            if _url_origin(newurl) != target_origin:
+                raise _CrossOriginRedirectBlocked("跨源重定向已阻断")
+            return super().redirect_request(req_obj, fp, code, msg, headers, newurl)
+
+    opener = urllib.request.build_opener(_SameOriginRedirectHandler())
+    max_bytes = llm_presets.MAX_PROBE_RESPONSE_BYTES
     try:
-        with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310 - 地址由本机用户显式配置
-            payload = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        with opener.open(req, timeout=8) as resp:  # noqa: S310 - 已通过同源、静态 SSRF 与 DNS 多记录校验
+            raw = resp.read(max_bytes + 1)
+            if len(raw) > max_bytes:
+                return {"ok": False, "error": "模型探测响应体积超过 2MB 上限，已中止读取"}
+            loaded = json.loads(raw.decode("utf-8", "replace") or "{}")
+            payload = loaded if isinstance(loaded, dict) else {}
+    except _CrossOriginRedirectBlocked:
+        return {"ok": False, "error": "目标网关返回跨源重定向，出于安全策略已拒绝携带密钥自动跳转"}
     except urllib.error.HTTPError as e:
         return {"ok": False, "status": e.code, "error": f"网关返回 HTTP {e.code}"}
     except Exception as e:  # noqa: BLE001
@@ -691,9 +884,7 @@ def test_llm_config(base_url: str | None = None, api_key: str | None = None) -> 
     raw_items = [m for m in (payload.get("data") or []) if isinstance(m, dict) and m.get("id")]
     ids = [m.get("id") for m in raw_items]
     if raw_items:
-        from . import llm_presets
-
-        llm_presets.record_discovered_models(base, raw_items)
+        llm_presets.record_discovered_models(base, raw_items, preset_id=preset_id)
     return {"ok": True, "status": 200, "model_count": len(ids), "models": ids[:20]}
 
 

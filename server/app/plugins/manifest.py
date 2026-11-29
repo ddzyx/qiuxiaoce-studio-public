@@ -2,8 +2,9 @@
 
 所属：server/app/plugins。
 职责：
-- validate()：把清单校验并规范化成内部结构；不合规一律抛 PluginError（kind 表达原因），
-  不做「缺字段就默认值」的兜底——清单错了就是包错了，静默兜底只会让用户装上一个永不生效的插件。
+- validate()：把清单校验并规范化成内部结构；不合规一律抛 PluginError / ManifestError（kind 表达原因），
+  不做「缺字段就默认值」的兜底——清单错了就是包错了，静默兜底只会让用户装上一个永不生效的插件；
+  默认拒绝外部插件使用 `builtin-*` / `official-*` 内置与官方保留 ID。
 - level()：等级由组件推导（L2 = 有 mcp，L3 = 有 backend/frontend，其余 L1），
   等于「组件里的最高等级」，不信任清单自称的 level。
 - secret_keys()：清单只写密钥短名（如 API_KEY），实际键名统一加前缀
@@ -26,6 +27,9 @@ from .errors import PluginError
 MANIFEST_FILENAME = "qxc-plugin.json"
 # 插件 id：小写 kebab（与引擎 skill 目录名同一套命名，避免装上永远不生效）
 ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+# 内置与官方保留标识：仅供随发行版分发的内置/官方插件自身使用，外部插件一律禁止冒用
+RESERVED_ID_PREFIXES = ("builtin-", "official-")
+RESERVED_IDS = frozenset({"builtin-demo", "builtin-qxc-cloud", "official-local-import"})
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 # 密钥短名（插件侧读的环境变量名）
 SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
@@ -36,6 +40,19 @@ _LIST_COMPONENTS = ("skills", "agents", "prompts", "rules", "dicts", "report_pro
 _KNOWN_COMPONENTS = _LIST_COMPONENTS + ("mcp", "backend", "frontend")
 _DATASOURCE_SPEC = "qxc.datasource.v1"
 _MCP_KINDS = ("tool", "datasource")
+
+
+class ManifestError(PluginError):
+    """清单结构或保留标识校验异常（继承 PluginError，路由层按 kind 映射稳定错误码）。"""
+
+    def __init__(self, message: str, kind: str = "id"):
+        super().__init__(message, kind=kind)
+
+
+def is_reserved_id(plugin_id: Any) -> bool:
+    """判断插件 id 是否命中内置或官方保留前缀与保留集合。"""
+    clean = str(plugin_id or "").strip().lower()
+    return bool(clean) and (clean in RESERVED_IDS or clean.startswith(RESERVED_ID_PREFIXES))
 
 
 def current_studio_version() -> tuple[int, int, int]:
@@ -77,15 +94,16 @@ def _rel_path(value: Any, field: str) -> str:
     return norm
 
 
-def validate(manifest: Any) -> dict:
+def validate(manifest: Any, *, allow_reserved_id: bool = False) -> dict:
     """校验并规范化清单。
 
     Args:
         manifest: 已解析的 JSON 对象。
+        allow_reserved_id: 是否允许内置/官方保留 id（仅随发行版分发的内置扫描入口传 True）。
     Returns:
         规范化后的清单字典（组件路径已统一成 POSIX 相对路径）。
     Raises:
-        PluginError: kind=manifest / id / skill_name / studio / license / secret_name。
+        ManifestError / PluginError: kind=manifest / id / skill_name / studio / license / secret_name。
     """
     if not isinstance(manifest, dict):
         raise PluginError(f"{MANIFEST_FILENAME} 不是 JSON 对象", kind="manifest")
@@ -104,6 +122,11 @@ def validate(manifest: Any) -> dict:
     if not (2 <= len(plugin_id) <= 64) or not ID_RE.match(plugin_id):
         raise PluginError(
             f"插件 id 不合法：{plugin_id or '空'}（2-64 位小写字母数字，单个连字符分隔）",
+            kind="id",
+        )
+    if not allow_reserved_id and is_reserved_id(plugin_id):
+        raise ManifestError(
+            f"插件 id {plugin_id!r} 为内置/官方保留标识（builtin-* / official-*），不可用于外部插件",
             kind="id",
         )
     version = _need_str(manifest.get("version"), "version")
@@ -222,8 +245,19 @@ def validate(manifest: Any) -> dict:
         slots = frontend.get("slots") or []
         if not isinstance(slots, list) or not all(isinstance(s, str) and s.strip() for s in slots):
             raise PluginError("components.frontend.slots 必须是非空字符串数组", kind="manifest")
+        raw_entry = _rel_path(frontend.get("entry"), "components.frontend.entry")
+        # 剔除 ./ 等冗余段后规范化，强制要求入口位于独立子目录（如 frontend/dist/index.js），
+        # 防止 ui_root() 退化为插件根目录从而暴露 qxc-plugin.json 或 backend.py。
+        entry_parts = [p for p in raw_entry.split("/") if p not in ("", ".")]
+        fe_entry = "/".join(entry_parts)
+        if "/" not in fe_entry:
+            raise PluginError(
+                f"components.frontend.entry 必须位于独立子目录（如 frontend/dist/index.js），"
+                f"不得直接放在插件根目录：{raw_entry}",
+                kind="manifest",
+            )
         components["frontend"] = {
-            "entry": _rel_path(frontend.get("entry"), "components.frontend.entry"),
+            "entry": fe_entry,
             "slots": [s.strip() for s in slots],
         }
 
@@ -266,13 +300,13 @@ def validate(manifest: Any) -> dict:
     return out
 
 
-def parse(text: str) -> dict:
-    """解析并校验清单文本。"""
+def parse(text: str, *, allow_reserved_id: bool = False) -> dict:
+    """解析并校验清单文本（allow_reserved_id 仅内置插件扫描入口置 True）。"""
     try:
         raw = json.loads(text)
     except json.JSONDecodeError as e:
         raise PluginError(f"{MANIFEST_FILENAME} 不是合法 JSON：第 {e.lineno} 行 {e.msg}", kind="manifest") from e
-    return validate(raw)
+    return validate(raw, allow_reserved_id=allow_reserved_id)
 
 
 def level(manifest: dict) -> int:

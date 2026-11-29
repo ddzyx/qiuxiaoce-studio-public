@@ -70,7 +70,7 @@ server/.venv/bin/python scripts/qxc_plugin.py sign dist/acme-pre-match-1.0.0.zip
 
 可选工具（不实现就在 `ds_capabilities.unsupported_tools` 里如实声明，**不要做空实现**）：
 `get_team_injuries`、`get_team_squad`、`get_fixture_odds`、`get_odds_movements`、
-`get_match_pack`、`get_standings`
+`get_match_pack`、`get_standings`、`get_league_topscorers`、`get_league_topassists`
 
 每个工具的参数名、返回字段都在 `schemas/datasource.v1.json` 里写死了，几个关键口径：
 

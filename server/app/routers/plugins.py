@@ -279,10 +279,15 @@ async def _do_store_install_cloud(request: Request, body: StoreSlugBody):
     except PluginError as e:
         raise plugin_failure(e, body.slug) from e
     reset = reset_engine(request)
+    sig_note = (
+        "云端包已通过摘要与签名校验并挂载"
+        if entry.get("signed")
+        else "云端包已在开发者模式下跳过签名校验并挂载（未签名）"
+    )
     return ok(
         installer.describe(entry),
         msg=f"已安装插件 {entry['id']} {entry['version']}",
-        ai_note=f"云端包已通过摘要与签名校验并挂载；{_reload_note(reset)}",
+        ai_note=f"{sig_note}；{_reload_note(reset)}",
     )
 
 

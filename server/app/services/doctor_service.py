@@ -49,15 +49,59 @@ def _check_db() -> dict:
         }
 
 
-def _check_engine_config() -> dict:
-    """引擎 LLM 凭据是否配置（缺凭据则推演无法启动）。"""
+def _safe_base_url(raw_url: str) -> str:
+    """脱敏网关 URL（剥离 userinfo、query 与 fragment，只保留协议/主机端口/路径）。"""
+    from urllib.parse import urlsplit
+
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
     try:
+        p = urlsplit(s)
+        host = p.hostname or ""
+        if not p.scheme or not host:
+            return s.split("?", 1)[0].split("#", 1)[0]
+        port = f":{p.port}" if p.port else ""
+        return f"{p.scheme}://{host}{port}{p.path}"
+    except Exception:  # noqa: BLE001
+        return s.split("?", 1)[0].split("#", 1)[0]
+
+
+def _check_engine_config() -> dict:
+    """引擎 LLM 凭据及联网能力自检（缺凭据报错，未开启或不支持联网报警告）。"""
+    try:
+        from . import llm_presets
         from ..engine.dsh_runner import _load_llm_config
 
         base_url, _, model = _load_llm_config(settings_service.effective_model())
+        safe_url = _safe_base_url(base_url)
+        llm_cfg = settings_service.get_llm_config()
+        matched = llm_presets.match_preset_by_url(base_url)
+        if matched and matched.get("web_search_support") == "none":
+            return {
+                "key": "engine_config",
+                "level": "warn",
+                "title": "当前模型不支持联网",
+                "detail": (
+                    f"已配置 {model} @ {safe_url}，但「{matched['name']}」无实时联网搜索能力，"
+                    "临场伤停与赛前最新消息无法核实；正式研究建议切换为支持联网的厂商"
+                ),
+                "action": "settings",
+            }
+        if not llm_cfg.get("web_search_enabled"):
+            return {
+                "key": "engine_config",
+                "level": "warn",
+                "title": "未开启联网核实",
+                "detail": (
+                    f"已配置 {model} @ {safe_url}，但当前「联网搜索」开关已关闭；"
+                    "赛前分析无法核实临场阵容与伤停资讯，请在模型配置中开启并核对联网参数"
+                ),
+                "action": "settings",
+            }
         return {
             "key": "engine_config", "level": "ok", "title": "模型网关",
-            "detail": f"已配置：{model} @ {base_url}",
+            "detail": f"已配置：{model} @ {safe_url}（已开启联网配置）",
         }
     except Exception as e:  # noqa: BLE001
         return {
@@ -282,6 +326,19 @@ def metrics() -> dict:
         engine_model = settings_service.effective_model() or None
         engine_configured = False
 
+    today_credits_used = 0
+    today_credits_saved = 0
+    today_cloud_calls = 0
+    try:
+        from . import credit_log_service
+
+        c_today = credit_log_service.today_totals()
+        today_credits_used = int(c_today.get("credits_charged") or 0)
+        today_credits_saved = int(c_today.get("credits_saved") or 0)
+        today_cloud_calls = int(c_today.get("total_calls") or 0)
+    except Exception:  # noqa: BLE001
+        pass
+
     return {
         "accuracy": accuracy,
         "hit_rate": hit_rate,
@@ -294,6 +351,9 @@ def metrics() -> dict:
         "metered": is_cloud,
         "credits_remaining": credits_remaining,
         "credits_text": credits_text,
+        "today_credits_used": today_credits_used,
+        "today_credits_saved": today_credits_saved,
+        "today_cloud_calls": today_cloud_calls,
         "engine_model": engine_model,
         "engine_configured": engine_configured,
         "scheduler_running": bool(scheduler_service.status().get("running")),

@@ -2,8 +2,7 @@
 
 前置：singleton.py 已在 8620 运行，server/.env 已配 CPA_API_KEY，MCP 8601 在跑。
 
-模式口径（2026-10-28 报告直出改造后必须显式指定）：新会话默认 mode=direct，
-而本套件验证的是引擎通路的断线重连（tool_call 等引擎事件），所以建会话后显式切到 agent。
+模式口径：新会话默认 mode=agent（深度推演），可直接验证引擎通路的断线重连（tool_call 等引擎事件）。
 直连通路的重连与停止由 tests/test_direct_chat.py 与 registry 单元覆盖。
 
 用法：
@@ -128,9 +127,9 @@ def test_disconnect_resume() -> None:
     """真实引擎：中途断线→last_seq 重连→收齐终帧；断连期间结果照常落库。"""
     print("== 2. 断线重连（真实引擎）==")
     sid = httpx.post(f"{BASE}/api/sessions", json={"title": ""}, timeout=10).json()["data"]["id"]
-    # 显式切到 agent：本段验证引擎通路的断线重连与事件分型
+    # 新会话已默认 agent，这里显式确认 mode=agent 可正常返回
     r = httpx.put(f"{BASE}/api/sessions/{sid}/mode", json={"mode": "agent"}, timeout=10)
-    check("切到 agent 模式 200", r.status_code == 200, r.text[:200])
+    check("确认 agent 模式 200", r.status_code == 200 and r.json()["data"]["mode"] == "agent", r.text[:200])
 
     # 首连：收到首个带 id 事件后立即断开（模拟网络中断）
     first_seq = 0

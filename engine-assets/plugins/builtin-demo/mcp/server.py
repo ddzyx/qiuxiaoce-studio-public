@@ -10,9 +10,9 @@ engine-assets/data-pack/football_demo.db（2 个虚构联赛、16 支虚构球�
 - 传输 stdio：由 football-data 门面以子进程方式拉起；stdout 只跑 JSON-RPC，日志一律 stderr；
 - 每个工具返回 `{data, source, coverage, ai_note}`（失败 `{data: null, source, error{type,fix}, ai_note}`）；
 - 实体 ID 一律带源前缀字符串（demo:1001 / demo:10001 / demo:101），名称只用于检索与展示；
-- 只读：不写任何文件、不联网；`get_standings` 不实现，在 ds_capabilities.unsupported_tools 里
-  如实声明；`get_match_pack` 由本插件从演示包组装标准数据包（qxc.matchpack.v1，赛前视角，
-  本场比分只放 postmatch）。
+- 只读：不写任何文件、不联网；`get_standings` / `get_league_topscorers` / `get_league_topassists` 不实现，
+  在 ds_capabilities.unsupported_tools 里如实声明；`get_match_pack` 由本插件从演示包组装标准数据包（qxc.matchpack.v1，
+  赛前视角，本场比分只放 postmatch）。
 
 数据包表名遵循 football_open_schema（无 abv2_ 前缀），SQL 仍按 ABV2 写法书写，
 经 `_adapt_demo_sql` 做「表名映射 + 占位符 %s→?」两处适配。
@@ -53,7 +53,7 @@ REQUIRED_TOOLS = [
 ]
 OPTIONAL_TOOLS = ["get_team_injuries", "get_team_squad", "get_fixture_odds",
                   "get_odds_movements", "get_match_pack"]
-UNSUPPORTED_TOOLS = ["get_standings"]
+UNSUPPORTED_TOOLS = ["get_standings", "get_league_topscorers", "get_league_topassists"]
 
 # 稳定错误码（调用方据此分支，不解析文案）
 E_NOT_FOUND = "ENTITY_NOT_FOUND"

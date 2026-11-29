@@ -98,6 +98,38 @@ NOTES = {
         "文件名非法返回 WORKSHOP_NAME_INVALID（400），文件不存在返回 WORKSHOP_ASSET_NOT_FOUND（404）。"
         "前端应直接使用 <a download> 或 window.open 触发下载，不要按 JSON 解析成功响应体。"
     ),
+    "get_routing": (
+        "返回 data：{disabled_skills, disabled_agents, bindings, scenes}，其中 scenes 列出 6 个内置业务场景"
+        "（prematch / intel / postmatch / plain / market / default_chat）的当前绑定、推荐默认与资产是否被停用标记。"
+        "该接口只读返回持久化在 wb_settings 中的用户路由配置，任何时候都不会为空。"
+        "前端「工坊 · 默认绑定」与输入框「技能 / 角色」选择器均以此为准；若需改动开关或绑定，"
+        "分别调用 PUT /api/workshop/routing/toggle 与 PUT /api/workshop/routing/bindings。"
+    ),
+    "toggle_asset": (
+        "返回 data：更新后的完整路由状态（与 GET /api/workshop/routing 同结构，外加 changed 摘要）。"
+        "允许对内置或自建 Skill / Agent 角色独立切换启用/停用，并即时同步技能链接农场与工作区角色镜像。"
+        "保留目录 user-agents 与内置主编排者 orchestrator 不允许停用（返回 WORKSHOP_RESERVED_ASSET）；"
+        "不存在的资产返回 WORKSHOP_ASSET_NOT_FOUND。"
+    ),
+    "update_routing_bindings": (
+        "返回 data：更新后的完整路由状态。支持同时修改多个场景的默认 Skill / 专家角色，"
+        "或传 reset=true 恢复推荐默认绑定。引用不存在或当前处于停用状态的资产会被拒绝（WORKSHOP_FIELD_INVALID）。"
+        "生效顺序为：聊天输入框手动指定 > 匹配场景默认绑定 > AI 自动语义路由。"
+    ),
+    "get_asset_override_detail": (
+        "返回 data：按 kind（skill / agent / rule / report_template / prompt）与 key 读取完整资产编辑详情，"
+        "含正文与 is_builtin、customized（是否已被本机覆写）标记。若资产不存在返回 WORKSHOP_ASSET_NOT_FOUND，"
+        "系统保留宿主（user-agents / orchestrator）返回 WORKSHOP_RESERVED_ASSET。前端点卡片「编辑」按钮时先调此接口回填弹窗。"
+    ),
+    "save_asset_override": (
+        "返回 data：保存后的最新资产详情（customized=true）。对内置资产的修改一律落盘至数据根 user-assets/overrides/ "
+        "或 wb_settings，绝不修改 engine-assets/ 源码，同时即时同步技能链接农场、角色工作区镜像与规则派生 patch 缓存。"
+        "字段不合法或触发保留保护时返回 WORKSHOP_FIELD_INVALID / WORKSHOP_RESERVED_ASSET。"
+    ),
+    "reset_asset_override": (
+        "返回 data：删除指定内置资产的本地覆写并还原为随版内置默认内容后的完整详情（customized=false），"
+        "同步恢复技能链接农场、工作区镜像与规则 patch 缓存。非内置或不存在项分别返回 WORKSHOP_FIELD_INVALID / WORKSHOP_ASSET_NOT_FOUND。"
+    ),
     "submit_plugin": (
         "将选定的本地自建资产在临时目录组装为合规插件包、完成本地合规审计后，调用商店服务提交到云商店审核（支持新插件首次提交"
         "与同 id 自动追加版本）。成功返回云端受理结果（含 plugin/version/status 等审核字段）与本次生成的 manifest。"

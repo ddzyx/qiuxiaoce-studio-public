@@ -50,7 +50,7 @@ FORBIDDEN_TOP_DIRS = {"cloud", ".githooks"}
 # 导出后直接清理的构建/依赖杂物（不含 data/docs/local 等禁止路径）
 PRUNE_COMPONENT_DIRS = {"node_modules", ".venv", ".venv-build", "__pycache__", "dist-release"}
 # 顶层必须存在的文件（发行包的"自我说明"）
-REQUIRED_TOP_FILES = ("VERSION", "start.sh", "start.bat", "update.sh", "update.bat", "README.md")
+REQUIRED_TOP_FILES = ("VERSION", "start.sh", "start.bat", "update.sh", "update.bat", "README.md", "rescue.html")
 # 发行包必须自带的启动/更新入口（ref 里缺失时从工作树补入，见 ensure_launcher_files）
 LAUNCHER_FILES = ("VERSION", "start.sh", "start.bat", "update.sh", "update.bat")
 # 需要保留可执行位的脚本
@@ -73,11 +73,11 @@ def repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
-def read_version(root: Path) -> str:
-    """读取根目录 VERSION 的单行版本号；缺失或格式异常直接失败。"""
-    version_file = root / "VERSION"
+def read_version(target_root: Path) -> str:
+    """读取指定目录根 VERSION 的单行版本号；缺失或格式异常直接失败。"""
+    version_file = target_root / "VERSION"
     if not version_file.is_file():
-        fail(f"缺少版本文件 {version_file}（发行包必须以仓库根 VERSION 为准）")
+        fail(f"缺少版本文件 {version_file}（发行包必须以导出 ref 内的 VERSION 为准）")
     lines = [line.strip() for line in version_file.read_text(encoding="utf-8").splitlines()]
     lines = [line for line in lines if line]
     if len(lines) != 1:
@@ -86,6 +86,70 @@ def read_version(root: Path) -> str:
     if not all(ch.isalnum() or ch in ".-+" for ch in version):
         fail(f"VERSION 内容不是合法版本号：{version}")
     return version
+
+
+def git_rev_parse(root: Path, ref: str) -> str:
+    """解析 git ref 对应的完整提交 SHA。"""
+    res = run(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], root)
+    if res.returncode != 0:
+        fail(f"无法解析 git ref {ref!r}：{(res.stderr or res.stdout).strip()}")
+    return res.stdout.strip()
+
+
+def assert_clean_for_release(root: Path, ref: str, *, allow_worktree: bool, dist_override: str) -> None:
+    """校验待打包 ref 与当前工作树的一致性，防止产生源码与前端/版本号错配的混版 ZIP。"""
+    ref_sha = git_rev_parse(root, ref)
+    head_sha = git_rev_parse(root, "HEAD")
+
+    # 1. 默认打 HEAD 且未开启 --allow-worktree 时，工作树若有未提交受跟踪改动必须阻断
+    if not allow_worktree and ref_sha == head_sha:
+        dirty = run(["git", "status", "--porcelain", "--untracked-files=no"], root)
+        if dirty.returncode == 0 and dirty.stdout.strip():
+            fail(
+                "当前工作树存在未提交改动，git archive 只会导出旧提交内容。"
+                "请先提交候选版本后再打包（仅本地调试可传 --allow-worktree）。"
+            )
+
+    # 2. 若显式复用工作树预构建的 --dist，在严格模式下必须确认 ref 与当前工作树 web/ 及 VERSION 完全一致
+    if dist_override and not allow_worktree:
+        if ref_sha != head_sha:
+            fail(
+                f"指定了外部 --dist ({dist_override})，但 --ref {ref} ({ref_sha[:8]}) 不是当前 HEAD ({head_sha[:8]})，"
+                "无法保证前端产物与源码来自同一提交。请省略 --dist 让脚本在干净导出目录内现场构建前端。"
+            )
+        diff_web = run(["git", "diff", "--quiet", ref, "--", "web", "VERSION"], root)
+        untracked_web = run(["git", "ls-files", "--others", "--exclude-standard", "--", "web/src", "web/public", "web/package.json"], root)
+        if diff_web.returncode != 0 or (untracked_web.stdout or "").strip():
+            fail(
+                "工作树中的 web/ 或 VERSION 与目标 ref 不一致，禁止直接拷贝工作树 web/dist（会导致混版包）。"
+                "请先提交改动，或省略 --dist 从同一提交干净构建。"
+            )
+
+
+def build_dist_in_export(export_dir: Path) -> int:
+    """在同一份干净导出目录 export_dir/web 内执行 npm ci && npm run build，并清理临时 node_modules。"""
+    web_dir = export_dir / "web"
+    if not (web_dir / "package.json").is_file():
+        fail(f"导出目录缺少前端工程：{web_dir / 'package.json'}")
+    npm_cmd = shutil.which("npm")
+    if not npm_cmd:
+        fail("本机未找到 npm，无法从干净提交构建前端（如在离线环境已从同一提交预构建，可显式传 --dist web/dist）")
+    say("从同一份干净导出目录构建前端（npm ci && npm run build）…")
+    ci_res = run([npm_cmd, "ci"], web_dir)
+    if ci_res.returncode != 0:
+        detail = (ci_res.stderr or ci_res.stdout or "").strip()[-800:]
+        fail(f"干净导出目录执行 npm ci 失败：{detail}")
+    build_res = run([npm_cmd, "run", "build"], web_dir)
+    if build_res.returncode != 0:
+        detail = (build_res.stderr or build_res.stdout or "").strip()[-800:]
+        fail(f"干净导出目录执行 npm run build 失败：{detail}")
+    nm_dir = web_dir / "node_modules"
+    if nm_dir.exists():
+        shutil.rmtree(nm_dir)
+    dist_dir = web_dir / "dist"
+    if not (dist_dir / "index.html").is_file():
+        fail(f"前端构建完成但缺少 {dist_dir / 'index.html'}")
+    return sum(1 for path in dist_dir.rglob("*") if path.is_file())
 
 
 def run(cmd: list, cwd: Path) -> subprocess.CompletedProcess:
@@ -298,21 +362,24 @@ def verify_zip(zip_path: Path) -> list:
 
 
 def main(argv: list = None) -> int:
-    """入口：导出 → 剪裁 → 并入前端 → 审计 → 打包 → 校验 → 解压复核。"""
-    parser = argparse.ArgumentParser(description="构建球小策 Studio 发行版 zip（含凭据审计闸门）。")
+    """入口：校验 → 导出 → 读取 ref 版本 → 同提交构建/并入前端 → 审计 → 打包 → 校验 → 解压复核。"""
+    parser = argparse.ArgumentParser(description="构建球小策 Studio 发行版 zip（含防混版与凭据审计闸门）。")
     parser.add_argument("--ref", default="HEAD", help="要打包的 git ref（默认 HEAD）")
     parser.add_argument("--out-dir", default="dist-release", help="输出目录（默认 dist-release）")
-    parser.add_argument("--dist", default="web/dist", help="已构建的前端产物目录（默认 web/dist）")
+    parser.add_argument(
+        "--dist",
+        default="",
+        help="可选：复用已构建的前端产物目录（留空则自动在干净导出目录内从同一提交执行 npm ci && npm run build）",
+    )
     parser.add_argument("--work-dir", default="", help="导出用的临时目录（默认系统临时目录）")
     parser.add_argument("--keep-workdir", action="store_true", help="保留导出目录便于排查")
     parser.add_argument("--allow-worktree", action="store_true",
-                        help="ref 缺少启动/更新入口时从工作树补入（仅本地测试；正式发布必须先提交再打包）")
+                        help="允许跳过工作树干净度校验并在 ref 缺失启动入口时补入（仅本地测试；正式发布禁用）")
     parser.add_argument("--skip-audit", action="store_true", help="跳过凭据审计（仅本地调试，禁止用于发布）")
     args = parser.parse_args(argv)
 
     root = repo_root()
-    version = read_version(root)
-    say(f"构建发行包：版本 {version}，ref {args.ref}")
+    assert_clean_for_release(root, args.ref, allow_worktree=args.allow_worktree, dist_override=args.dist)
 
     work_parent = Path(args.work_dir).expanduser() if args.work_dir else None
     temp_dir = Path(tempfile.mkdtemp(prefix="qxc-release-", dir=str(work_parent) if work_parent else None))
@@ -320,7 +387,11 @@ def main(argv: list = None) -> int:
     try:
         export_ref(root, args.ref, export_dir)
         files = collect_files(export_dir)
-        say(f"git archive 导出完成：{len(files)} 个跟踪文件。")
+        say(f"git archive 导出完成：{len(files)} 个跟踪文件（ref={args.ref}）。")
+
+        # 版本号严格以导出 ref 内的 VERSION 为唯一真源，绝不用工作树 VERSION 覆盖
+        version = read_version(export_dir)
+        say(f"构建发行包：版本 {version}（来自 {args.ref}:VERSION）")
 
         removed = prune(export_dir)
         if removed:
@@ -328,12 +399,20 @@ def main(argv: list = None) -> int:
         else:
             say("按发布口径剔除：无（导出内容已符合要求）")
 
-        copy_version(root, export_dir, version)
         filled = ensure_launcher_files(root, export_dir, args.allow_worktree)
         if filled:
             say("提示：ref 中没有这些发布关键文件，已从工作树补入：" + "、".join(filled))
-        dist_count = copy_dist(root, export_dir, Path(args.dist))
-        say(f"并入前端页面：{dist_count} 个文件（web/dist）。")
+
+        if args.dist:
+            dist_count = copy_dist(root, export_dir, Path(args.dist))
+            say(f"并入预构建前端页面：{dist_count} 个文件（来源 {args.dist}）。")
+        else:
+            dist_count = build_dist_in_export(export_dir)
+            say(f"同提交干净构建前端完成：{dist_count} 个文件（web/dist）。")
+
+        # 最终复核导出树 VERSION 未被意外篡改
+        if read_version(export_dir) != version:
+            fail("导出目录 VERSION 与预期版本不一致，已中止打包")
 
         files = collect_files(export_dir)
         hits = forbidden_hits(files)

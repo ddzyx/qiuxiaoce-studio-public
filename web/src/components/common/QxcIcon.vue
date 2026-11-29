@@ -267,6 +267,18 @@ const ICONS = {
     tone: 'rose',
     svg: '<rect x="5.5" y="7" width="13" height="14" rx="3" fill="url(#g-rose)"/><rect x="4" y="4.5" width="16" height="2.6" rx="1.3" fill="url(#g-slate)"/><rect x="9" y="2.2" width="6" height="2" rx="1" fill="url(#g-slate)"/><path d="M9.8 11v6M14.2 11v6" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>',
   },
+  'studio-pin': {
+    tone: 'emerald',
+    svg: '<path d="M14.5 3.6l5.9 5.9-1.8 1.8-1.4-.4-3.7 3.7.7 2.5-1.4 1.4-4-4-4.7 4.7-1.2-1.2 4.7-4.7-4-4 1.4-1.4 2.5.7 3.7-3.7-.4-1.4 1.7-1.9z" fill="url(#g-emerald)"/>',
+  },
+  'studio-archive': {
+    tone: 'gold',
+    svg: '<rect x="2.8" y="3.5" width="18.4" height="4.4" rx="1.6" fill="url(#g-gold)"/><path d="M4.2 8.8h15.6v9.8a2 2 0 0 1-2 2H6.2a2 2 0 0 1-2-2V8.8z" fill="url(#g-soft_slate)" stroke="url(#g-slate)" stroke-width="1.4"/><path d="M9.5 13h5" stroke="url(#g-forest)" stroke-width="2.1" stroke-linecap="round"/>',
+  },
+  'studio-more': {
+    tone: 'slate',
+    svg: '<circle cx="12" cy="5.5" r="1.8" fill="url(#g-slate)"/><circle cx="12" cy="12" r="1.8" fill="url(#g-slate)"/><circle cx="12" cy="18.5" r="1.8" fill="url(#g-slate)"/>',
+  },
   'studio-edit': {
     tone: 'blue',
     svg: '<path d="M16.5 3.5l4 4L9.2 18.8l-4.7.9.9-4.7L16.5 3.5z" fill="url(#g-blue)"/><path d="M14.5 5.5l4 4" stroke="#fff" stroke-width="2" stroke-linecap="round"/>',

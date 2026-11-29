@@ -225,22 +225,33 @@ const promptText = computed(() => {
     : '未知'
 
   if (activeTab.value === 'llm') {
+    const webSearchStatus = !c.engine_configured
+      ? '尚未配置模型（联网状态未知）'
+      : (c.llm_web_search_enabled
+        ? (c.llm_has_extra_body ? '已开启联网搜索且已配置附加参数' : '已开启联网开关（附加参数为 {}：依赖网关或 Bot 自动联网）')
+        : '⚠ 已关闭联网搜索（当前无法核实临场伤停与最新新闻，赛前分析强烈建议开启）')
     return [
-      '请帮我完成「球小策 Studio」的大模型接入配置：',
+      '请帮我完成「球小策 Studio」的大模型接入与联网搜索配置：',
       '',
       '【当前环境】',
       `- 项目目录：${repo}`,
       `- 当前模型状态：${modelStatus}`,
+      `- 当前联网核实状态：${webSearchStatus}`,
       `- 凭据与环境变量说明：${docs.env_ref || DEFAULT_DOCS.env_ref}`,
       `- 仓库规则文件：${docs.rules || DEFAULT_DOCS.rules}`,
       '',
+      '【各厂商联网搜索配置要点（供你帮我核对）】',
+      '- DeepSeek 官方（推荐默认）：Base URL https://api.deepseek.com/v1，模型 deepseek-flash，extra_body={"tools":[{"type":"deepseek_web_search","name":"deepseek_web_search"}]}',
+      '- 智谱开放平台：Base URL https://open.bigmodel.cn/api/paas/v4，模型 glm-4.7-flash，extra_body={"tools":[{"type":"web_search","web_search":{"enable":true,"search_engine":"search_pro","search_result":true}}]}',
+      '- 阿里云百炼：Base URL https://dashscope.aliyuncs.com/compatible-mode/v1，模型 qwen-plus，extra_body={"enable_search":true}',
+      '- 豆包（火山方舟）：普通模型不自动联网，需在方舟控制台建开启「联网内容插件」的 Bot 应用并将模型填为 bot-xxx，extra_body={}',
+      '- Gemini 专用：{"tools":[{"google_search":{}}]}；Kimi K2 旧版：{"tools":[{"type":"builtin_function","function":{"name":"$web_search"}}]}（K3.1 已下线该参数，仅可填 {}）；Grok：{"search_parameters":{"mode":"on"}}；OpenRouter：{"plugins":[{"id":"web"}]}',
+      '- 硅基流动 / 本机 Ollama：不支持实时联网搜索（正式赛前分析不建议使用）',
+      '',
       '【请你这样帮我】',
-      '1. 先用大白话跟我解释为什么本地运行需要自己配置 API Key（因为软件跑在我的电脑上，不会连官方托管服务器）。',
-      '2. 推荐并手把手带我二选一完成配置：',
-      '   - 方案 A（推荐默认）：DeepSeek 官方（Base URL: https://api.deepseek.com/v1，模型 deepseek-flash）',
-      '   - 方案 B（0 元体验）：智谱 GLM 免费模型（Base URL: https://open.bigmodel.cn/api/paas/v4，模型 glm-4.7-flash）',
-      '   - 方案 C（本机离线）：Ollama 本地模型（Base URL: http://127.0.0.1:11434/v1，无需真实密钥）',
-      '3. 引导我在界面「系统设置 → 模型与外观」或顶栏「引擎」按钮中粘贴密钥并点击「测试连接」。',
+      '1. 先用大白话跟我解释为什么本地运行需要自己配置 API Key，以及为什么必须开启联网搜索来核实临场伤停与最新新闻。',
+      '2. 若我使用上述官方厂商，带我在「模型配置与切换」或「新手向导」选好厂商并粘贴密钥；若我使用自定义兼容网关（如反代），请根据我实际选用的上游模型帮我核对 `web_search_enabled=true` 与匹配的 `extra_body` 参数模板。',
+      '3. 引导我在界面「系统设置 → 模型与外观」或「大模型配置与切换」中测试连接并保存生效。',
       '',
       '【安全底线（必须遵守）】',
       '- 不要让我把明文 API Key 发进聊天框，也绝不要把真实密钥写入任何代码、JSON 或 Git 提交。',
@@ -249,6 +260,11 @@ const promptText = computed(() => {
   }
 
   if (activeTab.value === 'troubleshoot') {
+    const webLine = !c.engine_configured
+      ? '未配置模型'
+      : (c.llm_web_search_enabled
+        ? `已开启（${c.llm_has_extra_body ? '已配置 extra_body 参数' : 'extra_body 为 {}'}）`
+        : '⚠ 已关闭（会导致“未联网核实”，临场伤停与最新新闻无法查证）')
     const issueLines = c.issues?.length
       ? c.issues.map((i) => `  - [${i.level}] ${i.issue_id}: ${i.title} — ${i.detail}`)
       : ['  - 当前未发现显著阻塞项（请结合我补充的具体现象继续排查）']
@@ -261,6 +277,7 @@ const promptText = computed(() => {
       `- 日志目录：${logDir}`,
       `- 当前主数据源：${dsText}`,
       `- 模型状态：${modelStatus}`,
+      `- 联网核实状态：${webLine}`,
       `- 排障手册：${docs.troubleshoot || DEFAULT_DOCS.troubleshoot}`,
       `- 规则文件：${docs.rules || DEFAULT_DOCS.rules}`,
       '',
@@ -269,11 +286,12 @@ const promptText = computed(() => {
       '',
       '【请你这样排查】',
       '1. 先阅读排障手册与项目规则，不要猜测原因。',
-      '2. 检查日志目录中的最新错误日志，并调用只读自检接口核对状态：',
+      '2. 若提示「未联网核实」或联网参数报 HTTP 400/422，请核查 `GET /api/settings/llm` 中的 `web_search_enabled` 与 `extra_body` 是否与当前上游模型严格匹配（DeepSeek 用 `deepseek_web_search`、智谱用 `web_search`、通义用 `enable_search:true`、Gemini 用 `google_search`、Kimi K2 用 `$web_search`、Grok 用 `search_parameters`、代理托管或 Kimi K3.1 用 `{}`）。',
+      '3. 检查日志目录中的最新错误日志，并调用只读自检接口核对状态：',
       '   - GET /api/system/checks?depth=deep',
       '   - GET /api/system/credentials-check（只返回键名状态，不输出密钥值）',
-      '3. 定位根本原因后再动手修复；若需改后端或前端代码，改完请运行对应测试与前端构建（cd web && npm run build）。',
-      '4. 严格遵守 AGENTS.md 凭据纪律，禁止把密钥写入代码或提交。',
+      '4. 定位根本原因后再动手修复；若需改后端或前端代码，改完请运行对应测试与前端构建（cd web && npm run build）。',
+      '5. 严格遵守 AGENTS.md 凭据纪律，禁止把密钥写入代码或提交。',
       '',
       '【我遇到的具体现象】',
       '[在这里补充你看到的报错或异常现象]',

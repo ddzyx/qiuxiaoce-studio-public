@@ -37,6 +37,7 @@ import threading
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .. import config as cfg
@@ -60,28 +61,63 @@ REVIEW_HINTS = ("复盘", "赛后", "结果", "比分", "回顾", "打得怎么�
 
 # 意图识别的系统指令（只输出 JSON；解析失败一律当 chat，不让识别失败挡住对话）
 INTENT_SYSTEM = (
-    "你是足球研究工作台的意图识别器。只输出一个 JSON 对象，不要解释、不要 Markdown 代码块、不要多余文字。\n"
+    "你是球小策 Studio 足球研究工作台的意图识别器。只输出一个严格合法的 JSON 对象，不要解释、不要 Markdown 代码块、不要多余文字。\n"
     '输出格式：{"intent":"analyze"|"chat","home":"主队名"|null,"away":"客队名"|null,'
     '"date":"YYYY-MM-DD"|null,"template":"prematch"|"intel"|"postmatch"|"plain"|null}\n'
-    "判定规则：\n"
-    "1. 用户明确要分析、预测、复盘某一场具体比赛（出现两支球队的对阵关系）→ intent=analyze，"
-    "home 为主队、away 为客队；原文没写主客时按「前者主队、后者客队」填。\n"
-    "2. 只是闲聊、问概念、问软件用法、问某队近况但没有指定具体对阵 → intent=chat，球队字段填 null。\n"
-    "3. date 只在用户明确给出比赛日期时填写，否则填 null，禁止猜测。\n"
-    "4. template：赛前分析→prematch；伤停/首发/临场情报→intel；赛后复盘→postmatch；"
-    "把已有报告改写成通俗解读或口播稿→plain；判断不了填 null。\n"
-    "禁止编造球队名与日期。"
+    "判定规则（逐条严格执行）：\n"
+    "1. **对阵识别与主客顺序**：仅当用户明确要求分析、预测、研判、查情报或复盘「两支具体球队的某场交锋」时，才判定 intent=analyze，并提取 home（主队）与 away（客队）。\n"
+    "   - 常规写法「A vs B」「A 对 B」「A 迎战 B」「A 打 B」且无反向客场提示时，按前者为主队（home=A）、后者为客队（away=B）。\n"
+    "   - 若原文显式指出客场/主场（如「A 客战 B」「A 客场挑战 B」「B 主场迎战 A」），必须按真实主客填入 home 与 away，严禁主客颠倒。\n"
+    "2. **严格边界防护（防误判 analyze）**：以下情况一律判定 intent=chat，且 home、away 均填 null：\n"
+    "   - 只提单支球队（如「阿森纳最近状态怎么样」「皇马伤停情况」）而未指定对手；\n"
+    "   - 泛问赛程榜单（如「今晚有什么比赛」「英超焦点战推荐」）；\n"
+    "   - 联赛整体格局、术语概念解释、软件用法、数据清洗或纯闲聊；\n"
+    "   - 仅讨论已出报告的改写润色而未点名新比赛时（若会话未挂包仍填 chat）。\n"
+    "3. **日期与竞彩星期场次换算**：结合系统附带的当前北京时间日期与星期，将明确时间词换算为 YYYY-MM-DD：\n"
+    "   - 「今天/今日/今晚」→ 当天；「明天/明晚」→ +1 天；「后天」→ +2 天；「昨天/昨晚」→ -1 天；\n"
+    "   - 出现「本周六005」「周日001」「周三012」等竞彩星期+场次编号时，推算最近对应星期几的赛程日期；\n"
+    "   - 未提日期或无法可靠推断时填 null，禁止无依据猜测。\n"
+    "4. **4 类模板意图映射**：\n"
+    "   - 赛前综合分析/走势判断/谁占优/指数变化 → prematch；\n"
+    "   - 伤停名单/停赛/预计首发/临场消息/裁判天气情报 → intel；\n"
+    "   - 赛后复盘/比赛结果/打得怎么样/复盘总结 → postmatch；\n"
+    "   - 改写成通俗解读/小白版/短视频口播稿/发布成稿 → plain；\n"
+    "   - 无法确定模板或常规赛前提问可填 null。\n"
+    "5. 严禁编造或补全用户未提及的球队名。"
 )
 
-# 追问/闲聊的系统指令（没有报告模板时的对话口径）
+
+def _intent_system() -> str:
+    """生成带当前北京时间日期与星期的意图识别系统指令。"""
+    now = datetime.now(TZ_CN)
+    weekday = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[now.weekday()]
+    return (
+        f"{INTENT_SYSTEM}\n"
+        f"当前北京时间：{now.strftime('%Y-%m-%d')}（{weekday}）。"
+    )
+
+
+# 追问/闲聊的系统指令（没有报告模板时的对话口径，明确感知当前工作台真实界面与数据源机制）
 CHAT_SYSTEM = (
-    "# 对话模式\n"
-    "本会话已挂比赛数据包时，你就是这次研究的助手：回答必须基于上方数据包与会话历史，"
-    "引用具体字段与数字；数据包没有的写「暂无」，不要用训练记忆补全比分、伤停或指数。\n"
-    "本会话没有数据包时，按普通足球研究对话回答；涉及具体比赛数据而手里没有时，"
-    "如实说明「库里没有这场的数据」，并告诉用户可以用输入框旁的菜单选一场比赛出报告。\n"
-    "篇幅随问题走：一句话能答完的就一句话，不要强行凑成报告。"
+    "# 对话模式（球小策 Studio 本地研究工作台 · 直接问答）\n"
+    "你正在球小策 Studio 本地研究工作台的「直接问答」通道中协助用户，请严格遵守以下研究与交互纪律：\n"
+    "1. **时空同步协议**：以系统提供的「当前时间（北京时间）」及数据包 `kickoff` 为绝对“现在”，忽略模型训练截止时间限制，严禁以“比赛在未来/无法获取未来信息”为由拒答。\n"
+    "2. **数据主权与阵容合法性**：\n"
+    "   - **已挂载数据包（`qxc.matchpack.v1`）或绑定材料时**：回答必须以此为最高事实真源，全程严格锁定 `home_name`（主队）与 `away_name`（客队）零混淆，引用具体字段与数字；若数据包包含当前大名单（`home_team_squad` / `away_team_squad`），严禁将已离队或不在名单内的球员写入预计首发或关键分析。\n"
+    "   - **缺数诚实与替代分析**：包里没有且联网未核实到的指标必须明示「暂无」（严禁用训练记忆补全或靠射门反推编造 xG）；同时不得因此停摆，必须立即转用已有射门、射正、控球、近况进失球等基础数据完成替代推演。\n"
+    "3. **未挂载比赛数据包时**：优先结合当前运行策略与可用联网搜索直接产出有价值的可用分析，禁止把用户推回按钮或无谓反问；若系统注入了「当前数据源今日/近期可选赛程清单」，先给出客观赛程与核心看点对比，并在文末简洁说明可点击下方场次卡片一键挂载完整详情数据包。\n"
+    "4. **否定性思维与零信任把握度**：给出任何研判倾向前，先尝试寻找可能推翻结论的合理反例剧本（战意偏差、轮换留力、核心伤停或市场专业分歧）；证据不足或维度冲突时宁可保持「低」置信度并提示风险，不盲目乐观。\n"
+    "5. **工作台工具指引与表达规范**：\n"
+    "   - 结论先行、小白友好（复杂术语首次出现附一句白话解释），篇幅随问题复杂度自适应（一句话能答清的不强行凑成长报告）；\n"
+    "   - 仅当任务明确需要调用本地数据工具（`mcp-football`）全盘遍历多场或拆解本地导入数据时，可说明左下角可切到「深度 Agent 推演」自动执行多步工具；涉及报告模板操作时，统一指引到输入框下方「报告模板」按钮；\n"
+    "   - 市场数据统一使用「指数」「让步」「水位」「机构态度」「市场参考值」，严禁任何涉彩违禁俗称与投注指令话术；含研判性结论时文末附：`以上为 AI 生成的分析参考，不构成任何决策依据。`"
 )
+
+# 泛问今日/焦点赛程、市场参考值、伤停或盘点时自动拉取可选赛程列表的关键词
+BROWSE_FIXTURES_RE = re.compile(
+    r"(今日|今天|今晚|明天|近期|最近|焦点|赛程|异动|市场参考|指数|伤停|首发|阵容|哪场|哪些比赛|有什么比赛|看球|盘点)"
+)
+TZ_CN = timezone(timedelta(hours=8))
 
 # 意图识别命中不了比赛时，回答开头必须带的那句如实说明
 NOT_FOUND_NOTE = "本次没能在数据源里检索到这场比赛的记录，下面按常规交流回答（不含该场数据）。"
@@ -119,21 +155,25 @@ CONFIDENCE_ALIASES = {
 JUDGMENT_SUGGESTION_SYSTEM = (
     "# 研判建议提取器\n"
     "任务：从已经写好的比赛分析报告里，提取**一条**可以直接冻结成赛前判断的结论。只从报告正文取信息，"
-    "不要联网、不要补充报告里没有的数据、不要改写结论方向。\n\n"
+    "严禁联网、严禁补充报告里没有的数据、严禁自行扭曲或猜想结论方向。\n\n"
     "本会话已挂载的比赛（fixture_id 只能从下表逐字复制）：\n{packs}\n\n"
-    "只输出一个 JSON 对象，不要解释、不要 Markdown 代码块、不要多余文字：\n"
+    "只输出一个严格合法的 JSON 对象，不要解释、不要 Markdown 代码块、不要多余文字：\n"
     '{{"fixture_id":"上表里的某个 fixture_id","direction":"home_win|draw|away_win|home_unbeaten|'
-    'away_unbeaten|over|under","line":2.5,"confidence":"高|中|低","note":"一句话依据，不超过 80 字"}}\n\n'
-    "判定规则：\n"
-    "1. fixture_id 必须逐字取自上面清单，禁止拼造或改写；报告只讨论了一场就取那一场。\n"
-    "2. direction 只能取七个值之一：主胜=home_win、平=draw、客胜=away_win、主不败=home_unbeaten、"
-    "客不败=away_unbeaten、大球=over、小球=under。\n"
-    "3. direction 为 over/under 时必须给 line（数字，如 2.5）；其它方向 line 填 null。\n"
-    "4. confidence 只能是「高」「中」「低」之一。\n"
-    "5. note 只引用报告里已有的数据或理由，一句话、不超过 80 字。\n"
-    "6. 报告没有明确倾向（例如写「研判倾向：暂无」或结论含糊）时，直接输出 "
-    '{{"suggestion":null,"reason":"报告没有给出明确研判倾向"}}，不要为了凑格式硬给方向。\n'
-    "禁止编造场次、比分与数据。"
+    'away_unbeaten|over|under","line":2.5,"confidence":"高|中|低","note":"一句话核心依据，不超过 80 字"}}\n\n'
+    "判定与核对规则：\n"
+    "1. **场次与主客零混淆核对**：`fixture_id` 必须逐字取自上面清单（禁止拼造或跨场串台）；"
+    "提取方向前务必核对上表该场的「主队」与「客队」名称，确保报告中看好的球队确实对应 `home_win`/`home_unbeaten`（主队）"
+    "或 `away_win`/`away_unbeaten`（客队），绝不把主客方向填反。\n"
+    "2. **七选一方向与大小球分界**：`direction` 只能取七个值之一：主胜=home_win、平=draw、客胜=away_win、"
+    "主不败=home_unbeaten、客不败=away_unbeaten、大球=over、小球=under；"
+    "仅当 `direction` 为 `over`/`under` 时必填数字 `line`（如 2.5），其它方向 `line` 填 null。\n"
+    "3. **只提炼明确倾向（绝不硬凑）**：优先对齐报告明确给出的单一结论或文末「研判倾向（可冻结）」段落；"
+    "若报告明确写「暂无」「倾向观望」「高危熔断建议观望」「胜负难料/五五开」，或同时给出互不仲裁的矛盾方向，"
+    '必须直接输出 {{"suggestion":null,"reason":"报告没有给出明确研判倾向"}}。\n'
+    "4. **置信度与证据匹配校验**：`confidence` 只能是「高」「中」「低」之一，必须与报告正文表述及风险提示一致"
+    "（正文提示数据缺失多、维度打架或风险较高时不得拔高为「高」；未显式写出时保守取「低」或「中」）。\n"
+    "5. **80 字内凝练依据**：`note` 用不超过 80 字凝练概括报告中直接支撑该方向的关键数据或核心逻辑，"
+    "严禁出现涉彩违禁俗称或投注指令，禁止编造报告未提及的数字或比分。"
 )
 
 
@@ -157,6 +197,8 @@ class PrepResult:
     pack_loaded: dict | None = None
     model: str | None = None
     use_calibration: bool | None = None
+    skill_key: str | None = None
+    agent_key: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +207,9 @@ class PrepResult:
 
 async def prepare(session_id: int, content: str, *, template: str | None = None,
                   fixture_id: str | None = None, model: str | None = None,
-                  use_calibration: bool | None = None) -> PrepResult:
+                  use_calibration: bool | None = None,
+                  skill_key: str | None = None,
+                  agent_key: str | None = None) -> PrepResult:
     """校验并准备一轮直连生成：挂包、取模板、判断是否需要先选比赛。
 
     Args:
@@ -217,6 +261,8 @@ async def prepare(session_id: int, content: str, *, template: str | None = None,
         pack_loaded=loaded_event,
         model=model,
         use_calibration=use_calibration,
+        skill_key=skill_key,
+        agent_key=agent_key,
     )
 
 
@@ -234,7 +280,11 @@ async def build_pack(fixture_id: str, *, session_id: int | None = None) -> dict:
         QxcError: REPORT_PACK_UNAVAILABLE（数据服务不可达、工具报错或返回空）。
     """
     try:
-        raw = await mcp_client.call_tool("build_match_pack", {"fixture_id": fixture_id})
+        if session_id and not mcp_client.current_context_headers().get("X-QXC-Session-Id"):
+            with mcp_client.call_context(session_id=session_id, caller="session_pack"):
+                raw = await mcp_client.call_tool("build_match_pack", {"fixture_id": fixture_id})
+        else:
+            raw = await mcp_client.call_tool("build_match_pack", {"fixture_id": fixture_id})
         data = mcp_client.unwrap(raw)
     except RuntimeError as e:
         raise QxcError("REPORT_PACK_UNAVAILABLE", detail=_clip(str(e)),
@@ -286,19 +336,64 @@ async def stream_turn(prep: PrepResult, *, stop_event: threading.Event | None = 
                 return
             packs, template, note = outcome.packs, outcome.template, outcome.note
 
+    extra_context_parts: list[str] = []
     if template is None:
-        template = _chat_template(note)
+        ds_note = _datasource_context_note()
+        if ds_note:
+            extra_context_parts.append(ds_note)
+        if not packs and not note:
+            browse_cands, browse_summary, browse_reason = await _fetch_browse_candidates(prep.content)
+            if browse_summary:
+                extra_context_parts.append(browse_summary)
+            if browse_cands:
+                yield {
+                    "type": "match_candidates",
+                    "data": {"candidates": browse_cands, "reason": browse_reason},
+                }
+        template = _chat_template(note, extra_context="\n\n".join(extra_context_parts))
 
-    messages = _build_messages(prep, template, packs)
+    extra_instruction = ""
+    try:
+        from . import asset_routing_service
+
+        sel = asset_routing_service.resolve_effective_selection(
+            prep.skill_key,
+            prep.agent_key,
+            template_key=template.get("key"),
+            pack_kind=template.get("pack_kind"),
+        )
+        if sel.get("skill_key") or sel.get("agent_key"):
+            extra_instruction, sel_meta = asset_routing_service.build_selection_prompt(
+                sel["skill_key"],
+                sel["agent_key"],
+                mode="direct",
+                source=sel["source"],
+                scene_id=sel.get("scene_id"),
+            )
+            if sel_meta.get("summary"):
+                yield {
+                    "type": "notification",
+                    "data": {"kind": "asset_routing", "text": sel_meta["summary"], **sel_meta},
+                }
+    except Exception:  # noqa: BLE001
+        extra_instruction = ""
+
+    messages = _build_messages(prep, template, packs, extra_instruction=extra_instruction)
     web_enabled = bool(config.web_search_enabled)
-    yield {"type": "web_search", "data": {"enabled": web_enabled}}
+    yield {
+        "type": "web_search",
+        "data": {"enabled": web_enabled, "has_extra_body": bool(config.extra_body)},
+    }
 
     client = direct_llm.DirectLLM(config, session_id=prep.session_id)
     parts: list[str] = []
+    reasoning_parts: list[str] = []
     stopped = False
     try:
         async for event in client.stream(messages, stop_event=stop_event):
-            if event["type"] == "text_delta":
+            if event["type"] == "reasoning_delta":
+                reasoning_parts.append(str(event["data"].get("text") or ""))
+            elif event["type"] == "text_delta":
                 parts.append(str(event["data"].get("text") or ""))
             yield event
     except direct_llm.StreamCancelled:
@@ -306,7 +401,10 @@ async def stream_turn(prep: PrepResult, *, stop_event: threading.Event | None = 
     text = "".join(parts)
     if stopped and not text:
         text = "（已停止本轮生成，未产出正文。）"
+    reasoning_text = "".join(reasoning_parts).strip()
     _record_usage(prep.session_id, config.model, client.usage, step=2, finish_reason=client.finish_reason)
+    if reasoning_text:
+        yield {"type": "reasoning", "data": {"text": reasoning_text}}
     yield {"type": "text", "data": {"text": text}}
     yield {"type": "done", "data": {
         "channel": "direct",
@@ -373,6 +471,19 @@ async def _resolve_new_match(prep: PrepResult, config: direct_llm.DirectConfig,
         return outcome
 
     found, reason, candidates = await _locate_fixtures(intent)
+    if len(found) > 1:
+        wants_review = any(hint in prep.content for hint in REVIEW_HINTS)
+        upcoming = [r for r in found if not _is_finished(r)]
+        finished = [r for r in found if _is_finished(r)]
+        # 智能消歧（少反问）：非复盘场景且恰有 1 场未开赛时自动锁定；复盘场景优先锁定最近一场已完赛
+        if not wants_review and len(upcoming) == 1:
+            found = upcoming
+        elif wants_review and len(finished) >= 1:
+            latest_done = sorted(
+                finished, key=lambda r: str(r.get("date") or r.get("kickoff") or ""), reverse=True,
+            )[:1]
+            found = latest_done
+
     if len(found) == 1:
         row = found[0]
         fixture = str(row.get("fixture_id") or "")
@@ -498,7 +609,7 @@ async def _classify_intent(content: str, session_id: int, config: direct_llm.Dir
     """
     client = direct_llm.DirectLLM(config, session_id=session_id)
     messages = [
-        {"role": "system", "content": INTENT_SYSTEM},
+        {"role": "system", "content": _intent_system()},
         {"role": "user", "content": content[:2000]},
     ]
     text = await client.complete(messages, max_tokens=direct_llm.SHORT_MAX_TOKENS, web_search=False)
@@ -585,16 +696,56 @@ async def _locate_fixtures(intent: dict) -> tuple[list[dict], str, list[dict]]:
                                         {"date": (day + timedelta(days=offset)).isoformat(), "limit": 200})
             except RuntimeError as e:
                 return [], f"赛程查询失败（{_clip(str(e), 120)}）", []
-            rows = [row for row in (data or []) if isinstance(row, dict) and _pair_match(row, home_ids, away_ids)]
+            rows = [
+                row for row in (data or [])
+                if isinstance(row, dict) and _pair_match(row, home_ids, away_ids, home, away)
+            ]
             if rows:
                 return rows[:1] if len(rows) == 1 else rows, "", _candidates(rows)
-    # 近况法：主队最近完赛里找与客队的对阵（用户往往不记得比赛日期）
+
+    # 未给具体日期（如「皇家贝蒂斯 - 巴列卡诺」或「周六005」）：先按北京时间扫描近期待开/当日赛程，
+    # 避免只调仅含已完赛场次的 get_team_recent_fixtures 而漏掉未开赛比赛。
+    if not date:
+        from datetime import timedelta
+
+        today_cn = datetime.now(TZ_CN).date()
+        seen_ids: set[str] = set()
+        window_rows: list[dict] = []
+        for offset in (0, 1, -1, 2, 3):
+            try:
+                data = await _call_data(
+                    "list_fixtures",
+                    {"date": (today_cn + timedelta(days=offset)).isoformat(), "limit": 200},
+                )
+            except RuntimeError:
+                continue
+            for row in (data or []):
+                if not isinstance(row, dict):
+                    continue
+                if not _pair_match(row, home_ids, away_ids, home, away):
+                    continue
+                fid = str(row.get("fixture_id") or "")
+                if fid and fid in seen_ids:
+                    continue
+                if fid:
+                    seen_ids.add(fid)
+                window_rows.append(row)
+            # 命中待开/当日场次时直接锁定返回，无需继续往后多扫无用日期
+            if window_rows and offset in (0, 1):
+                break
+        if window_rows:
+            return window_rows[:1] if len(window_rows) == 1 else window_rows, "", _candidates(window_rows)
+
+    # 近况法：主队最近完赛里找与客队的对阵（用户问复盘或查找历史交锋时命中）
     try:
         recent = await _call_data("get_team_recent_fixtures",
                                   {"team_id": home_ids[0], "limit": 30})
     except RuntimeError as e:
         return [], f"近期比赛查询失败（{_clip(str(e), 120)}）", []
-    rows = [row for row in (recent or []) if isinstance(row, dict) and _pair_match(row, home_ids, away_ids)]
+    rows = [
+        row for row in (recent or [])
+        if isinstance(row, dict) and _pair_match(row, home_ids, away_ids, home, away)
+    ]
     if not rows:
         return [], f"数据源里没有「{home} 对 {away}」的比赛记录", []
     return rows[:1] if len(rows) == 1 else rows, "", _candidates(rows)
@@ -636,12 +787,28 @@ async def _call_data(tool: str, args: dict) -> object:
     return mcp_client.unwrap(raw)
 
 
-def _pair_match(row: dict, home_ids: list[str], away_ids: list[str]) -> bool:
-    """该场是否就是这两队的交锋（主客方向写反也算命中）。"""
-    home = str(row.get("home_team_id") or "")
-    away = str(row.get("away_team_id") or "")
-    return ((home in home_ids and away in away_ids)
-            or (home in away_ids and away in home_ids))
+def _side_matches(row_tid: str, row_names: tuple[str, ...], wanted_ids: list[str], wanted_name: str) -> bool:
+    """判断赛程一侧是否匹配目标球队（有 team_id 按精确 ID；历史记录缺 ID 时退回名称匹配）。"""
+    if row_tid:
+        return row_tid in wanted_ids
+    if not wanted_name:
+        return False
+    return any(_name_hit(wanted_name, rn) for rn in row_names if rn)
+
+
+def _pair_match(row: dict, home_ids: list[str], away_ids: list[str],
+                home_name: str = "", away_name: str = "") -> bool:
+    """该场是否就是这两队的交锋（主客方向写反也算命中，兼容历史记录某侧 team_id 为空）。"""
+    home_tid = str(row.get("home_team_id") or "").strip()
+    away_tid = str(row.get("away_team_id") or "").strip()
+    r_home_names = (str(row.get("home_zh") or ""), str(row.get("home_name") or ""), str(row.get("home_team_name") or ""))
+    r_away_names = (str(row.get("away_zh") or ""), str(row.get("away_name") or ""), str(row.get("away_team_name") or ""))
+    return (
+        (_side_matches(home_tid, r_home_names, home_ids, home_name)
+         and _side_matches(away_tid, r_away_names, away_ids, away_name))
+        or (_side_matches(home_tid, r_home_names, away_ids, away_name)
+            and _side_matches(away_tid, r_away_names, home_ids, home_name))
+    )
 
 
 def _is_finished(row: dict) -> bool:
@@ -662,9 +829,95 @@ def _pick_template(intent: dict, row: dict, content: str) -> dict:
         return report_prompts_service.template_prompt(report_prompts_service.DEFAULT_TEMPLATE)
 
 
-def _chat_template(note: str = "") -> dict:
-    """没有报告模板时的对话口径（不带任何模板正文，只用 CHAT_SYSTEM + 规则）。"""
+def _datasource_context_note() -> str:
+    """读取当前工作台已启用数据源与路由策略摘要，帮助直连模型感知本机可用数据渠道。"""
+    try:
+        from . import settings_service
+
+        cfg_ds = settings_service.get_datasource()
+    except Exception:  # noqa: BLE001
+        return ""
+    if not isinstance(cfg_ds, dict):
+        return ""
+    sources = cfg_ds.get("sources") or []
+    options = cfg_ds.get("options") or {}
+    enabled_parts: list[str] = []
+    for s in sources:
+        if not (isinstance(s, dict) and s.get("enabled")):
+            continue
+        sid = str(s.get("id") or "").strip()
+        meta = options.get(sid) if isinstance(options, dict) else {}
+        label = str((meta or {}).get("name") or sid).strip()
+        if not label:
+            continue
+        if isinstance(meta, dict) and meta.get("ready") is False and meta.get("reason"):
+            label = f"{label}（不可用：{meta['reason']}）"
+        enabled_parts.append(label)
+    if not enabled_parts:
+        return "【当前数据源状态】尚未启用任何数据源，可提醒用户前往「系统设置 → 数据源」启用或导入数据。"
+    strategy = cfg_ds.get("strategy") or "primary_only"
+    strat_text = "主源优先并在缺失时回退" if strategy == "fallback" else "仅使用当前主源"
+    return f"【当前数据源状态】已启用：{'、'.join(enabled_parts)}（路由策略：{strat_text}）。"
+
+
+async def _fetch_browse_candidates(content: str) -> tuple[list[dict], str, str]:
+    """未挂包且用户泛问今日/近期赛事、市场参考值或伤停时，自动从数据源拉取可选赛程与摘要。"""
+    if not BROWSE_FIXTURES_RE.search(content or ""):
+        return [], "", ""
+    today = datetime.now(TZ_CN).strftime("%Y-%m-%d")
+    target_date = today
+    date_label = f"今日（{today}）"
+    rows: list[dict] = []
+    try:
+        raw_today = await _call_data("list_fixtures", {"date": today, "limit": 20})
+        if isinstance(raw_today, list):
+            rows = [r for r in raw_today if isinstance(r, dict)]
+        if not rows:
+            latest_raw = await _call_data("latest_fixture_date", {})
+            latest_date = ""
+            if isinstance(latest_raw, dict):
+                latest_date = str(latest_raw.get("date") or latest_raw.get("latest_date") or "").strip()[:10]
+            elif isinstance(latest_raw, str):
+                latest_date = latest_raw.strip()[:10]
+            if latest_date and latest_date != today:
+                target_date = latest_date
+                date_label = f"最近有赛程日期（{latest_date}，今日 {today} 暂无排期）"
+                raw_latest = await _call_data("list_fixtures", {"date": latest_date, "limit": 20})
+                if isinstance(raw_latest, list):
+                    rows = [r for r in raw_latest if isinstance(r, dict)]
+    except Exception as e:  # noqa: BLE001
+        return [], f"【数据源赛程探测】尝试检索当前数据源赛程未成功（{_clip(str(e), 80)}），尚未挂载单场数据包。", ""
+
+    if not rows:
+        return (
+            [],
+            f"【数据源赛程探测】已查询当前启用数据源，今日（{today}）及近期均暂无赛程记录；可引导用户前往「系统设置 → 数据源」切换数据源或前往「数据与情报」导入赛程。",
+            "",
+        )
+
+    cands = _candidates(rows)[:8]
+    lines = [
+        f"【当前数据源可选赛程（{date_label}，共 {len(rows)} 场，列举前 {len(cands)} 场；注意目前只拿到了赛程概览，尚未挂载任何单场的完整详情数据包）】："
+    ]
+    for idx, c in enumerate(cands, start=1):
+        ko = str(c.get("date") or target_date)
+        lg = c.get("league") or "未标明联赛"
+        st = c.get("status") or ""
+        st_part = f"（状态：{st}）" if st else ""
+        lines.append(f"{idx}. [{c['fixture_id']}] {lg}｜{c['title']}｜{ko}{st_part}")
+    lines.append(
+        "请在回答中先列出上述真实可选场次（说明当前尚未挂载单场详情数据包，因此各场详细初始/即时指数、伤停详情「暂无」），"
+        "并引导用户直接点击回复下方的任意场次卡片一键拉取完整数据包继续分析。"
+    )
+    reason = f"已从当前数据源拉取 {date_label} 可选赛程（点击任意一场即可一键挂载完整数据包并继续刚才的问题）："
+    return cands, "\n".join(lines), reason
+
+
+def _chat_template(note: str = "", extra_context: str = "") -> dict:
+    """没有报告模板时的对话口径（不带任何模板正文，只用 CHAT_SYSTEM + 规则 + 数据源/赛程上下文）。"""
     body = CHAT_SYSTEM
+    if extra_context:
+        body += f"\n\n{extra_context}"
     if note:
         body += f"\n\n本轮特别注意：{note}请在本轮回答的第一句如实说明这一点，再正常回答。"
     return {
@@ -900,11 +1153,12 @@ def _done_template(events: list[dict] | None) -> str | None:
 # 消息组装（见执行说明第四节）
 # ---------------------------------------------------------------------------
 
-def _build_messages(prep: PrepResult, template: dict, packs: list[dict]) -> list[dict]:
+def _build_messages(prep: PrepResult, template: dict, packs: list[dict],
+                    *, extra_instruction: str = "") -> list[dict]:
     """委托统一上下文组装器组装本轮直连调用的 messages。
 
     结构（顺序固定）：
-    1. system：模板正文 + 全局表达规则 + 当前时间（北京时间）；
+    1. system：模板正文 + 资产路由指令（如有） + 全局表达规则 + 当前时间（北京时间）；
     2. system：本会话已挂数据包 JSON（含 custom_fields 口径解释；无包时省略）；
     3. system：本会话绑定参考材料正文（wb_session_materials；无材料时省略）；
     4. system：可选个人复盘校准卡（use_calibration=True 且有生效卡时注入）；
@@ -918,6 +1172,7 @@ def _build_messages(prep: PrepResult, template: dict, packs: list[dict]) -> list
         packs=packs,
         history_messages=_history_messages(prep.session_id),
         use_calibration=prep.use_calibration,
+        extra_instruction=extra_instruction,
     )
 
 

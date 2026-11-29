@@ -52,20 +52,34 @@ def _source_of(plugin_dir_name: str) -> str:
 
 
 def discover() -> list[dict]:
-    """扫描内置插件目录，返回 [{id, dir, manifest, source}]（清单不合规的跳过）。"""
+    """扫描内置插件目录，返回 [{id, dir, manifest, source}]（清单不合规或越界目录跳过）。"""
     out: list[dict] = []
     root = plugins_root()
     if not root.is_dir():
         return out
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return out
     for child in sorted(root.iterdir()):
-        if not child.is_dir():
+        if not child.is_dir() or child.is_symlink():
+            continue
+        try:
+            if not child.resolve().is_relative_to(root_resolved):
+                continue
+        except OSError:
             continue
         manifest_file = child / manifest_mod.MANIFEST_FILENAME
         if not manifest_file.is_file():
             continue
         try:
-            manifest = manifest_mod.parse(manifest_file.read_text(encoding="utf-8"))
+            manifest = manifest_mod.parse(
+                manifest_file.read_text(encoding="utf-8"),
+                allow_reserved_id=True,
+            )
         except (OSError, PluginError):
+            continue
+        if manifest["id"] != child.name:
             continue
         out.append({"id": manifest["id"], "dir": child, "manifest": manifest,
                     "source": _source_of(child.name)})

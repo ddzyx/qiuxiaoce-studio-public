@@ -149,16 +149,30 @@ check("两条规则文本均已并入", "测试规则甲" in pp and "测试规�
 check("MCP insert 条目原样保留", any(isinstance(e, dict) and "insert" in e for e in parsed))
 
 rl.MERGED_PATCH = TMP / "merged.patch.yml"
+rl.WEB_TOOL_PATCH = TMP / "qxc-web-tool.patch.yml"
 rl._CACHE["key"] = None
 patches = rl.effective_patches()
-check("effective_patches 产出派生 patch", len(patches) == 1 and patches[0].endswith("merged.patch.yml"), str(patches))
+expect_web_patch = not rl.should_enable_dsh_builtin_web_search()
+check(
+    "effective_patches 产出派生 patch（含非 DeepSeek 网关联网兼容补丁）",
+    len(patches) == (2 if expect_web_patch else 1)
+    and patches[0].endswith("merged.patch.yml")
+    and (not expect_web_patch or patches[1].endswith("qxc-web-tool.patch.yml")),
+    str(patches),
+)
 check("派生文件包含规则、基础文件未被污染",
       "稳胆" not in rl.BASE_PATCH.read_text(encoding="utf-8")
       and "研判倾向" in Path(patches[0]).read_text(encoding="utf-8"))
 orig_loader = rl.load_rules_text
 rl.load_rules_text = lambda: ""
 rl._CACHE["key"] = None
-check("无规则时回退默认 patch", rl.effective_patches() == rl.DEFAULT_PATCHES)
+fallback_patches = rl.effective_patches()
+expected_fallback = (
+    rl.DEFAULT_PATCHES + (str(rl.WEB_TOOL_PATCH),)
+    if expect_web_patch
+    else rl.DEFAULT_PATCHES
+)
+check("无规则时基础项回退默认 patch（保留联网兼容补丁契约）", fallback_patches == expected_fallback, str(fallback_patches))
 rl.load_rules_text = orig_loader
 rl._CACHE["key"] = None
 

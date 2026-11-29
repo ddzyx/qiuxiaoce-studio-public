@@ -16,7 +16,7 @@
             </div>
           </div>
           <p class="qxc-page-sub">
-            赛事库 · 智能清洗导入 · 自定义字段口径 · 材料情报库
+            赛事库 · 本地标准库与缓存 · 智能清洗导入 · 自定义字段口径 · 材料情报库
           </p>
           <div class="dv-source-row">
             <span class="qxc-pill emerald">
@@ -52,6 +52,7 @@
 
       <div class="dv-tab-content">
         <FixturesExplorer v-if="activeTab === 'explorer'" :is-metered="isMetered" />
+        <DataCachePolicyPanel v-else-if="activeTab === 'cache'" />
         <SmartImportWizard v-else-if="activeTab === 'import'" />
         <CustomFieldDefsPanel v-else-if="activeTab === 'fields'" />
         <MaterialsLibrary v-else-if="activeTab === 'materials'" />
@@ -70,6 +71,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api } from '../api/client'
 import QxcIcon from '../components/common/QxcIcon.vue'
 import FixturesExplorer from '../components/data/FixturesExplorer.vue'
+import DataCachePolicyPanel from '../components/data/DataCachePolicyPanel.vue'
 import SmartImportWizard from '../components/data/SmartImportWizard.vue'
 import CustomFieldDefsPanel from '../components/data/CustomFieldDefsPanel.vue'
 import MaterialsLibrary from '../components/data/MaterialsLibrary.vue'
@@ -79,6 +81,7 @@ const router = useRouter()
 
 const tabs = [
   { key: 'explorer', name: '赛事库', icon: 'nav-matches' },
+  { key: 'cache', name: '标准库与缓存', icon: 'studio-database' },
   { key: 'import', name: '智能清洗导入', icon: 'studio-upload' },
   { key: 'fields', name: '自定义字段', icon: 'studio-list' },
   { key: 'materials', name: '材料情报库', icon: 'studio-folder' },

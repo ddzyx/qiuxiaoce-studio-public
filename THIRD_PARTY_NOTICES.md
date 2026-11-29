@@ -36,6 +36,7 @@
 | `vue-router` | `4.6.4` | MIT | 运行时依赖（前端路由） | https://router.vuejs.org |
 | `pinia` | `3.0.4` | MIT | 运行时依赖（状态管理） | https://pinia.vuejs.org |
 | `markdown-it` | `14.3.2` | MIT | 运行时依赖（Markdown 渲染） | https://github.com/markdown-it/markdown-it |
+| `dompurify` | `3.5.0` | Apache-2.0 / MPL-2.0 | 运行时依赖（帮助文档 HTML 白名单安全清洗） | https://github.com/cure53/DOMPurify |
 | `tdesign-icons-vue-next` | `0.3.7` | MIT | 运行时依赖（界面图标集） | https://github.com/Tencent/tdesign-icons |
 | `vite` | `6.4.3` | MIT | 构建期依赖（前端打包工具） | https://vite.dev |
 | `@vitejs/plugin-vue` | `6.0.9` | MIT | 构建期依赖（Vue 单文件组件编译） | https://github.com/vitejs/vite-plugin-vue |

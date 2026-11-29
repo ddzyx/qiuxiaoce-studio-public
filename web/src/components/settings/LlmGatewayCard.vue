@@ -4,8 +4,8 @@
   所属模块：web/src/components/settings/LlmGatewayCard.vue
   主要职责：
   1. 大模型接入配置（/api/settings/llm/presets + /api/settings/llm + /api/settings/workbench）：
-     厂商预设卡片联动 base_url、默认模型与兼容参数；API Key（只写不回显）、连通性测试与保存；
-     高级参数（网关微调、输出上限 max_tokens、联网搜索开关与 extra_body JSON）折叠展示；
+     厂商预设卡片联动 base_url、默认模型与联网参数；显式「联网搜索与核实参数」配置块与一键厂商模板；
+     API Key（只写不回显）、连通性测试与保存；高级参数（网关微调、输出上限 max_tokens）折叠展示；
      保存后调用 useAppStore().refreshMetrics() 联动顶栏引擎状态；
   2. 长期记忆主题文件管理（/api/settings/memory）；
   3. 工作台自定义壁纸（/api/settings/wallpaper）与 L3 插件设置插槽（settings.section）。
@@ -35,21 +35,34 @@
 
       <!-- 厂商预设卡片 -->
       <div class="preset-grid">
-        <button
+        <div
           v-for="p in presets"
           :key="p.id"
-          type="button"
+          role="button"
+          :tabindex="app.readonly ? -1 : 0"
           class="preset-card"
-          :class="{ active: selectedId === p.id }"
-          :disabled="app.readonly"
+          :class="{ active: selectedId === p.id, disabled: app.readonly }"
           @click="selectPreset(p.id)"
+          @keydown.enter.prevent="selectPreset(p.id)"
+          @keydown.space.prevent="selectPreset(p.id)"
         >
           <div class="pc-top">
             <span class="pc-name">{{ p.name }}</span>
             <span v-if="p.badge" class="qxc-pill" :class="badgeToneClass(p.badge_tone)">{{ p.badge }}</span>
           </div>
           <p class="pc-desc">{{ p.tagline }}</p>
-        </button>
+          <div v-if="p.web_search_badge || safeKeyUrl(p.key_url)" class="pc-foot">
+            <span v-if="p.web_search_badge" class="pc-ws-pill" :class="p.web_search_support || 'manual'">{{ p.web_search_badge }}</span>
+            <a
+              v-if="safeKeyUrl(p.key_url)"
+              class="pc-key-link"
+              :href="safeKeyUrl(p.key_url)"
+              target="_blank"
+              rel="noopener noreferrer"
+              @click.stop
+            >{{ p.id === 'ollama' ? '下载 Ollama ↗' : '官网领 Key ↗' }}</a>
+          </div>
+        </div>
       </div>
 
       <!-- 领 Key 指引 -->
@@ -57,9 +70,9 @@
         <div class="guide-head">
           <b>{{ selectedPreset.name }} · 获取密钥步骤</b>
           <a
-            v-if="selectedPreset.key_url"
+            v-if="selectedKeyUrl"
             class="key-link-btn"
-            :href="selectedPreset.key_url"
+            :href="selectedKeyUrl"
             target="_blank"
             rel="noopener noreferrer"
           >
@@ -101,7 +114,7 @@
         <div class="set-row">
           <label for="llm-default-model">默认模型</label>
           <select
-            v-if="!manualModel && displayModels.length && selectedPreset.id !== 'custom'"
+            v-if="!manualModel && displayModels.length"
             id="llm-default-model"
             v-model="defaultModel"
             class="qxc-select grow"
@@ -129,7 +142,7 @@
             <span>{{ discovering ? '同步中…' : '刷新最新模型' }}</span>
           </button>
           <button
-            v-if="displayModels.length && selectedPreset.id !== 'custom'"
+            v-if="displayModels.length"
             type="button"
             class="mode-toggle"
             @click="manualModel = !manualModel"
@@ -140,9 +153,19 @@
         <p v-if="syncHint" class="row-hint sync-hint">{{ syncHint }}</p>
       </div>
 
+      <!-- 联网搜索与核实参数（赛前分析必备） -->
+      <WebSearchConfigBox
+        v-model:enabled="llmForm.web_search_enabled"
+        v-model:extraBody="llmForm.extra_body"
+        :preset="selectedPreset"
+        :model="defaultModel"
+        :templates="webSearchTemplates"
+        :disabled="app.readonly"
+      />
+
       <!-- 折叠高级参数 -->
       <details class="adv-details">
-        <summary>高级参数（一般不用动）</summary>
+        <summary>高级参数（网关微调与输出上限）</summary>
         <div class="adv-inner">
           <div v-if="selectedPreset.id !== 'custom'" class="set-row">
             <label for="llm-adv-base-url">网关地址</label>
@@ -167,35 +190,6 @@
             />
             <span class="row-hint">单次报告生成最大 Token 数（默认 16384）</span>
           </div>
-          <div class="set-row">
-            <label>联网搜索</label>
-            <button
-              class="switch"
-              :class="{ on: llmForm.web_search_enabled }"
-              type="button"
-              role="switch"
-              :aria-checked="!!llmForm.web_search_enabled"
-              :disabled="app.readonly"
-              @click="toggleLlmWebSearch"
-            ><i /></button>
-            <span class="row-hint">
-              {{ llmForm.web_search_enabled ? '已开启：直连报告会附带下方联网参数' : '关闭：仅使用数据包与会话历史' }}
-            </span>
-          </div>
-          <div class="set-row align-top">
-            <label for="llm-extra-body">联网参数</label>
-            <textarea
-              id="llm-extra-body"
-              v-model="llmForm.extra_body"
-              class="qxc-textarea json-input"
-              rows="4"
-              spellcheck="false"
-              :disabled="app.readonly"
-            ></textarea>
-          </div>
-          <p class="card-sub indent">
-            合并进 OpenAI 兼容请求体的 JSON 对象（如 <code>{{ defaultExtraText }}</code>）；留空或 <code>{}</code> 表示不附加参数。
-          </p>
         </div>
       </details>
 
@@ -302,14 +296,23 @@
 /**
  * 模型网关、记忆与外观设置卡片组件。
  */
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, apiUrl } from '../../api/client'
 import { useAppStore } from '../../stores/app'
 import { applyWallpaper } from '../../utils/wallpaper'
-import { DEFAULT_EXTRA_BODY_TEXT, formatExtraBody, parseExtraBody } from '../../utils/llmExtra'
+import { sanitizeHttpUrl } from '../../utils/safeUrl'
+import {
+  WEB_SEARCH_TEMPLATES,
+  formatExtraBody,
+  isKnownTemplateExtraBody,
+  matchPresetIdByUrl,
+  parseExtraBody,
+  recommendWebSearchTemplate,
+} from '../../utils/llmExtra'
 import QxcIcon from '../common/QxcIcon.vue'
 import ErrorNotice from '../common/ErrorNotice.vue'
+import WebSearchConfigBox from '../common/WebSearchConfigBox.vue'
 import {
   FALLBACK_LLM_PRESETS_RESPONSE,
   discoverProviderModels,
@@ -326,6 +329,7 @@ const hasPluginSettingsSection = computed(() => (hostState.panels['settings.sect
 
 // ---- LLM 网关 ----
 const presets = ref(FALLBACK_LLM_PRESETS_RESPONSE.presets)
+const webSearchTemplates = ref(WEB_SEARCH_TEMPLATES)
 const selectedId = ref(FALLBACK_LLM_PRESETS_RESPONSE.default_preset_id)
 const manualModel = ref(false)
 
@@ -334,11 +338,10 @@ const defaultModel = ref(FALLBACK_LLM_PRESETS_RESPONSE.presets[0]?.default_model
 const llmForm = ref({
   base_url: FALLBACK_LLM_PRESETS_RESPONSE.presets[0]?.base_url || '',
   api_key: '',
-  web_search_enabled: false,
-  extra_body: DEFAULT_EXTRA_BODY_TEXT,
+  web_search_enabled: true,
+  extra_body: formatExtraBody(FALLBACK_LLM_PRESETS_RESPONSE.presets[0]?.default_extra_body || {}),
   max_tokens: 16384,
 })
-const defaultExtraText = DEFAULT_EXTRA_BODY_TEXT.replace(/\s*\n\s*/g, '')
 const llmSaving = ref(false)
 const llmTesting = ref(false)
 const llmSaved = ref(false)
@@ -350,10 +353,16 @@ const syncHint = ref('')
 const liveModels = ref([])
 let llmTimer = 0
 let discoverDebounce = 0
+let discoverSeq = 0
+let hydratingForm = false
 
 const selectedPreset = computed(() => {
   return presets.value.find((p) => p.id === selectedId.value) || presets.value[0]
 })
+
+/** 校验厂商领 Key 外链仅允许 http/https 协议 */
+const safeKeyUrl = (raw) => sanitizeHttpUrl(raw)
+const selectedKeyUrl = computed(() => sanitizeHttpUrl(selectedPreset.value?.key_url))
 
 const displayModels = computed(() => mergePresetAndLiveModels(selectedPreset.value, liveModels.value))
 
@@ -374,12 +383,16 @@ const keyPlaceholder = computed(() => {
   return selectedPreset.value?.key_placeholder || '粘贴你的访问密钥'
 })
 
+/** 按当前所选预设与网关探测可用模型清单，带请求序号防串台与防覆写已有自定义模型 */
 async function runDiscover({ force = false, autoUpgradeModel = false } = {}) {
   const p = selectedPreset.value
   const baseUrl = llmForm.value.base_url.trim()
   const key = llmForm.value.api_key.trim()
   if (!baseUrl) return
   if (p?.requires_key !== false && !key && !sameBaseUrlAsSaved.value && !force) return
+  const reqSeq = ++discoverSeq
+  const reqPresetId = p?.id || ''
+  const reqBaseUrl = normalizeUrl(baseUrl)
   discovering.value = true
   try {
     const res = await discoverProviderModels({
@@ -388,14 +401,29 @@ async function runDiscover({ force = false, autoUpgradeModel = false } = {}) {
       preset_id: p?.id,
       force_refresh: force,
     })
+    if (reqSeq !== discoverSeq || selectedId.value !== reqPresetId || normalizeUrl(llmForm.value.base_url) !== reqBaseUrl) {
+      return
+    }
     if (res?.ok && Array.isArray(res.models) && res.models.length > 0) {
       liveModels.value = res.models
-      if (p?.id !== 'custom') manualModel.value = false
-      if (autoUpgradeModel && res.recommended_model) {
-        const exists = res.models.some((m) => m.id === defaultModel.value)
-        if (!defaultModel.value || !exists) {
-          defaultModel.value = res.recommended_model
-        }
+      const curModel = defaultModel.value.trim()
+      const merged = mergePresetAndLiveModels(p, res.models)
+      const inList = merged.some((m) => m.id === curModel)
+      if (!curModel && res.recommended_model) {
+        defaultModel.value = res.recommended_model
+        manualModel.value = false
+      } else if (
+        autoUpgradeModel &&
+        reqPresetId !== 'custom' &&
+        res.recommended_model &&
+        p?.default_model &&
+        curModel === p.default_model &&
+        !inList
+      ) {
+        defaultModel.value = res.recommended_model
+        manualModel.value = false
+      } else {
+        manualModel.value = !merged.length || (Boolean(curModel) && !inList)
       }
       syncHint.value = res.source === 'cache'
         ? `已自动加载最近同步的 ${res.models.length} 个官方模型`
@@ -404,7 +432,9 @@ async function runDiscover({ force = false, autoUpgradeModel = false } = {}) {
       syncHint.value = res.reason
     }
   } finally {
-    discovering.value = false
+    if (reqSeq === discoverSeq) {
+      discovering.value = false
+    }
   }
 }
 
@@ -437,18 +467,30 @@ function openOnboarding() {
   window.dispatchEvent(new CustomEvent('qxc:open-llm-onboarding'))
 }
 
+/** 切换厂商预设卡片：清理异步竞态并回填网关与模型；切回已保存自定义网关时恢复原值 */
 function selectPreset(presetId) {
   if (app.readonly) return
   const p = presets.value.find((item) => item.id === presetId) || presets.value[0]
   if (!p) return
+  hydratingForm = true
+  discoverSeq += 1
+  discovering.value = false
+  clearTimeout(discoverDebounce)
   selectedId.value = p.id
   liveModels.value = []
+  const savedIsCustom = p.id === 'custom' && matchPresetId(llm.value?.base_url, 'deepseek') === 'custom' && Boolean(llm.value?.base_url)
   const merged = mergePresetAndLiveModels(p)
-  manualModel.value = p.id === 'custom' || !merged.length
-  llmForm.value.base_url = p.base_url || ''
-  defaultModel.value = (p.cached_models?.[0]?.id) || p.default_model || (merged[0]?.id || '')
-  llmForm.value.web_search_enabled = !!p.default_web_search
-  llmForm.value.extra_body = formatExtraBody(p.default_extra_body ?? {})
+  llmForm.value.base_url = savedIsCustom ? llm.value.base_url : (p.base_url || '')
+  defaultModel.value = savedIsCustom
+    ? (llm.value?.model_main || defaultModel.value || p.default_model || '')
+    : ((p.cached_models?.[0]?.id) || p.default_model || (merged[0]?.id || ''))
+  manualModel.value = !merged.length || (Boolean(defaultModel.value) && !merged.some((m) => m.id === defaultModel.value))
+  llmForm.value.web_search_enabled = savedIsCustom
+    ? Boolean(llm.value?.web_search_enabled)
+    : !!p.default_web_search
+  llmForm.value.extra_body = formatExtraBody(
+    savedIsCustom ? (llm.value?.extra_body ?? p.default_extra_body ?? {}) : (p.default_extra_body ?? {}),
+  )
   if (p.requires_key === false) {
     llmForm.value.api_key = p.id || 'local'
   } else if (llmForm.value.api_key === 'ollama' || llmForm.value.api_key === 'local') {
@@ -457,16 +499,14 @@ function selectPreset(presetId) {
   llmMsg.value = ''
   llmErrorDetail.value = null
   syncHint.value = p.cached_models?.length ? `已自动加载最近同步的 ${p.cached_models.length} 个官方模型` : ''
+  nextTick().then(() => { hydratingForm = false })
   if (p.requires_key === false || sameBaseUrlAsSaved.value || llmForm.value.api_key.trim().length >= 12) {
-    runDiscover({ autoUpgradeModel: true })
+    runDiscover({ autoUpgradeModel: !savedIsCustom })
   }
 }
 
 function matchPresetId(baseUrl, defaultPresetId) {
-  const target = normalizeUrl(baseUrl)
-  if (!target) return defaultPresetId || 'deepseek'
-  const hit = presets.value.find((p) => p.id !== 'custom' && normalizeUrl(p.base_url) === target)
-  return hit ? hit.id : 'custom'
+  return matchPresetIdByUrl(presets.value, baseUrl, defaultPresetId)
 }
 
 function applyLlmToForm(data) {
@@ -485,6 +525,9 @@ function toggleLlmWebSearch() {
 }
 
 async function loadLlmAndWorkbench() {
+  hydratingForm = true
+  discoverSeq += 1
+  discovering.value = false
   try {
     const [presetRes, llmData, wbData] = await Promise.all([
       fetchLlmPresets(),
@@ -492,6 +535,7 @@ async function loadLlmAndWorkbench() {
       api.get('/api/settings/workbench'),
     ])
     presets.value = presetRes.presets
+    webSearchTemplates.value = presetRes.web_search_templates || WEB_SEARCH_TEMPLATES
     llm.value = llmData || {}
 
     const matched = matchPresetId(llm.value.base_url, presetRes.default_preset_id)
@@ -517,8 +561,26 @@ async function loadLlmAndWorkbench() {
     llmErrorDetail.value = null
   } catch (e) {
     llmErrorDetail.value = e?.type ? e : { msg: e?.msg || '模型配置读取失败' }
+  } finally {
+    await nextTick()
+    hydratingForm = false
   }
 }
+
+watch(defaultModel, (newModel, oldModel) => {
+  if (hydratingForm) return
+  const next = String(newModel || '').trim()
+  if (!next || next === String(oldModel || '').trim()) return
+  if (!isKnownTemplateExtraBody(llmForm.value.extra_body, webSearchTemplates.value)) return
+  const rec = recommendWebSearchTemplate({
+    presetId: selectedId.value,
+    model: next,
+    templates: webSearchTemplates.value,
+  })
+  if (rec?.template) {
+    llmForm.value.extra_body = formatExtraBody(rec.template.extra_body || {})
+  }
+})
 
 async function saveLlm() {
   if (app.readonly) return
@@ -554,6 +616,7 @@ async function saveLlm() {
     llmTimer = setTimeout(() => (llmSaved.value = false), 2500)
     await app.refreshMetrics?.()
     window.dispatchEvent(new CustomEvent('qxc:privacy-changed'))
+    window.dispatchEvent(new CustomEvent('qxc:llm-updated'))
   } catch (e) {
     llmOk.value = false
     llmMsg.value = e?.msg || e?.message || '保存失败'
@@ -627,8 +690,8 @@ const wpErrorDetail = ref(null)
 
 async function refreshWallpaper() {
   try {
-    const r = await api.raw(`/api/settings/wallpaper?probe=${Date.now()}`)
-    wallpaperUrl.value = r.ok ? apiUrl(`/api/settings/wallpaper?t=${Date.now()}`) : ''
+    const meta = await api.get('/api/settings/wallpaper/meta')
+    wallpaperUrl.value = meta?.exists && meta?.url ? apiUrl(`${meta.url}?t=${Date.now()}`) : ''
   } catch {
     wallpaperUrl.value = ''
   }
@@ -722,9 +785,14 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  cursor: pointer;
   transition: all var(--qxc-motion);
 }
-.preset-card:hover:not(:disabled) {
+.preset-card.disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.preset-card:hover:not(.disabled) {
   border-color: var(--pitch-500);
   background: var(--surface);
   box-shadow: 0 4px 12px rgba(5, 150, 105, 0.08);
@@ -750,6 +818,63 @@ onUnmounted(() => {
   font-size: 12px;
   color: var(--ink-2);
   line-height: 1.5;
+}
+.pc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+.pc-key-link {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--pitch-700);
+  background: rgba(16, 185, 129, 0.08);
+  border: 1px solid rgba(5, 150, 105, 0.22);
+  text-decoration: none;
+  transition: all var(--qxc-motion);
+}
+.pc-key-link:hover {
+  background: var(--pitch-600);
+  border-color: var(--pitch-600);
+  color: #ffffff;
+  text-decoration: none;
+}
+.pc-ws-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: var(--r-pill);
+  font-size: 10.5px;
+  font-weight: 700;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  color: var(--ink-2);
+}
+.pc-ws-pill.auto_param {
+  background: rgba(16, 185, 129, 0.1);
+  border-color: rgba(5, 150, 105, 0.25);
+  color: var(--pitch-800);
+}
+.pc-ws-pill.bot_required,
+.pc-ws-pill.manual {
+  background: rgba(217, 119, 6, 0.1);
+  border-color: rgba(217, 119, 6, 0.28);
+  color: #92400e;
+}
+.pc-ws-pill.none {
+  background: rgba(225, 29, 72, 0.08);
+  border-color: rgba(225, 29, 72, 0.22);
+  color: var(--rose-600);
 }
 
 /* 领 Key 指引 */
