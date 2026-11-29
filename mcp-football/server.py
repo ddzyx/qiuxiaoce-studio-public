@@ -959,6 +959,7 @@ def _ledger_rows(sql: str, params: tuple = ()) -> list[dict[str, Any]]:
     if not os.path.exists(LEDGER_DB):
         raise _LedgerUnavailable(f"账本库不存在：{LEDGER_DB}")
     conn = sqlite3.connect(LEDGER_DB)
+    conn.execute("PRAGMA trusted_schema = OFF")
     conn.row_factory = sqlite3.Row
     try:
         rows = conn.execute(sql, params).fetchall()
@@ -1040,7 +1041,7 @@ def list_usage_records(days: int = 1, limit: int = 20) -> dict[str, Any]:
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
     cap = 200
-    eff = min(limit, cap)
+    eff = max(1, min(int(limit or 20), cap))
     return _ledger_call(
         """SELECT event_time, session_id, turn, step, provider, model,
                   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
@@ -1068,7 +1069,7 @@ def get_usage_by_session(days: int = 7, limit: int = 20) -> dict[str, Any]:
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
     cap = 100
-    eff = min(limit, cap)
+    eff = max(1, min(int(limit or 20), cap))
     return _ledger_call(
         """SELECT session_id, COUNT(*) AS calls,
                   MIN(event_time) AS first_call, MAX(event_time) AS last_call,
@@ -1428,7 +1429,7 @@ def list_judgments(status: Optional[str] = None, limit: int = 50) -> dict[str, A
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
     cap = 200
-    eff = min(limit, cap)
+    eff = max(1, min(int(limit or 20), cap))
     what = ("判断记录 data[]（id / fixture_id / match_label / kickoff_ts / direction / line / "
             "status / outcome / result_score / version / parent_id / source_session_id / source_message_id）")
     missing = (f"该状态没有记录时为空列表；单次最多 {cap} 条（默认 50）；"
@@ -1562,6 +1563,9 @@ def _fetch_rss_items(url: str, engine: str, limit: int, timeout: float = 8.0) ->
         title = _clean_html_text(item.findtext("title"))
         link = str(item.findtext("link") or "").strip()
         if not title or not link:
+            continue
+        link_scheme = (urllib.parse.urlsplit(link).scheme or "").lower()
+        if link_scheme not in ("http", "https"):
             continue
         source_el = item.find("source")
         source_name = (source_el.text or "").strip() if source_el is not None and source_el.text else ""
@@ -1778,7 +1782,9 @@ def wrap_http_app(app):
                 ]
                 if len(internal_flags) != 1 or internal_flags[0] != "1":
                     reject_reason = "内部端点缺少有效的 X-Qxc-Internal 请求头"
-                elif _INTERNAL_TOKEN:
+                elif not _INTERNAL_TOKEN:
+                    reject_reason = "内部端点校验令牌未初始化，拒绝访问"
+                else:
                     tokens = [
                         v.decode("latin-1").strip()
                         for k, v in raw_headers

@@ -335,9 +335,10 @@ def _dynamic_api_base() -> str:
 
 
 def _credentials() -> tuple[str, str]:
-    """开放平台基址与账号数据密钥（显式 QXC_CLOUD_API_BASE 优先，未设时按受信任动态基址回退）。"""
-    explicit_base = _read_credential("QXC_CLOUD_API_BASE")
-    base = explicit_base or _dynamic_api_base()
+    """开放平台基址与账号数据密钥（显式合法 https QXC_CLOUD_API_BASE 优先，否则按受信任动态基址回退）。"""
+    explicit_raw = _read_credential("QXC_CLOUD_API_BASE")
+    explicit_valid = _validate_trusted_https_base(explicit_raw, ensure_api_suffix=False) if explicit_raw else ""
+    base = explicit_valid or _dynamic_api_base()
     return base, _read_credential("QXC_CLOUD_API_KEY")
 
 
@@ -1749,13 +1750,30 @@ def get_team_recent_fixtures(team_id: str, limit: int = 10,
     except _BadId as exc:
         return _fail(E_INVALID_ARGUMENT, f"team_id 需为带前缀的字符串，如 {PREFIX}12345；{exc}",
                      what, "参数不合法", alternative)
+    before_clean = (before or "").strip()
+    if before_clean:
+        try:
+            _parse_date(before_clean)
+        except ValueError:
+            return _fail(E_INVALID_DATE, "before 需为 YYYY-MM-DD 格式的日期",
+                         what, "参数不合法", alternative)
+        before_prefix = before_clean[:10]
+    else:
+        before_prefix = ""
+
+    def _fetch_recent() -> list[dict[str, Any]]:
+        rows = _recent_fixtures(short, cap if before_prefix else eff)
+        if before_prefix:
+            rows = [r for r in rows if str(r.get("date") or "")[:10] < before_prefix]
+        return rows[:eff]
+
     return _cached_guard(
-        f"team_recent:{short}:{eff}",
+        f"team_recent:{short}:{eff}:{before_prefix}",
         "team_recent",
         what,
         missing,
         alternative,
-        lambda: _recent_fixtures(short, eff),
+        _fetch_recent,
         judge=lambda data: _judge(
             data, "开放平台未返回该队近期已完赛场次（可能赛季未开始或无数据）",
             limit=eff, cap=cap),

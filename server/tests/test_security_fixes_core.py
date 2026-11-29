@@ -949,6 +949,28 @@ def test_web_jump_and_origin_guard() -> None:
     )
     check("写请求带合法本机 Referer 正常放行（201）", r_good_ref.status_code == 201, r_good_ref.text[:160])
 
+    r_same_site = client.post(
+        "/api/sessions",
+        json={"title": "same-site测试"},
+        headers={"Sec-Fetch-Site": "same-site"},
+    )
+    check(
+        "写请求携带 Sec-Fetch-Site: same-site 返回 403 ORIGIN_FORBIDDEN",
+        r_same_site.status_code == 403 and (r_same_site.json().get("error") or {}).get("type") == "ORIGIN_FORBIDDEN",
+        r_same_site.text[:160],
+    )
+    for bad_ct in ("text/plain", "application/x-www-form-urlencoded"):
+        r_form = client.post(
+            "/api/sessions",
+            content="title=csrf",
+            headers={"Content-Type": bad_ct},
+        )
+        check(
+            f"写请求无 Origin/Referer 且 Content-Type={bad_ct} 返回 403 ORIGIN_FORBIDDEN",
+            r_form.status_code == 403 and (r_form.json().get("error") or {}).get("type") == "ORIGIN_FORBIDDEN",
+            r_form.text[:160],
+        )
+
     # 5.4 /doc-assets/images 只读静态目录挂载验证
     doc_img_dir = STUDIO_ROOT / "ai-docs" / "images"
     if doc_img_dir.is_dir():
@@ -976,9 +998,12 @@ def test_session_early_disconnect_and_inject() -> None:
             self.stopped_sids: list[str] = []
             self.conflict_mode = False
             self.gate: asyncio.Event | None = None
+            self.entered: asyncio.Event | None = None
 
         async def run(self, session_id: str, prompt: str, *, on_event=None, model=None) -> EngineResult:
             self.run_calls.append(session_id)
+            if self.entered is not None:
+                self.entered.set()
             if self.gate is not None:
                 await self.gate.wait()
             if self.conflict_mode:
@@ -1029,10 +1054,11 @@ def test_session_early_disconnect_and_inject() -> None:
         mock_eng.run_calls.clear()
         mock_eng.conflict_mode = True
         mock_eng.gate = asyncio.Event()
+        mock_eng.entered = asyncio.Event()
         scope2 = {"type": "http", "method": "POST", "path": f"/api/sessions/{sess2.id}/messages", "headers": [], "app": app_main.app}
         _ = await sessions_router.send_message(sess2.id, MessageCreate(content="触发冲突但立即停止"), Request(scope2))
         handle2 = registry.get(sess2.id)
-        await asyncio.sleep(0.01)
+        await asyncio.wait_for(mock_eng.entered.wait(), timeout=2.0)
         stop_scope = {"type": "http", "method": "POST", "path": f"/api/sessions/{sess2.id}/stop", "headers": [], "app": app_main.app}
         await sessions_router.stop_session(sess2.id, Request(stop_scope))
         for _ in range(50):

@@ -492,7 +492,7 @@ def load_fictional_payload(db_path: Path) -> dict[str, Any]:
             {"id": "official-local-import", "name": "本地数据智能导入", "enabled": True, "prefix": "local:", "metered": False,
              "desc": "用户导入的 CSV/XLSX/JSON/SQLite 与自定义字段"},
             {"id": "builtin-qxc-cloud", "name": "球小策云端开放平台", "enabled": False, "prefix": "qxc:", "metered": True,
-             "desc": "按需启用，支持单轮硬熔断（QXC_METERED_CALL_LIMIT=12）"},
+             "desc": "按需启用，免费公共赛程/榜单不计熔断，单轮默认上限 20 次（界面 1–200 可配）"},
         ],
         "scheduler_jobs": [
             {"job_name": "auto_settle", "label": "赛后自动结算判断", "enabled": True, "interval_minutes": 30,
@@ -503,6 +503,8 @@ def load_fictional_payload(db_path: Path) -> dict[str, Any]:
              "desc": "自动归档领域库、判断库与自定义资产（严禁含凭据）"},
             {"job_name": "llm_calibration_refine", "label": "错单 LLM 经验建议提炼", "enabled": False, "interval_minutes": 720,
              "desc": "默认关闭，受日预算上限保护，仅生成待确认建议卡片"},
+            {"job_name": "cloud_cache_prefetch", "label": "云端数据定时预拉取", "enabled": False, "interval_minutes": 180,
+             "desc": "默认关闭，订阅式按分类型 TTL 缓存与每日点数上限预拉取"},
         ],
         "scheduler_logs": [
             {"id": 1, "job_name": "auto_settle", "trigger_source": "startup", "ok": True, "duration_ms": 14, "affected_count": 2, "summary": "已核对 2 条演示判断"},
@@ -544,6 +546,8 @@ DEMO_HTML = """<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>球小策 Studio · 纯静态离线交互演示</title>
+  <link rel="icon" type="image/svg+xml" href="../logo.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="../favicon-32.png" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -563,9 +567,9 @@ DEMO_HTML = """<!DOCTYPE html>
   <div class="app-shell">
     <header class="topbar">
       <div class="brand-area">
-        <span class="brand-dot" aria-hidden="true"></span>
+        <img src="../logo.svg" width="26" height="26" alt="" style="border-radius:7px;display:block;" />
         <strong>球小策 Studio</strong>
-        <span class="version-tag">v2.1 静态交互沙盒</span>
+        <span class="version-tag">v1.0.3 静态交互沙盒</span>
       </div>
       <nav class="main-nav" id="main-nav" aria-label="五大工作区">
         <button type="button" class="nav-tab active" data-ws="chat">1. 推演台</button>
@@ -578,6 +582,11 @@ DEMO_HTML = """<!DOCTYPE html>
     </header>
 
     <main class="workspace-root" id="workspace-root"></main>
+    <footer class="demo-footer">
+      <span>100% 虚构数据 · 纯静态离线交互演示</span>
+      <span aria-hidden="true">·</span>
+      <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">豫ICP备2026002056号-2</a>
+    </footer>
   </div>
 
   <script src="./data.js"></script>
@@ -772,6 +781,20 @@ table.data-table th { background: var(--bg-subtle); color: var(--text-sec); font
 .muted { color: var(--text-muted); font-size: 12px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
 .switch-row { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.demo-footer {
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.demo-footer a { color: var(--text-muted); text-decoration: none; }
+.demo-footer a:hover { color: var(--brand-strong); text-decoration: underline; }
 @media (max-width: 900px) {
   .grid-2, .grid-3 { grid-template-columns: 1fr; }
 }
@@ -884,7 +907,7 @@ DEMO_JS = """(function () {
     return [
       '<div class="grid-2">',
       '  <div class="card">',
-      '    <h2>推演台配置（v2.1 直挂材料 + 校准卡 + 自定义字段）</h2>',
+      '    <h2>推演台配置（v1.0.3 直挂材料 + 校准卡 + 自定义字段）</h2>',
       '    <label class="muted">1. 选择虚构赛程（' + D.fixtures.length + ' 场可选，展示前 12 场）：</label>',
       '    <select id="chat-fixture-select" style="margin:6px 0 12px;">' + fixtureOptions + '</select>',
       '    <div class="chip-row">',
@@ -1040,7 +1063,9 @@ DEMO_JS = """(function () {
           '</td><td>' + esc(j.confidence) + '</td><td>' + esc(j.score) + '</td><td><span class="tag ' + badge + '">' + esc(j.outcome) +
           '</span></td><td>' + esc(j.note) + '</td></tr>';
       }).join('');
-      body = '<div class="card"><div class="chip-row">' + fBtns + '</div>' +
+      body = '<div class="card"><h3>四维结构化预测归档与赛前冻结台账（胜平负 / 比分 / 总进球 / 半全场）</h3>' +
+        '<p class="muted" style="margin:0 0 10px;">v1.0.3 支持从报告正文抽取单/多场结构化预测（未预测维度保持 null），命中本地 football.db 完赛缓存实现 0 点数即时复盘。</p>' +
+        '<div class="chip-row">' + fBtns + '</div>' +
         '<table class="data-table"><thead><tr><th>场次</th><th>对阵</th><th>方向</th><th>把握度</th><th>比分</th><th>结果</th><th>冻结理由</th></tr></thead><tbody>' + jRows + '</tbody></table></div>';
     } else if (state.reviewTab === 'calibration') {
       var bt = D.backtest;
@@ -1146,7 +1171,7 @@ DEMO_JS = """(function () {
       var lRows = state.schedulerLogs.slice(0, 6).map(function (l) {
         return '<tr><td class="mono">' + esc(l.job_name) + '</td><td>' + esc(l.trigger_source) + '</td><td><span class="tag tag-ok">成功</span></td><td>' + esc(l.summary) + '</td></tr>';
       }).join('');
-      body = '<div class="card"><h3>4 个轻量定时任务</h3><table class="data-table"><thead><tr><th>任务</th><th>名称</th><th>周期</th><th>开关</th><th>操作</th></tr></thead><tbody>' + jRows + '</tbody></table>' +
+      body = '<div class="card"><h3>5 个轻量定时任务（含订阅式云端缓存预拉取）</h3><table class="data-table"><thead><tr><th>任务</th><th>名称</th><th>周期</th><th>开关</th><th>操作</th></tr></thead><tbody>' + jRows + '</tbody></table>' +
         '<h3 style="margin-top:14px;">最近调度日志</h3><table class="data-table"><thead><tr><th>任务</th><th>触发方式</th><th>状态</th><th>摘要</th></tr></thead><tbody>' + lRows + '</tbody></table></div>';
     } else {
       var docRows = D.settings.doctor_checks.map(function (c) {

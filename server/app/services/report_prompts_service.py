@@ -305,11 +305,13 @@ def save_user_template(key: str, body: str, *, title: str = "", description: str
         raise ReportTemplateError(f"pack_kind 只能是 {' / '.join(PACK_KINDS)}")
     root = user_dir()
     root.mkdir(parents=True, exist_ok=True)
+    safe_title = " ".join(str(title or key).replace("\r", " ").replace("\n", " ").split()) or key
+    safe_desc = " ".join(str(description or "").replace("\r", " ").replace("\n", " ").split())
     head = [
         "---",
         f"name: {key}",
-        f"title: {(title or key).strip()}",
-        f"description: {(description or '').strip()}",
+        f"title: {safe_title}",
+        f"description: {safe_desc}",
         f"needs_pack: {'true' if needs_pack else 'false'}",
         f"pack_kind: {kind}",
         "---",

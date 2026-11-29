@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <linearGradient id="qxcBgGrad" x1="24" y1="16" x2="488" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10b981"/>
+      <stop offset="45%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#064e3b"/>
+    </linearGradient>
+    <radialGradient id="qxcGlow" cx="0.28" cy="0.22" r="0.78">
+      <stop offset="0%" stop-color="#6ee7b7" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#064e3b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="qxcTailGrad" x1="329.4" y1="327.4" x2="397.3" y2="395.3" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 全幅圆角精工底板（兼顾独立图标与 UI 容器圆角） -->
+  <rect x="0" y="0" width="512" height="512" rx="132" fill="url(#qxcBgGrad)"/>
+  <rect x="0" y="0" width="512" height="512" rx="132" fill="url(#qxcGlow)"/>
+  <rect x="8" y="8" width="496" height="496" rx="124" stroke="#ffffff" stroke-opacity="0.24" stroke-width="4"/>
+
+  <!-- 足球结构：外环内壁镶片 + 经纬线 + 中心五边形 -->
+  <g>
+    <line x1="246.00" y1="190.00" x2="246.00" y2="134.00" stroke="#ffffff" stroke-width="10" stroke-linecap="round" opacity="0.90"/>
+    <line x1="297.36" y1="227.31" x2="350.62" y2="210.01" stroke="#ffffff" stroke-width="10" stroke-linecap="round" opacity="0.90"/>
+    <line x1="277.74" y1="287.69" x2="310.66" y2="332.99" stroke="#ffffff" stroke-width="10" stroke-linecap="round" opacity="0.90"/>
+    <line x1="214.26" y1="287.69" x2="181.34" y2="332.99" stroke="#ffffff" stroke-width="10" stroke-linecap="round" opacity="0.90"/>
+    <line x1="194.64" y1="227.31" x2="141.38" y2="210.01" stroke="#ffffff" stroke-width="10" stroke-linecap="round" opacity="0.90"/>
+    <polygon points="246.00,154.00 217.94,131.45 274.06,131.45" fill="#ffffff" fill-opacity="0.92"/>
+    <polygon points="331.60,216.19 344.37,182.53 361.72,235.91" fill="#ffffff" fill-opacity="0.92"/>
+    <polygon points="298.90,316.81 334.86,318.56 289.45,351.55" fill="#ffffff" fill-opacity="0.92"/>
+    <polygon points="193.10,316.81 202.55,351.55 157.14,318.56" fill="#ffffff" fill-opacity="0.92"/>
+    <polygon points="160.40,216.19 130.28,235.91 147.63,182.53" fill="#ffffff" fill-opacity="0.92"/>
+    <polygon points="246.00,190.00 297.36,227.31 277.74,287.69 214.26,287.69 194.64,227.31" fill="#ffffff" stroke="#ffffff" stroke-width="8" stroke-linejoin="round"/>
+  </g>
+
+  <!-- 品牌 "Q" 闭合外环 -->
+  <circle cx="246.0" cy="244.0" r="122.0" stroke="#ffffff" stroke-width="30"/>
+
+  <!-- 鎏金策略尾翼（自环壁向右下 45° 利落延伸，呼应绿茵精工翡翠+鎏金主题） -->
+  <line x1="329.44" y1="327.44" x2="397.32" y2="395.32"
+        stroke="url(#qxcTailGrad)" stroke-width="34" stroke-linecap="round"/>
+</svg>

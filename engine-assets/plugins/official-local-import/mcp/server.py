@@ -150,6 +150,7 @@ def _conn() -> Optional[sqlite3.Connection]:
     if not os.path.isfile(DB_PATH):
         return None
     conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    conn.execute("PRAGMA trusted_schema = OFF")
     conn.row_factory = sqlite3.Row
     return conn
 

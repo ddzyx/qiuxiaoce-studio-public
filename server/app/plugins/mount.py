@@ -150,6 +150,17 @@ def _skill_override_dir(key: str) -> Path | None:
         return None
 
 
+def _safe_component_path(root: Path, rel: str) -> Path | None:
+    """解析插件组件路径并确保不通过符号链接逃逸插件根目录。"""
+    try:
+        root_resolved = root.resolve()
+        resolved = (root / manifest_mod.component_dir(rel)).resolve()
+        resolved.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
 def _farm_sources() -> dict[str, str]:
     """组装「引擎侧名字 → 源目录」：内置（本地覆写优先） → 插件 → 用户（自动剔除已停用 Skill）。
 
@@ -172,8 +183,8 @@ def _farm_sources() -> dict[str, str]:
         if root is None:
             continue
         for rel in _components(entry).get("skills") or []:
-            src = root / manifest_mod.component_dir(rel)
-            if src.name in desired or src.name in disabled:
+            src = _safe_component_path(root, rel)
+            if src is None or src.name in desired or src.name in disabled:
                 continue
             if src.is_dir() and (src / "SKILL.md").exists():
                 desired[src.name] = str(src)
@@ -285,8 +296,8 @@ def sync_agent_skills() -> int:
         roles_dir.mkdir(parents=True, exist_ok=True)
         rows: list[tuple[str, str]] = []
         for rel in _components(entry).get("agents") or []:
-            src = root / manifest_mod.component_dir(rel)
-            if not src.is_file():
+            src = _safe_component_path(root, rel)
+            if src is None or not src.is_file():
                 continue
             text = src.read_text(encoding="utf-8", errors="replace")
             title = ""
@@ -383,8 +394,8 @@ def sync_prompts() -> int:
         # 不能在这里「清掉其它插件」——那会把上一轮刚导入的行删掉（多插件同时启用时丢条目）。
         _delete_prompts_of_source(tag)
         for rel in prompts:
-            src = root / manifest_mod.component_dir(rel)
-            if not src.is_file():
+            src = _safe_component_path(root, rel)
+            if src is None or not src.is_file():
                 continue
             try:
                 item = json.loads(src.read_text(encoding="utf-8"))
@@ -413,8 +424,8 @@ def sync_dicts() -> int:
         dst_dir.mkdir(parents=True, exist_ok=True)
         wanted[pid] = dst_dir
         for rel in dicts:
-            src = root / manifest_mod.component_dir(rel)
-            if not src.is_file():
+            src = _safe_component_path(root, rel)
+            if src is None or not src.is_file():
                 continue
             dst = dst_dir / src.name
             try:
@@ -438,8 +449,8 @@ def plugin_rule_files() -> list[Path]:
         if not rules or root is None:
             continue
         for rel in rules:
-            path = root / manifest_mod.component_dir(rel)
-            if path.is_file():
+            path = _safe_component_path(root, rel)
+            if path is not None and path.is_file():
                 out.append(path)
     return out
 

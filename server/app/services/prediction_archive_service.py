@@ -982,10 +982,20 @@ def list_predictions(
 
     with db() as conn:
         rows = conn.execute(sql, params).fetchall()
-        all_rows = conn.execute("SELECT * FROM wb_predictions ORDER BY id DESC LIMIT 1000").fetchall()
+        all_rows = conn.execute(
+            "SELECT status, prediction_json, eval_json FROM wb_predictions ORDER BY id DESC"
+        ).fetchall()
 
     items = [_row_to_dict(r) for r in rows]
-    stats = compute_stats([_row_to_dict(r) for r in all_rows])
+    stats_input = [
+        {
+            "status": r["status"],
+            "prediction": json.loads(r["prediction_json"] or "{}") if r["prediction_json"] else {},
+            "eval": json.loads(r["eval_json"] or "{}") if r["eval_json"] else {},
+        }
+        for r in all_rows
+    ]
+    stats = compute_stats(stats_input)
     return {"items": items, "stats": stats}
 
 
@@ -1176,7 +1186,10 @@ async def settle_via_cloud_api(prediction_id: int) -> dict[str, Any]:
                     fc = re.sub(r"\s+", "", str(f.get("cn_lottery_code") or f.get("cn_lottery_code_beidan") or ""))
                     fh = _clean_team_name(f.get("home_zh") or f.get("home_team_name"))
                     fa = _clean_team_name(f.get("away_zh") or f.get("away_team_name"))
-                    if (code_clean and fc == code_clean) or (h in fh and a in fa) or (fh in h and fa in a):
+                    teams_match = bool(h and a and fh and fa) and (
+                        (h in fh and a in fa) or (fh in h and fa in a)
+                    )
+                    if (code_clean and fc == code_clean) or teams_match:
                         fix_dict = f
                         break
 

@@ -211,7 +211,7 @@ async def guard_local_origin(request, call_next):
         if fetch_site == "cross-site":
             return error_response(QxcError("ORIGIN_FORBIDDEN"))
     if request.method not in ("GET", "HEAD", "OPTIONS"):
-        if fetch_site == "cross-site":
+        if fetch_site and fetch_site not in ("same-origin", "none"):
             return error_response(QxcError("ORIGIN_FORBIDDEN"))
         origin = (request.headers.get("origin") or "").strip()
         if origin:
@@ -222,6 +222,10 @@ async def guard_local_origin(request, call_next):
             if referer:
                 ref_origin = _extract_http_origin(referer)
                 if not ref_origin or ref_origin not in ALLOWED_ORIGINS:
+                    return error_response(QxcError("ORIGIN_FORBIDDEN"))
+            else:
+                content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                if content_type in ("text/plain", "application/x-www-form-urlencoded"):
                     return error_response(QxcError("ORIGIN_FORBIDDEN"))
     return await call_next(request)
 

@@ -79,12 +79,21 @@ _TRUSTED_BUILTIN_PLUGINS = frozenset({"builtin-demo", "builtin-qxc-cloud", "offi
 _RESERVED_SECRET_ENV_NAMES = frozenset({
     "PATH",
     "PYTHONPATH",
+    "PYTHONHOME",
     "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "PIP_INDEX_URL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
     "LD_PRELOAD",
     "LD_LIBRARY_PATH",
     "DYLD_INSERT_LIBRARIES",
     "HOME",
     "QXC_DATA_DIR",
+    "QXC_ASSETS_DIR",
+    "QXC_PLUGIN_ID",
+    "QXC_PLUGIN_DIR",
+    "QXC_PLUGIN_DATA_DIR",
 })
 
 # 子进程重启策略：1 分钟窗口内最多 3 次，超过即标记故障（方案 6.4 / 7.4）
@@ -527,9 +536,15 @@ def _pick_python(plugin_id: str) -> str:
     """
     candidates = []
     # 安装器给有依赖的插件建的是 <数据根>/plugins/<id>/.venv（不是 current/.venv）
-    candidates.append(os.path.join(DATA_ROOT, "plugins", plugin_id, ".venv", "bin", "python"))
+    plugin_venv = os.path.join(DATA_ROOT, "plugins", plugin_id, ".venv")
+    if os.name == "nt":
+        candidates.append(os.path.join(plugin_venv, "Scripts", "python.exe"))
+    candidates.append(os.path.join(plugin_venv, "bin", "python"))
     if not getattr(sys, "frozen", False) and sys.executable:
         candidates.append(sys.executable)
+    if os.name == "nt":
+        candidates.append(os.path.join(HARNESS_HOME, "server", ".venv", "Scripts", "python.exe"))
+        candidates.append(os.path.join(HARNESS_HOME, ".venv", "Scripts", "python.exe"))
     candidates.append(os.path.join(HARNESS_HOME, "server", ".venv", "bin", "python"))
     candidates.append(os.path.join(HARNESS_HOME, ".venv", "bin", "python"))
     for path in candidates:

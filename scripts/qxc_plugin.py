@@ -1778,9 +1778,22 @@ def _multipart(fields: dict[str, str], filename: str, blob: bytes) -> tuple[byte
 
 def _post_zip(url: str, token: str, fields: dict[str, str], filename: str, blob: bytes,
               timeout: float = 120.0) -> tuple[int, dict]:
-    """POST 一个 zip（带令牌），返回 (状态码, 解析后的 JSON)；网络错误抛 OSError。"""
+    """POST 一个 zip（带令牌），返回 (状态码, 解析后的 JSON)；禁止跨源/降级重定向防令牌泄露。"""
     import urllib.error
+    import urllib.parse
     import urllib.request
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        """上传请求携带登录令牌时拒绝跟随任何 30x 重定向，防止令牌随跳转泄露。"""
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"上传请求拒绝自动重定向到 {urllib.parse.urlsplit(newurl).netloc or '(未知目标)'}",
+                headers,
+                fp,
+            )
 
     body, content_type = _multipart(fields, filename, blob)
     request = urllib.request.Request(url, data=body, method="POST", headers={
@@ -1788,15 +1801,16 @@ def _post_zip(url: str, token: str, fields: dict[str, str], filename: str, blob:
         "X-ABV2-Token": token,
         "Content-Length": str(len(body)),
     })
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with opener.open(request, timeout=timeout) as response:
             raw = response.read().decode("utf-8", errors="replace")
             try:
                 return response.status, json.loads(raw)
             except ValueError:
                 return response.status, {"msg": raw[:300]}
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
+        raw = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc.reason or "")
         try:
             return exc.code, json.loads(raw)
         except ValueError:

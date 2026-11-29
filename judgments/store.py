@@ -93,6 +93,7 @@ def get_db() -> sqlite3.Connection:
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA trusted_schema = OFF")
     conn.row_factory = sqlite3.Row
     _ensure_columns(conn)
     with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
@@ -409,7 +410,7 @@ def list_judgments(status: Optional[str] = None, limit: int = 50) -> list[dict]:
         sql += " WHERE status = ?"
         params.append(status)
     sql += " ORDER BY id DESC LIMIT ?"
-    params.append(min(limit, 200))
+    params.append(max(1, min(int(limit or 50), 200)))
     rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
     conn.close()
     return rows

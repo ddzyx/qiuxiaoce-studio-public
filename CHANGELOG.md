@@ -4,6 +4,20 @@
 
 ---
 
+## v1.0.3（2026-11-29）
+
+### 安全与稳定性修复
+- **本机跨站与 MCP 内部端点加固**：`guard_local_origin` 写请求拦截非同源 `Sec-Fetch-Site`（含 `same-site`）与无来源头简单表单提交；`mcp-football/server.py` 独立启动且未初始化 `_INTERNAL_TOKEN` 时对 `/internal/*` 默认拒绝（fail-closed），`list_usage_records` / `get_usage_by_session` / `list_judgments` 补齐 `limit` 下界钳位，RSS `<link>` 过滤非 `http/https` 协议。
+- **插件验签、回滚与组件路径隔离**：`installer.py` 支持单层包装目录内的 `qxc-plugin.sig` 验签，同版本覆盖安装前暂存旧目录并在挂载失败时完整还原；`installer.py` 与 `mount.py` 对全部组件路径统一校验不通过符号链接逃逸插件根目录；`scripts/qxc_plugin.py` 上传插件携带 `X-ABV2-Token` 时禁止跟随重定向。
+- **SQLite 信任边界与数据源校验**：`local_import_service.py`、`judgments/store.py`、`mcp-football/server.py` 与 `official-local-import` 打开数据库连接启用 `PRAGMA trusted_schema = OFF`；`datasource_router.py` 补全保留环境变量黑名单并适配 Windows 插件 `.venv/Scripts/python.exe`；`builtin-qxc-cloud` 校验显式 `QXC_CLOUD_API_BASE` 并落实 `get_team_recent_fixtures` 的 `before` 日期截断。
+- **预测复盘与资产稳健性**：`prediction_archive_service.py` 禁止空队名子串误匹配并改为全表轻量统计（取消 1000 条截断）；报告模板 YAML frontmatter 过滤换行符；前端 `errorReport.js` 同步补齐 `Bearer`、`qxc_` 与 URL 凭据脱敏规则；清理公开 `ai-docs/` 与代码注释中的非公开路径引用。
+- **CI 离线回归稳定性修复**：修正 `test_security_fixes_core.py` 会话停止防重试测试中的 10ms 时序竞态，改用 `asyncio.Event` 确定性同步，消除公开仓 GitHub Actions 偶发失败。
+
+### 品牌标识与展示优化
+- **全新矢量品牌 Logo**：更换为绿茵翡翠盾标与几何 Q 足球鎏金尾翼矢量标识，同步更新应用顶栏、欢迎页、Favicon 及纯静态演示站图标。
+
+---
+
 ## v1.0.2（2026-11-29）
 
 ### 核心功能升级

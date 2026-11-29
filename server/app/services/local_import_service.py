@@ -419,6 +419,8 @@ def _read_sqlite(path: Path) -> tuple[list[str], list[dict], str]:
     """读 SQLite：取第一张与标准表同名的表。"""
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn.execute("PRAGMA trusted_schema = OFF")
+        conn.execute("PRAGMA cell_size_check = ON")
     except sqlite3.Error as exc:
         raise QxcError("LOCAL_IMPORT_FORMAT_UNSUPPORTED", detail=f"SQLite 文件打不开：{type(exc).__name__}") from exc
     conn.row_factory = sqlite3.Row
@@ -430,7 +432,7 @@ def _read_sqlite(path: Path) -> tuple[list[str], list[dict], str]:
                 "LOCAL_IMPORT_FORMAT_UNSUPPORTED",
                 detail=f"SQLite 里没有标准表（当前表：{'、'.join(names[:8]) or '无'}；标准表：{'、'.join(TABLE_SPEC)}）",
             )
-        rows = [cleaner.clean_row_dict(dict(r)) for r in conn.execute(f"SELECT * FROM {hit}").fetchall()]
+        rows = [cleaner.clean_row_dict(dict(r)) for r in conn.execute(f'SELECT * FROM "{hit}"').fetchall()]
     finally:
         conn.close()
     headers: list[str] = []

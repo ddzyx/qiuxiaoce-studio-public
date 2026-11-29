@@ -380,6 +380,16 @@ def test_mcp_server_security() -> None:
                 check("/internal/agent-session 携带合法头与令牌返回 200",
                       r_sess.status_code == 200 and r_sess.json().get("ok") is True,
                       f"{r_sess.status_code} {r_sess.text}")
+
+                # 7) _INTERNAL_TOKEN 为空（独立启动未初始化令牌）时，/internal/* 默认拒绝（fail-closed）
+                mcp_mod.set_internal_token("")
+                r_empty_tok = await client.post(
+                    "/internal/reset-metered-budget",
+                    headers={"X-Qxc-Internal": "1"},
+                )
+                check("_INTERNAL_TOKEN 为空时 /internal/* 默认拒绝（403）",
+                      r_empty_tok.status_code == 403 and r_empty_tok.json().get("error") == "FORBIDDEN",
+                      f"{r_empty_tok.status_code} {r_empty_tok.text}")
         finally:
             mcp_mod.set_internal_token("")
 

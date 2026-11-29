@@ -231,8 +231,15 @@ def _scan_secrets(files: dict[str, bytes]) -> None:
                 )
 
 
-def _check_signature(files: dict[str, bytes], level: int, dev: bool, *, source: str = "local") -> bool:
-    """校验签名；返回是否已签名。
+def _check_signature(
+    files: dict[str, bytes],
+    level: int,
+    dev: bool,
+    *,
+    source: str = "local",
+    manifest_path: str = "",
+) -> bool:
+    """校验签名；返回是否已签名（支持顶层或唯一一层包装子目录内的 qxc-plugin.sig）。
 
     规则：
     - 来自商店（source == "store"）且非开发者模式：所有等级（含 L1）都必须含合法的
@@ -243,7 +250,22 @@ def _check_signature(files: dict[str, bytes], level: int, dev: bool, *, source: 
     Raises:
         PluginError: kind=unsigned / signature / signing_key。
     """
+    base = Path(manifest_path).parent.as_posix() if manifest_path else ""
+    has_base = base not in ("", ".")
+    base_prefix = f"{base}/" if has_base else ""
+
     sig_raw = files.get(signing.SIG_FILENAME)
+    verify_files = files
+    if sig_raw is None and has_base:
+        nested_sig = f"{base_prefix}{signing.SIG_FILENAME}"
+        if nested_sig in files:
+            sig_raw = files[nested_sig]
+            # 1 层目录插件剥离目录前缀后再计算签名载荷，保证与根打包结构一致
+            verify_files = {
+                k[len(base_prefix):]: v
+                for k, v in files.items()
+                if k.startswith(base_prefix)
+            }
     if sig_raw is None:
         if source == "store" and not dev:
             raise PluginError(
@@ -263,22 +285,34 @@ def _check_signature(files: dict[str, bytes], level: int, dev: bool, *, source: 
     except UnicodeDecodeError as e:
         raise PluginError(f"{signing.SIG_FILENAME} 不是 UTF-8 文本", kind="signature") from e
     try:
-        signing.verify(files, sig_text)
+        signing.verify(verify_files, sig_text)
     except signing.SigningError as e:
         raise PluginError(str(e), kind="signing_key" if e.kind == "missing_key" else "signature") from e
     return True
 
 
+def _resolve_inside_root(root_resolved: Path, root: Path, rel: str, label: str) -> Path:
+    """解析组件路径并校验不通过符号链接逃逸插件根目录。"""
+    target = root / manifest_mod.component_dir(rel)
+    try:
+        resolved = target.resolve()
+        resolved.relative_to(root_resolved)
+    except (OSError, ValueError) as exc:
+        raise PluginError(f"{label} 路径越界：{rel}", kind="manifest") from exc
+    return resolved
+
+
 def _verify_components(root: Path, manifest: dict) -> None:
-    """校验组件文件确实存在且命名合规（在切换 current 之前执行）。
+    """校验组件文件确实存在、不越界且命名合规（在切换 current 之前执行）。
 
     Skill 目录必须含 SKILL.md，且 frontmatter 的 name 等于目录名并满足 dsh 的 kebab 契约——
     不合规的包装上去引擎会静默跳过，用户以为生效了其实永远不生效。
     dsh 只发现 `<root>/<name>/SKILL.md`，不接受嵌套。
     """
+    root_resolved = root.resolve()
     components = manifest.get("components") or {}
     for rel in components.get("skills") or []:
-        skill_dir = root / manifest_mod.component_dir(rel)
+        skill_dir = _resolve_inside_root(root_resolved, root, rel, "skills")
         if not skill_dir.is_dir() or not (skill_dir / "SKILL.md").is_file():
             raise PluginError(f"Skill 组件缺少 SKILL.md：{rel}", kind="manifest")
         if not manifest_mod.ID_RE.match(skill_dir.name):
@@ -311,15 +345,11 @@ def _verify_components(root: Path, manifest: dict) -> None:
             raise PluginError(f"Skill 缺少 description：{rel}/SKILL.md", kind="manifest")
     for key in ("agents", "prompts", "rules", "dicts"):
         for rel in components.get(key) or []:
-            if not (root / manifest_mod.component_dir(rel)).is_file():
+            resolved = _resolve_inside_root(root_resolved, root, rel, key)
+            if not resolved.is_file():
                 raise PluginError(f"{key} 组件文件不存在：{rel}", kind="manifest")
     for rel in components.get("report_prompts") or []:
-        target = root / manifest_mod.component_dir(rel)
-        try:
-            resolved = target.resolve()
-            resolved.relative_to(root.resolve())
-        except ValueError:
-            raise PluginError(f"report_prompts 路径越界：{rel}", kind="manifest")
+        resolved = _resolve_inside_root(root_resolved, root, rel, "report_prompts")
         if resolved.is_file():
             if resolved.suffix.lower() not in (".md", ".markdown"):
                 raise PluginError(f"report_prompts 只允许 .md 文件或目录：{rel}", kind="manifest")
@@ -337,13 +367,16 @@ def _verify_components(root: Path, manifest: dict) -> None:
         item = components.get(key)
         if not item:
             continue
-        if not (root / manifest_mod.component_dir(item["entry"])).is_file():
+        entry_resolved = _resolve_inside_root(root_resolved, root, item["entry"], key)
+        if not entry_resolved.is_file():
             raise PluginError(f"{key} 入口文件不存在：{item['entry']}", kind="manifest")
         req = item.get("requirements")
-        if req and not (root / manifest_mod.component_dir(req)).is_file():
-            raise PluginError(f"{key} 依赖清单不存在：{req}", kind="manifest")
+        if req:
+            req_resolved = _resolve_inside_root(root_resolved, root, req, f"{key}.requirements")
+            if not req_resolved.is_file():
+                raise PluginError(f"{key} 依赖清单不存在：{req}", kind="manifest")
     if manifest.get("settings_schema"):
-        path = root / manifest_mod.component_dir(manifest["settings_schema"])
+        path = _resolve_inside_root(root_resolved, root, manifest["settings_schema"], "settings_schema")
         if not path.is_file():
             raise PluginError(f"settings_schema 文件不存在：{manifest['settings_schema']}", kind="manifest")
 
@@ -533,12 +566,14 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
             "这是付费插件：本期只识别付费标记，不支持购买与安装（付费流程在后续版本开放）",
             kind="license",
         )
-    signed = _check_signature(files, level, dev, source=source)
+    signed = _check_signature(files, level, dev, source=source, manifest_path=manifest_path)
     _scan_secrets(files)
 
     plugin_root = registry.plugin_root(plugin_id)
     plugin_root.mkdir(parents=True, exist_ok=True)
     staging = plugin_root / f".incoming-{uuid.uuid4().hex[:8]}"
+    backup_prev_dir: Path | None = None
+    dest: Path | None = None
     try:
         staging.mkdir(parents=True, exist_ok=True)
         staging_resolved = staging.resolve()
@@ -585,12 +620,17 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
         versions.mkdir(parents=True, exist_ok=True)
         dest = versions / version
         if dest.exists():
-            shutil.rmtree(dest, ignore_errors=True)
+            backup_prev_dir = versions / f".prev-{version}-{uuid.uuid4().hex[:8]}"
+            os.replace(dest, backup_prev_dir)
         os.replace(staging, dest)
     except PluginError:
+        if backup_prev_dir is not None and backup_prev_dir.exists() and dest is not None and not dest.exists():
+            os.replace(backup_prev_dir, dest)
         shutil.rmtree(staging, ignore_errors=True)
         raise
     except OSError as e:
+        if backup_prev_dir is not None and backup_prev_dir.exists() and dest is not None and not dest.exists():
+            os.replace(backup_prev_dir, dest)
         shutil.rmtree(staging, ignore_errors=True)
         raise PluginError(f"写入插件目录失败（旧版本未受影响）：{e}", kind="write") from e
 
@@ -617,12 +657,17 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
         entry = registry.upsert(plugin_id, entry)
         mount.mount_all()
     except Exception as e:  # noqa: BLE001
-        # 切换后失败（挂载抛错等）：把 current 与登记项一起回滚到原版本
+        # 切换后失败（挂载抛错等）：先还原同版本备份（若有），再把 current 与登记项回滚到原版本
+        if backup_prev_dir is not None and backup_prev_dir.exists() and dest is not None:
+            shutil.rmtree(dest, ignore_errors=True)
+            os.replace(backup_prev_dir, dest)
         _restore(plugin_id, previous)
         if isinstance(e, PluginError):
             raise
         raise PluginError(
             f"新版本已就位但挂载失败，已回滚到原版本：{type(e).__name__}", kind="write") from e
+    if backup_prev_dir is not None and backup_prev_dir.exists():
+        shutil.rmtree(backup_prev_dir, ignore_errors=True)
     _prune_versions(plugin_id, version, entry.get("history") or [])
     append_log(plugin_id, "install" if not previous else "update", f"version={version} source={source}")
     return entry

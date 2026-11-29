@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v1.0.2-emerald" alt="Version: v1.0.2"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v1.0.3-emerald" alt="Version: v1.0.3"></a>
   <img src="https://img.shields.io/badge/Python-3.12%20%7C%203.13-blue" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/Node.js-20.19%2B%20%7C%2022.12%2B-brightgreen" alt="Node.js">
   <img src="https://img.shields.io/badge/%E7%95%8C%E9%9D%A2-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-red" alt="界面：简体中文">

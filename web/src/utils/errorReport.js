@@ -15,13 +15,16 @@
  */
 const SENSITIVE_KEY = /(token|key|secret|password|authorization|cookie|credential)/i
 
-/** Authorization: Bearer/Basic/Token <令牌> 脱敏正则（保留方案名，仅替换真实令牌值） */
+/** Authorization / 裸 Bearer 令牌脱敏正则（保留方案名，仅替换真实令牌值） */
 const AUTH_SCHEME_RE = /(authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)([^\s"'`,;}\r\n]+)(["']?)/gi
+const BARE_BEARER_RE = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]{12,})/gi
+const URL_CRED_RE = /(https?:\/\/)([^:\s/@]+):([^@\s/]+)@/gi
 
-/** 正文高置信凭据模式（覆盖常见 API Key、GitHub Token、Google Key、JWT 与 PEM 私钥块） */
+/** 正文高置信凭据模式（覆盖常见 API Key、开放平台密钥、GitHub Token、Google Key、JWT 与 PEM 私钥块） */
 const TEXT_SECRET_PATTERNS = [
   new RegExp('-----BEG' + 'IN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----', 'g'),
   /sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{16,}/g,
+  /qxc_[A-Za-z0-9_-]{12,}/g,
   /gh[pousr]_[A-Za-z0-9]{20,}/g,
   /AIza[A-Za-z0-9_-]{30,}/g,
   /eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}/g,
@@ -74,7 +77,10 @@ export function getAiContext() {
  */
 export function maskSensitiveText(text) {
   if (typeof text !== 'string' || !text) return text
-  let out = text.replace(AUTH_SCHEME_RE, '$1***$3')
+  let out = text
+    .replace(AUTH_SCHEME_RE, '$1***$3')
+    .replace(BARE_BEARER_RE, '$1***')
+    .replace(URL_CRED_RE, '$1***:***@')
   for (const pattern of TEXT_SECRET_PATTERNS) {
     out = out.replace(pattern, '***')
   }

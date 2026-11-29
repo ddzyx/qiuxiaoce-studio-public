@@ -314,7 +314,7 @@ for bad_extra_path in ("b/evil.txt", "a_evil/outside.txt", "x/y/z.txt"):
     except PluginError as e:
         check(f"路径切片越界条目 {bad_extra_path!r} 被拒（kind=unsafe）", e.kind == "unsafe", str(e))
 
-# 正常带单层目录前缀的已签名包（顶层 qxc-plugin.sig + pkg-dir/*）应正常安装
+# 正常带单层目录前缀的已签名包（顶层 qxc-plugin.sig + pkg-dir/*，以及 pkg-dir/qxc-plugin.sig 两种包装）应正常安装
 nested_mf = _l1_manifest("sec-nested-ok", "sec-nested-ok")
 nested_zip = _make_zip(_sign_files({
     "pkg-dir/qxc-plugin.json": json.dumps(nested_mf, ensure_ascii=False),
@@ -323,6 +323,16 @@ nested_zip = _make_zip(_sign_files({
 nested_entry = installer.install_from_bytes(nested_zip, source="store", dev=False)
 check("合法单层目录前缀的已签名商店包正常安装",
       nested_entry["id"] == "sec-nested-ok" and nested_entry["signed"] is True)
+installer.uninstall("sec-nested-ok", keep_data=False)
+
+nested_inner_signed = _sign_files({
+    "qxc-plugin.json": json.dumps(nested_mf, ensure_ascii=False),
+    "skills/sec-nested-ok/SKILL.md": _skill_md("sec-nested-ok"),
+})
+nested_inner_zip = _make_zip({f"pkg-dir/{k}": v for k, v in nested_inner_signed.items()})
+nested_inner_entry = installer.install_from_bytes(nested_inner_zip, source="store", dev=False)
+check("1 层目录内含 qxc-plugin.sig 的已签名商店包正常验签安装",
+      nested_inner_entry["id"] == "sec-nested-ok" and nested_inner_entry["signed"] is True)
 installer.uninstall("sec-nested-ok", keep_data=False)
 
 # 3c. 商店 L1 强验签

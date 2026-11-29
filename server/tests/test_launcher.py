@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 HELPER = SCRIPTS / "launcher_check.py"
 BUILDER = SCRIPTS / "build_release_zip.py"
-EXPECTED_VERSION = "1.0.2"
+EXPECTED_VERSION = "1.0.3"
 
 # 发行包里绝不允许出现的路径（凭据、运行数据、私有资料、依赖与构建杂物）
 FORBIDDEN_DIRS = {"data", "local", "docs", ".dsh", ".zcode", ".agents", ".git", "node_modules",

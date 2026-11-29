@@ -424,13 +424,15 @@ def save_override(kind: str, key: str, payload: dict[str, Any]) -> dict[str, Any
                 raise WorkshopError(str(exc), kind="field") from exc
             return get_asset_detail("report_template", checked)
 
+        safe_title = " ".join(str(title).replace("\r", " ").replace("\n", " ").split()) or checked
+        safe_desc = " ".join(str(desc).replace("\r", " ").replace("\n", " ").split())
         dst = _report_override_root() / f"{checked}.md"
         dst.parent.mkdir(parents=True, exist_ok=True)
         head = [
             "---",
             f"name: {checked}",
-            f"title: {title}",
-            f"description: {desc}",
+            f"title: {safe_title}",
+            f"description: {safe_desc}",
             f"needs_pack: {'true' if needs_pack else 'false'}",
             f"pack_kind: {pack_kind}",
             "---",

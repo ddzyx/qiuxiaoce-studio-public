@@ -20,10 +20,9 @@ const BACKEND_HINT = 'http://127.0.0.1:8620'
 // 部署基址（子路径部署）
 // ---------------------------------------------------------------------------
 /**
- * Vite 的 BASE_URL：根路径部署为 '/'，子路径部署（公网只读演示实例 /demo/）为 '/demo/'。
+ * Vite 的 BASE_URL：根路径部署为 '/'，子路径部署（如 '/demo/'）可透传前缀。
  * 页面里的接口调用一律写 '/api/...'，由 apiUrl() 补上前缀落成 '/demo/api/...'；
- * 线上由 nginx 把 /demo/ 去掉前缀反代到后端（见 cloud/deploy/studio.qiuxiaoce.com.conf.example），
- * 因此后端路由本身不带子路径，接口文档里的路径也仍是 /api/...。
+ * 后端路由本身不带子路径，接口文档里的路径也仍是 /api/...。
  */
 const APP_BASE = (import.meta.env.BASE_URL || '/')
 const BASE_PREFIX = APP_BASE.replace(/\/+$/, '')
