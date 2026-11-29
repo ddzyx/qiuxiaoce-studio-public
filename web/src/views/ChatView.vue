@@ -310,6 +310,22 @@
           </div>
         </div>
 
+        <div
+          v-if="store.messages.length && !store.running"
+          class="conv-archive-tip"
+          role="note"
+        >
+          <QxcIcon name="studio-book" :size="13" />
+          <span>
+            分析完成后，点击消息右下角<b>「存入复盘归档」</b>即可拆解单场/多场预测 JSON 入库（胜平负/比分/进球数/半全场），赛后可 0 点数核验命中率。
+          </span>
+          <button
+            type="button"
+            class="cat-link"
+            @click="router.push('/review?tab=predictions')"
+          >预测复盘看板 →</button>
+        </div>
+
         <ErrorNotice
           v-if="store.errorDetail"
           class="chat-err"
@@ -543,6 +559,11 @@
                   </button>
                 </div>
               </div>
+            </div>
+
+            <div class="welcome-archive-tip">
+              <QxcIcon name="studio-book" :size="13" />
+              <span>小贴士：每轮分析结束后点击消息底部的<b>「存入复盘归档」</b>，可自动提取单场或多场四维预测入库，在<button type="button" class="wat-link" @click="router.push('/review?tab=predictions')">复盘与账本</button>追踪命中率。</span>
             </div>
           </div>
 
@@ -2136,5 +2157,49 @@ watch(
   .safe-badge-btn {
     display: none;
   }
+}
+
+.conv-archive-tip {
+  max-width: 1080px;
+  width: calc(100% - 32px);
+  margin: 0 auto 6px;
+  padding: 6px 12px;
+  border-radius: var(--r-pill);
+  background: var(--pitch-50, #ecfdf5);
+  border: 1px solid rgba(5, 150, 105, 0.22);
+  color: var(--pitch-800, #065f46);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.conv-archive-tip .cat-link,
+.welcome-archive-tip .wat-link {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--pitch-700, #047857);
+  font-weight: 700;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0 2px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.welcome-archive-tip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+  background: var(--surface-tint);
+  border: 1px dashed rgba(5, 150, 105, 0.28);
+  border-radius: var(--r-pill);
+  padding: 6px 14px;
+  flex-wrap: wrap;
 }
 </style>

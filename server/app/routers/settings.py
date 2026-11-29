@@ -183,10 +183,11 @@ class DatasourceSource(BaseModel):
 
 
 class DatasourceBody(BaseModel):
-    """数据源设置：启用的源与顺序（第一个启用的是主源）+ 回退策略。"""
+    """数据源设置：启用的源与顺序（第一个启用的是主源）+ 回退策略 + 单轮计费调用上限。"""
 
     sources: Optional[list[DatasourceSource]] = None
     strategy: Optional[str] = None
+    metered_call_limit: Optional[Any] = None
 
 
 @router.get("/datasource")
@@ -211,15 +212,24 @@ def put_datasource(body: DatasourceBody):
         if enabling_metered and not settings_service.get_datasource()["qxc_cloud_ready"]:
             raise QxcError("SETTINGS_DATASOURCE_CLOUD_NOT_READY")
     try:
-        result = settings_service.set_datasource(sources, body.strategy)
+        result = settings_service.set_datasource(
+            sources, body.strategy, metered_call_limit=body.metered_call_limit
+        )
     except SettingsError as e:
         raise _settings_error(e) from e
-    note = None
+    notes = []
     if result.get("env_forced"):
-        note = (f"环境变量 QXC_DATASOURCE={result['env_forced']} 优先于本文件，"
-                "所以当前实际生效的是环境变量指定的数据源；要按界面选择生效，先去掉该环境变量。")
+        notes.append(f"环境变量 QXC_DATASOURCE={result['env_forced']} 优先于本文件，"
+                     "所以当前实际生效的是环境变量指定的数据源；要按界面选择生效，先去掉该环境变量。")
+    if result.get("metered_call_limit_env_forced") is not None:
+        notes.append(
+            f"环境变量 QXC_METERED_CALL_LIMIT={result['metered_call_limit_env_forced']} "
+            "优先于界面设置的单轮调用上限；要按界面设置生效，先去掉该环境变量。"
+        )
+    note = " ".join(notes) if notes else None
     primary = result.get("primary") or "(无)"
-    msg = f"数据源已保存：主源 {primary}，策略 {result.get('strategy')}，改动即时生效"
+    limit_eff = result.get("metered_call_limit_effective", 20)
+    msg = f"数据源已保存：主源 {primary}，策略 {result.get('strategy')}，单轮调用上限 {limit_eff} 次，改动即时生效"
     return ok(result, msg=msg, ai_note=note)
 
 
@@ -531,6 +541,14 @@ def _settings_error(e: SettingsError) -> QxcError:
         return QxcError("SETTINGS_DATASOURCE_UNKNOWN", provider=_tail(text, "未知数据源"))
     if "至少要启用一个数据源" in text or "至少要保留一个数据源条目" in text:
         return QxcError("SETTINGS_DATASOURCE_EMPTY")
+    if "单轮云端调用上限" in text:
+        return QxcError(
+            "SETTINGS_DATASOURCE_METERED_LIMIT_INVALID",
+            detail=_clip(text),
+            min=settings_service.MIN_METERED_CALL_LIMIT,
+            max=settings_service.MAX_METERED_CALL_LIMIT,
+            default=settings_service.DEFAULT_METERED_CALL_LIMIT,
+        )
     if "网关地址" in text:
         return QxcError("SETTINGS_LLM_BASE_URL_INVALID", detail=_clip(text))
     if "访问密钥格式" in text:

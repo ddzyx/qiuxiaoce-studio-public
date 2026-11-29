@@ -4,6 +4,19 @@
 
 ---
 
+## v1.0.2（2026-11-29）
+
+### 核心功能升级
+- **结构化赛事预测归档与四维复盘台账**：新增 `prediction_archive_service.py` 及前端归档/复盘面板（`ArchivePredictionsModal.vue`、`PredictionReviewPanel.vue`），支持从对话研判结果抽取结构化预测（未预测维度严格保持 `null`），按胜平负、比分、总进球数、半全场四维确定性结算（缺失半场时半全场自动标 `pending_ht`），并优先命中本地 `football.db` 完赛缓存实现 0 点数即时复盘。
+- **账号授权与首次隐私引导**：授权回环窗口支持自动关闭与回跳工作台；新增首次点击登录前非必须提醒与使用隐私协议引导弹窗（`LoginConsentModal.vue`），清晰告知本地优先与离线免登录边界。
+- **数据源单轮熔断可配与工具优化**：`QXC_METERED_CALL_LIMIT` 默认上限由 12 提升至 20，并支持在「系统设置 → 数据源与账号」按 `1–200` 范围调整（环境变量优先）；`mcp-football` 免费端点不再误计入熔断次数、`list_fixtures` 单日返回上限扩至 500 场、超过 4KB 的工具结果自动采用双空格缩进换行便于引擎分段读取，并同步校对研究 Skill 与数据纪律规则。
+- **GitHub + Gitee 双公开仓与版本检查同步**：正式启用 GitHub 公开仓作为主分发源（保留 Gitee 镜像），将 `update_service.py` 内置默认清单源扩展为官方站、GitHub raw 与 Gitee raw 三源并发择新，同步更新 `README.md`、`UPGRADING.md`、官网静态页及部署/升级任务书。
+
+### 关键修复
+- **公开仓离线 CI 与测试自包含修复**：移除 `test_matchpack.py` 云端桩测试对非入库参考文件的依赖，改为自包含虚构样本；`test_workshop_pack_and_report_plugins.py` 在缺少不开源目录 `cloud/` 时显式跳过云端审核子进程用例，并在开发仓模式下按契约注入临时 `QXC_CLOUD_ADMIN_SECRET`，确保公开仓 GitHub Actions CI 可全绿通过。
+
+---
+
 ## v1.0.1（2026-11-28）
 
 ### 核心功能升级

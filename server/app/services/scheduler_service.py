@@ -332,8 +332,16 @@ def _record_job_log(
 # ---------------------------------------------------------------------------
 
 async def settle_once(trigger: str = "manual", limit: int = SETTLE_LIMIT) -> dict:
-    """执行一次赛后自动结算并记录兼容旧字段与调度日志。"""
+    """执行一次赛后自动结算并记录兼容旧字段与调度日志（同步零点数结算本地缓存结构化预测）。"""
     t0 = time.monotonic()
+    local_pred_summary: dict = {"checked": 0, "settled": 0, "skipped": 0}
+    try:
+        from . import prediction_archive_service
+
+        local_pred_summary = prediction_archive_service.settle_from_local_cache(limit=limit)
+    except Exception:  # noqa: BLE001
+        pass
+
     try:
         with mcp_client.call_context(caller="settle"):
             raw = await mcp_client.call_tool("settle_judgments", {"limit": limit})
@@ -344,9 +352,12 @@ async def settle_once(trigger: str = "manual", limit: int = SETTLE_LIMIT) -> dic
         error = str(exc)
         summary_dict = {}
 
+    if isinstance(summary_dict, dict):
+        summary_dict["predictions_local"] = local_pred_summary
+
     duration_ms = max(1, int((time.monotonic() - t0) * 1000))
     now = int(time.time())
-    settled = int(summary_dict.get("settled") or 0)
+    settled = int(summary_dict.get("settled") or 0) + int(local_pred_summary.get("settled") or 0)
     settings_service.set_internal_settings({
         KEY_LAST_RUN: now,
         KEY_LAST_SOURCE: trigger,
@@ -354,7 +365,7 @@ async def settle_once(trigger: str = "manual", limit: int = SETTLE_LIMIT) -> dic
         KEY_LAST_ERROR: error,
     })
     summary_text = (
-        f"结算完成：处理 {settled} 条判断" if not error else f"结算失败：{error[:200]}"
+        f"结算完成：处理 {settled} 条记录" if not error else f"结算失败：{error[:200]}"
     )
     _record_job_log("auto_settle", trigger, not error, duration_ms, settled, summary_text, error)
     return {"ok": not error, "at": now, "source": trigger, "error": error or None, "result": summary_dict}

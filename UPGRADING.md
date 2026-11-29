@@ -34,7 +34,7 @@
 
 ### 方式 2：源码压缩包（ZIP）安装
 
-1. 从 Gitee 公开仓 Releases 页下载最新版本源码压缩包（`.zip`）；
+1. 从 GitHub Releases（https://github.com/ddzyx/qiuxiaoce-studio-public/releases ）或 Gitee Releases（https://gitee.com/ddzyx/qiuxiaoce-studio-public/releases ）下载最新版本源码压缩包（`.zip`）；
 2. 将压缩包内容**直接解压覆盖**原安装目录；
 3. 若本次更新涉及依赖或前端变化：
    - 后端依赖更新：`server/.venv/bin/python -m pip install -r server/requirements.txt`（Windows 为 `server\.venv\Scripts\python.exe`）；

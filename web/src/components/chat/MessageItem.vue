@@ -156,6 +156,9 @@
 
       <!-- 底部主操作条：冻结为赛前判断 + 存入复盘归档（流式进行中不显示） -->
       <div v-if="!streaming" class="msg-actions">
+        <span v-if="!saved && (message.content || '').length > 80" class="archive-guide-hint">
+          分析完成后点右侧归档，可自动提取单/多场四维预测入库复盘
+        </span>
         <button
           v-if="freezeable"
           type="button"
@@ -170,14 +173,29 @@
         <button
           type="button"
           class="qxc-btn qxc-btn-sm act-archive"
-          :disabled="saving || saved"
-          @click="archive"
+          :disabled="saved || app.readonly"
+          title="自动提取本轮涉及的场次与胜平负/比分/进球数/半全场，存入复盘归档"
+          @click="openArchiveModal"
         >
           <QxcIcon :name="saved ? 'result-hit' : 'studio-book'" :size="14" />
-          <span>{{ saved ? '已归档' : saving ? '归档中…' : '存入复盘归档' }}</span>
+          <span>{{ saved ? (savedPredCount > 0 ? `已归档（${savedPredCount}场）` : '已归档') : '存入复盘归档' }}</span>
         </button>
+        <RouterLink v-if="saved" class="qxc-btn qxc-btn-sm act-review-link" to="/review?tab=predictions">
+          <span>去复盘看板 →</span>
+        </RouterLink>
         <ErrorNotice v-if="archiveError" compact :error="archiveErrorDetail || archiveError" title="归档失败" />
       </div>
+
+      <ArchivePredictionsModal
+        v-if="archiveModalOpen && archiveSessionId != null"
+        :session-id="archiveSessionId"
+        :message-id="archiveMessageId"
+        :default-title="archiveDefaultTitle"
+        :content-md="message.content || ''"
+        :evidence="message.events || null"
+        @close="archiveModalOpen = false"
+        @saved="onArchivedSaved"
+      />
     </template>
   </div>
 </template>
@@ -206,6 +224,7 @@ import {
   printDocumentHtml,
 } from '../../utils/workspaceFiles'
 import ErrorNotice from '../common/ErrorNotice.vue'
+import ArchivePredictionsModal from './ArchivePredictionsModal.vue'
 
 /** 单条消息：用户柔和浅翠绿气泡；助手=纯瓷白研报卡 + .qxc-prose 排版 + 复制/冻结/归档操作。 */
 const props = defineProps({
@@ -216,17 +235,20 @@ const props = defineProps({
 
 const store = useChatStore()
 const app = useAppStore()
-const saving = ref(false)
 const saved = ref(false)
+const savedPredCount = ref(0)
 const copied = ref(false)
 const archiveError = ref('')
 /** 归档失败的完整信息（ApiError），供 ErrorNotice 展示 msg + fix */
 const archiveErrorDetail = ref(null)
+const archiveModalOpen = ref(false)
+const archiveSessionId = ref(null)
 
 // 显式禁用 Markdown 内嵌原始 HTML，输出统一经 DOMPurify 白名单与安全协议校验
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
 const rendered = computed(() => {
-  const rawHtml = DOMPurify.sanitize(md.render(props.message.content || ''), PROSE_PURIFY_CONFIG)
+  const cleanMd = (props.message.content || '').replace(/<!--\s*qxc-predictions:[\s\S]*?-->/gi, '')
+  const rawHtml = DOMPurify.sanitize(md.render(cleanMd), PROSE_PURIFY_CONFIG)
   return DOMPurify.sanitize(linkifyWorkspacePathsInHtml(rawHtml, 'workspace'), RICH_CHIP_PURIFY_CONFIG)
 })
 const relatedFiles = computed(() =>
@@ -351,32 +373,33 @@ function askFreeze() {
   store.requestFreezeJudgment(props.message, reportTemplate.value)
 }
 
-/** 存入复盘归档：标题取正文首个标题或会话标题；失败如实提示。 */
-async function archive() {
+const archiveMessageId = computed(() => {
+  const mid = props.message?.id
+  return typeof mid === 'number' && Number.isFinite(mid) ? mid : null
+})
+
+const archiveDefaultTitle = computed(() => {
+  const h1 = (props.message?.content || '').match(/^#{1,3}\s+(.+)$/m)?.[1]
+  return h1 || store.current?.title || `研究报告 ${new Date().toLocaleDateString('zh-CN')}`
+})
+
+/** 打开存入复盘归档确认弹窗，提取单场或多场四维预测供确认入库。 */
+function openArchiveModal() {
   const owner = store.messagesSessionId
   if (owner == null || owner !== store.currentId) {
     archiveError.value = '会话正在切换或加载中，请稍候再归档'
     return
   }
-  saving.value = true
   archiveError.value = ''
   archiveErrorDetail.value = null
-  try {
-    const h1 = props.message.content.match(/^#{1,3}\s+(.+)$/m)?.[1]
-    const title = h1 || store.current?.title || `研究报告 ${new Date().toLocaleDateString('zh-CN')}`
-    await api.post('/api/review/reports', {
-      session_id: owner,
-      title,
-      content_md: props.message.content,
-      evidence: props.message.events || null,
-    })
-    saved.value = true
-  } catch (e) {
-    archiveError.value = `归档失败：${e?.msg || '请求未完成'}`
-    archiveErrorDetail.value = e?.type ? e : null
-  } finally {
-    saving.value = false
-  }
+  archiveSessionId.value = owner
+  archiveModalOpen.value = true
+}
+
+function onArchivedSaved(payload) {
+  saved.value = true
+  savedPredCount.value = Number(payload?.predCount || 0)
+  archiveModalOpen.value = false
 }
 
 const timeText = computed(() =>
@@ -747,6 +770,20 @@ const timeText = computed(() =>
 
 .act-archive {
   border-radius: var(--r-pill);
+}
+
+.act-review-link {
+  border-radius: var(--r-pill);
+  border-color: rgba(5, 150, 105, 0.35);
+  color: var(--pitch-700);
+  background: var(--pitch-50);
+  text-decoration: none;
+}
+
+.archive-guide-hint {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  margin-right: 2px;
 }
 
 @media (max-width: 768px) {

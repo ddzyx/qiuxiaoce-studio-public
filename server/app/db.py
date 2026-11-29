@@ -252,6 +252,37 @@ CREATE INDEX IF NOT EXISTS idx_wb_credit_logs_session ON wb_credit_logs(session_
 CREATE INDEX IF NOT EXISTS idx_wb_credit_logs_created ON wb_credit_logs(created_at DESC);
 """
 
+# 结构化赛事预测归档与四维复盘台账：每场分析拆为独立记录，支持赛后本地/联网/接口/手录结算与命中统计
+_MIGRATION_0012 = """
+CREATE TABLE IF NOT EXISTS wb_predictions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    report_id INTEGER REFERENCES wb_reports(id) ON DELETE SET NULL,
+    session_id INTEGER NOT NULL REFERENCES wb_sessions(id) ON DELETE CASCADE,
+    message_id INTEGER,
+    fixture_id TEXT NOT NULL DEFAULT '',
+    match_code TEXT NOT NULL DEFAULT '',
+    league TEXT NOT NULL DEFAULT '',
+    home_team TEXT NOT NULL,
+    away_team TEXT NOT NULL,
+    kickoff_ts INTEGER,
+    kickoff_text TEXT NOT NULL DEFAULT '',
+    prediction_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    actual_ht_score TEXT,
+    actual_ft_score TEXT,
+    result_source TEXT NOT NULL DEFAULT '',
+    eval_json TEXT,
+    review_note TEXT NOT NULL DEFAULT '',
+    settled_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wb_predictions_status ON wb_predictions(status, kickoff_ts);
+CREATE INDEX IF NOT EXISTS idx_wb_predictions_session ON wb_predictions(session_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_wb_predictions_report ON wb_predictions(report_id, id);
+CREATE INDEX IF NOT EXISTS idx_wb_predictions_fixture ON wb_predictions(fixture_id);
+"""
+
 MIGRATIONS = [
     (1, "init_domain_tables", _MIGRATION_0001),
     (2, "wb_materials", _MIGRATION_0002),
@@ -264,6 +295,7 @@ MIGRATIONS = [
     (9, "v21_cleaning_materials_calibration_scheduler", _MIGRATION_0009),
     (10, "session_pin_and_archive", _MIGRATION_0010),
     (11, "wb_credit_logs", _MIGRATION_0011),
+    (12, "wb_predictions_archive", _MIGRATION_0012),
 ]
 
 

@@ -37,7 +37,8 @@
         </nav>
       </header>
 
-      <JudgmentsLedger v-if="activeTab === 'judgments'" />
+      <PredictionReviewPanel v-if="activeTab === 'predictions'" />
+      <JudgmentsLedger v-else-if="activeTab === 'judgments'" />
       <BacktestCalibrationPanel v-else-if="activeTab === 'calibration'" />
       <UsageLedgerPanel v-else />
     </div>
@@ -46,16 +47,18 @@
 
 <script setup>
 /**
- * 复盘与账本工作区主视图，负责同步 URL query `?tab=judgments|calibration|ledger`。
+ * 复盘与账本工作区主视图，负责同步 URL query `?tab=predictions|judgments|calibration|ledger`。
  */
 import { computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import QxcIcon from '../components/common/QxcIcon.vue'
+import PredictionReviewPanel from '../components/review/PredictionReviewPanel.vue'
 import JudgmentsLedger from '../components/review/JudgmentsLedger.vue'
 import BacktestCalibrationPanel from '../components/review/BacktestCalibrationPanel.vue'
 import UsageLedgerPanel from '../components/review/UsageLedgerPanel.vue'
 
 const TABS = [
+  { key: 'predictions', label: '预测复盘', icon: 'result-hit' },
   { key: 'judgments', label: '判断台账', icon: 'studio-target' },
   { key: 'calibration', label: '自动回测与校准', icon: 'data-backtest' },
   { key: 'ledger', label: 'Token 与点数账本', icon: 'points-coin' },
@@ -67,7 +70,7 @@ const router = useRouter()
 
 const activeTab = computed(() => {
   const q = typeof route.query.tab === 'string' ? route.query.tab : ''
-  return VALID_TABS.has(q) ? q : 'judgments'
+  return VALID_TABS.has(q) ? q : 'predictions'
 })
 
 function switchTab(key) {

@@ -237,9 +237,11 @@ def test_settings_privacy_datasource() -> None:
     r = client.get("/api/settings/datasource")
     good, body = _ok_body(r)
     data = body["data"] or {}
-    check("数据源 200 + 默认启用内置演示源（主源 builtin-demo，策略 primary_only）",
+    check("数据源 200 + 默认启用内置演示源（主源 builtin-demo，策略 primary_only，默认上限 20）",
           good and data.get("primary") == "builtin-demo" and data.get("strategy") == "primary_only"
-          and data.get("qxc_cloud_ready") is False, r.text[:240])
+          and data.get("qxc_cloud_ready") is False
+          and data.get("metered_call_limit") == 20
+          and data.get("metered_call_limit_effective") == 20, r.text[:260])
     check("数据源按插件口径列出每个源的状态（available/ready/reason/metered）",
           good and "builtin-demo" in (data.get("options") or {})
           and {"available", "ready", "reason", "metered"} <= set((data.get("options") or {}).get("builtin-demo") or {}),
@@ -275,6 +277,35 @@ def test_settings_privacy_datasource() -> None:
     good, body = _ok_body(r)
     check("切回内置演示源 200", good and (body["data"] or {}).get("primary") == "builtin-demo",
           r.text[:200])
+
+    r = client.put("/api/settings/datasource", json={"metered_call_limit": 0})
+    good, _ = _err_body(r, 400, "SETTINGS_DATASOURCE_METERED_LIMIT_INVALID")
+    check("单轮调用上限 0 → 400 SETTINGS_DATASOURCE_METERED_LIMIT_INVALID", good, r.text[:200])
+
+    r = client.put("/api/settings/datasource", json={"metered_call_limit": True})
+    good, _ = _err_body(r, 400, "SETTINGS_DATASOURCE_METERED_LIMIT_INVALID")
+    check("单轮调用上限布尔值 → 400 SETTINGS_DATASOURCE_METERED_LIMIT_INVALID", good, r.text[:200])
+
+    r = client.put("/api/settings/datasource", json={"metered_call_limit": 35})
+    good, body = _ok_body(r)
+    check("修改单轮调用上限为 35 → 200 且持久化生效",
+          good and (body["data"] or {}).get("metered_call_limit") == 35
+          and (body["data"] or {}).get("metered_call_limit_effective") == 35,
+          r.text[:240])
+    import sys as _sys
+    _mcp_dir = str(Path(__file__).resolve().parents[2] / "mcp-football")
+    if _mcp_dir not in _sys.path:
+        _sys.path.insert(0, _mcp_dir)
+    import datasource_router as _dsr
+    _old_env = os.environ.pop("QXC_METERED_CALL_LIMIT", None)
+    try:
+        check("datasource_router 即时读取工作台修改的上限 35", _dsr.metered_call_limit() == 35, str(_dsr.metered_call_limit()))
+    finally:
+        if _old_env is not None:
+            os.environ["QXC_METERED_CALL_LIMIT"] = _old_env
+    r = client.put("/api/settings/datasource", json={"metered_call_limit": 20})
+    good, _ = _ok_body(r)
+    check("恢复单轮调用上限为默认 20", good, r.text[:200])
 
 
 def test_settings_workbench_and_wallpaper() -> None:

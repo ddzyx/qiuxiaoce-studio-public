@@ -178,8 +178,8 @@
       "readers": [
         "mcp-football/datasource_router.py"
       ],
-      "example": "12",
-      "ai_note": "单轮推演调用计费数据源（如球小策云端）的最大次数熔断阈值，默认 12。超过后本轮停止继续消耗点数并返回 METERED_BUDGET_EXCEEDED，不影响演示源与本地导入源。"
+      "example": "20",
+      "ai_note": "单轮推演调用计费数据源（如球小策云端）的最大次数熔断阈值，默认 20；可在工作台「系统设置 → 数据源与账号」修改，设置本环境变量时会覆盖界面配置。超过后本轮停止继续消耗点数并返回 METERED_BUDGET_EXCEEDED，不影响演示源与本地导入源。"
     },
     {
       "key": "QXC_METERED_WINDOW_SECONDS",

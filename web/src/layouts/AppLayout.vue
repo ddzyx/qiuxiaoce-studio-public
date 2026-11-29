@@ -395,6 +395,14 @@
       @close="legalOpen = false"
     />
 
+    <!-- 首次点击登录前引导（非必须登录提醒 + 使用隐私协议确认，只弹一次） -->
+    <LoginConsentModal
+      :open="auth.loginGuideOpen"
+      @cancel="auth.cancelLoginGuide()"
+      @confirm="auth.confirmLoginGuide()"
+      @open-workbench-legal="openLegalReadonly"
+    />
+
     <!-- 内置 AI 管家全局抽屉 -->
     <AiButlerDrawer />
 
@@ -428,6 +436,7 @@ import { copyErrorReport, setAiContext } from '../utils/errorReport'
 import ModelSwitcherModal from '../components/common/ModelSwitcherModal.vue'
 import LlmOnboardingModal from '../components/common/LlmOnboardingModal.vue'
 import LegalConsentModal from '../components/common/LegalConsentModal.vue'
+import LoginConsentModal from '../components/common/LoginConsentModal.vue'
 import AiButlerDrawer from '../components/common/AiButlerDrawer.vue'
 import AiHelperModal from '../components/common/AiHelperModal.vue'
 import UpdateBanner from '../components/common/UpdateBanner.vue'

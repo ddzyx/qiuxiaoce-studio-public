@@ -65,7 +65,8 @@ STRATEGIES = (STRATEGY_PRIMARY_ONLY, STRATEGY_FALLBACK)
 
 # 门面默认配置：新装机器只启用内置演示源（显式列出 = 显式启用，不是「兜底」）。
 DEFAULT_CONFIG = {"sources": [{"id": "builtin-demo", "enabled": True}],
-                  "strategy": STRATEGY_PRIMARY_ONLY}
+                  "strategy": STRATEGY_PRIMARY_ONLY,
+                  "metered_call_limit": 20}
 
 # 环境变量强制单源（开发/测试用）：QXC_DATASOURCE=demo|qxc_cloud|local 或直接给插件 id。
 ENV_FORCE = "QXC_DATASOURCE"
@@ -105,7 +106,9 @@ E_METERED_BUDGET = "METERED_BUDGET_EXCEEDED"  # 计费数据源单轮调用次�
 
 # 计费数据源单轮硬熔断配置（防 Agent 循环调用把账号点数刷空）
 ENV_METERED_LIMIT = "QXC_METERED_CALL_LIMIT"
-DEFAULT_METERED_CALL_LIMIT = 12
+DEFAULT_METERED_CALL_LIMIT = 20
+MIN_METERED_CALL_LIMIT = 1
+MAX_METERED_CALL_LIMIT = 200
 ENV_METERED_WINDOW = "QXC_METERED_WINDOW_SECONDS"
 DEFAULT_METERED_WINDOW_SECONDS = 180.0
 
@@ -259,7 +262,7 @@ def _log_credit_usage(proc: StdioMcpProcess, tool: str, arguments: dict, payload
 
 
 def metered_call_limit() -> int:
-    """读取计费数据源单轮硬熔断上限（QXC_METERED_CALL_LIMIT，默认 12）。"""
+    """读取计费数据源单轮硬熔断上限（环境变量 QXC_METERED_CALL_LIMIT 优先，否则读 datasource.json，默认 20）。"""
     raw = (os.environ.get(ENV_METERED_LIMIT) or "").strip()
     if raw:
         try:
@@ -268,6 +271,10 @@ def metered_call_limit() -> int:
                 return val
         except ValueError:
             pass
+    cfg_val = load_config().get("metered_call_limit")
+    if isinstance(cfg_val, int) and not isinstance(cfg_val, bool):
+        if MIN_METERED_CALL_LIMIT <= cfg_val <= MAX_METERED_CALL_LIMIT:
+            return cfg_val
     return DEFAULT_METERED_CALL_LIMIT
 
 
@@ -366,7 +373,12 @@ def normalize_config(raw: Any) -> dict:
         sources.append({"id": pid, "enabled": bool(item.get("enabled"))})
     if not sources:
         sources = json.loads(json.dumps(DEFAULT_CONFIG["sources"]))
-    return {"sources": sources, "strategy": strategy}
+    raw_limit = raw.get("metered_call_limit")
+    if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and MIN_METERED_CALL_LIMIT <= raw_limit <= MAX_METERED_CALL_LIMIT:
+        limit_val = raw_limit
+    else:
+        limit_val = DEFAULT_METERED_CALL_LIMIT
+    return {"sources": sources, "strategy": strategy, "metered_call_limit": limit_val}
 
 
 def effective_config() -> dict:
@@ -1214,13 +1226,14 @@ def _check_and_consume_metered_budget(
             source_label = str((proc.capabilities or {}).get("source_name") or proc.plugin_id)
             return _fail(
                 E_METERED_BUDGET,
-                f"计费数据源 {proc.plugin_id} 本轮调用已达硬熔断上限（{limit} 次，"
-                f"可通过环境变量 {ENV_METERED_LIMIT} 调整）；请停止继续调用计费工具，"
-                "基于已获取的数据完成总结或提示用户开启新一轮对话",
+                f"计费数据源 {proc.plugin_id} 本轮调用已达硬熔断上限（{limit} 次）；"
+                "请停止继续调用计费工具，基于已获取的数据完成总结，"
+                "并提示用户可在「系统设置 → 数据源与账号」调高「单轮云端调用上限」（默认 20 次）或开启新一轮对话继续",
                 source_label,
                 f"给什么：{tool} 的数据\n"
                 f"何时会缺：计费数据源单轮调用次数达到硬熔断上限 {limit} 次（{E_METERED_BUDGET}）\n"
-                "缺了改用：使用已拿到的结果完成分析并如实标注「暂无」，禁止继续重试计费数据源",
+                "缺了改用：使用已拿到的结果完成分析并如实标注「暂无」，禁止继续重试计费数据源；"
+                "同时向用户说明可在「系统设置 → 数据源与账号」调整单轮云端调用上限（若设了环境变量 QXC_METERED_CALL_LIMIT 则环境变量优先）",
             ), None
         timestamps.append(now)
     return None, (bucket, now)
@@ -1296,7 +1309,12 @@ def _invoke(proc: StdioMcpProcess, tool: str, arguments: dict) -> dict:
         is_hit = bool((cache_meta or {}).get("hit")) if isinstance(cache_meta, dict) else False
         if not is_hit and "命中本地标准库缓存" in str(payload.get("ai_note") or ""):
             is_hit = True
-        if is_hit and not payload.get("error"):
+        is_free_endpoint = (
+            isinstance(billing_meta, dict)
+            and billing_meta.get("billing_rule") == "free_endpoint"
+            and int(billing_meta.get("credits_charged") or 0) == 0
+        )
+        if (is_hit or is_free_endpoint) and not payload.get("error"):
             _refund_metered_budget(budget_stamp)
         if payload.get("error"):
             proc.last_error = ""

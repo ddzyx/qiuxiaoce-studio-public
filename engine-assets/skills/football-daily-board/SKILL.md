@@ -15,9 +15,9 @@ whenToUse: 用户问"今天有什么比赛""今晚看什么球""周末有哪些�
 
 ## 二、真实 MCP 工具链与调用顺序
 
-1. `mcp__football__list_fixtures(date, league_id?, limit=200)` → 拉取北京时间当日 00:00–24:00 全部赛程（含 `fixture_id`、联赛、开球时间、`cn_lottery_code`、场馆与状态）。若返回 0 条，先核查日期格式或调 `latest_fixture_date()` 确认数据源覆盖，不无限重试。
+1. `mcp__football__list_fixtures(date, league_id?, limit=500)` → 拉取北京时间当日 00:00–24:00 全部赛程（含 `fixture_id`、联赛、开球时间、`cn_lottery_code`、场馆与状态）。若返回 0 条，先核查日期格式或调 `latest_fixture_date()` 确认数据源覆盖，不无限重试。
 2. **焦点场次信息增强**（仅针对重点筛选出的 ≤8 场核心赛事，避免对全天几十场无差别高频请求）：
-   - `mcp__football__get_team(team_id)` → 补充攻防 xG/xGA 基线。
+   - `mcp__football__get_team(team_id)` / `get_team_recent_fixtures(team_id, limit=5)` → 补充基础资料与近况对比（注：云端 `get_team` 不返回 `xg/xga`，要看完整 xG 须对单场调 `get_match_pack`）。
    - `mcp__football__get_team_injuries(team_id)` → 核查伤停映射（注意 `matched=False` 写「伤停数据暂无」）。
    - `mcp__football__get_fixture(fixture_id)` → 补充当值主裁 `referee` 与气象快照 `weather_json`（覆盖率仅约一成，有就写、没有写「天气数据暂无」）。
    - `mcp__football__get_standings(league_id)` → 若重点联赛需要判断争冠/保级张力且数据源支持，免点数读取积分形势。

@@ -170,6 +170,32 @@
         </div>
       </div>
 
+      <div class="set-row ds-limit-row">
+        <label class="row-lbl" for="ds-metered-limit">单轮云端调用上限：</label>
+        <input
+          id="ds-metered-limit"
+          v-model.number="meteredLimitInput"
+          class="qxc-input ds-limit-input tabular"
+          type="number"
+          :min="dsLimitMin"
+          :max="dsLimitMax"
+          step="1"
+          :disabled="dsBusy || app.readonly"
+        />
+        <button
+          class="qxc-btn qxc-btn-sm"
+          type="button"
+          :disabled="dsBusy || app.readonly || !limitDirty"
+          @click="saveMeteredLimit"
+        >保存上限</button>
+        <span class="ds-tech">
+          次（{{ dsLimitMin }}～{{ dsLimitMax }}，默认 {{ dsLimitDefault }}；达上限后本轮熔断防刷点，保存即时生效）
+        </span>
+        <span v-if="ds.metered_call_limit_env_forced != null" class="qxc-pill gold">
+          环境变量覆盖中：{{ ds.metered_call_limit_env_forced }} 次
+        </span>
+      </div>
+
       <div v-if="ds.runtime_policy" class="policy-preview-box">
         <div class="policy-head">
           <span class="policy-title">当前自动生效的 AI 推演取数预设</span>
@@ -287,11 +313,31 @@ async function doLogoutOthers() {
 }
 
 // ---- 数据源 ----
-const ds = ref({ strategy: 'primary_only', sources: [], enabled: [], primary: null, options: {}, cloud: null, note: '' })
+const ds = ref({
+  strategy: 'primary_only',
+  sources: [],
+  enabled: [],
+  primary: null,
+  options: {},
+  cloud: null,
+  note: '',
+  metered_call_limit: 20,
+  metered_call_limit_effective: 20,
+  metered_call_limit_default: 20,
+  metered_call_limit_min: 1,
+  metered_call_limit_max: 200,
+  metered_call_limit_env_forced: null,
+})
+const meteredLimitInput = ref(20)
 const dsBusy = ref(false)
 const dsMsg = ref('')
 const dsErrorDetail = ref(null)
 const jumpBusy = ref('')
+
+const dsLimitMin = computed(() => Number(ds.value?.metered_call_limit_min ?? 1))
+const dsLimitMax = computed(() => Number(ds.value?.metered_call_limit_max ?? 200))
+const dsLimitDefault = computed(() => Number(ds.value?.metered_call_limit_default ?? 20))
+const limitDirty = computed(() => Number(meteredLimitInput.value) !== Number(ds.value?.metered_call_limit ?? 20))
 
 /**
  * 跳转官网「充值点数 / 我的数据服务」：已登录时先同步开窗再向后端换取一次性免登 SSO 链接，
@@ -392,6 +438,7 @@ const enabledCount = computed(() => dsRows.value.filter((r) => r.enabled).length
 async function loadDatasource() {
   try {
     ds.value = await api.get('/api/settings/datasource')
+    meteredLimitInput.value = Number(ds.value?.metered_call_limit ?? 20)
     dsErrorDetail.value = null
   } catch (e) {
     dsErrorDetail.value = e
@@ -404,6 +451,7 @@ async function saveDatasource(payload, okText) {
   dsErrorDetail.value = null
   try {
     ds.value = await api.put('/api/settings/datasource', payload)
+    meteredLimitInput.value = Number(ds.value?.metered_call_limit ?? 20)
     dsMsg.value = okText
     await app.refreshMetrics?.()
     window.dispatchEvent(new CustomEvent('qxc:privacy-changed'))
@@ -447,6 +495,19 @@ async function setStrategy(key) {
   if (app.readonly || ds.value.strategy === key) return
   const label = DS_STRATEGIES.find((s) => s.key === key)?.name || key
   await saveDatasource({ strategy: key }, `回退策略已改为「${label}」`)
+}
+
+async function saveMeteredLimit() {
+  if (app.readonly || dsBusy.value) return
+  const raw = Number(meteredLimitInput.value)
+  if (!Number.isInteger(raw) || raw < dsLimitMin.value || raw > dsLimitMax.value) {
+    dsErrorDetail.value = {
+      msg: `单轮云端调用上限须为 ${dsLimitMin.value}～${dsLimitMax.value} 的整数`,
+      fix: `请填写 ${dsLimitMin.value}～${dsLimitMax.value} 之间的整数（默认 ${dsLimitDefault.value}）后再保存。`,
+    }
+    return
+  }
+  await saveDatasource({ metered_call_limit: raw }, `单轮云端调用上限已保存为 ${raw} 次`)
 }
 
 async function refreshCloudKey() {
@@ -646,6 +707,10 @@ onUnmounted(() => {
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-2);
+}
+.ds-limit-input {
+  width: 84px;
+  text-align: center;
 }
 
 .policy-preview-box {

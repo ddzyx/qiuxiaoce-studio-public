@@ -909,7 +909,7 @@ def _spec_status(short: Any) -> str:
 def _list_fixtures(date: Optional[str], league_id: Optional[str],
                    limit: int, team_id: Optional[str] = None) -> tuple[list[dict[str, Any]], Optional[int]]:
     """按日期查赛程：未按联赛/球队过滤且单日 <=60 场走免费 public/today-fixtures；带过滤或超 60 场走服务端 SQL 过滤的计费 /fixtures。"""
-    want = max(1, min(int(limit), 200))
+    want = max(1, min(int(limit), 500))
     collected: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     total: Optional[int] = None
@@ -951,9 +951,9 @@ def _list_fixtures(date: Optional[str], league_id: Optional[str],
             seen_ids = set()
             total = None
 
-    # 2. 超 60 场或公共接口 404 时：按 next_cursor 自动翻页计费 /fixtures（每页严格 <=50）
+    # 2. 超 60 场或公共接口 404 时：按 next_cursor 自动翻页计费 /fixtures（每页严格 <=50，最多 10 页覆盖 500 场）
     page_cap = 50
-    max_pages = 4
+    max_pages = 10
     seen_cursors: set[str] = set()
     cursor: Optional[str] = None
 
@@ -1530,13 +1530,13 @@ def get_team(team_id: str, force_refresh: bool = False) -> dict:
 
     给什么：`data` 的 team_id / name / name_zh / code / country / founded / venue_* / logo。
     何时会缺：id 不存在返回 `ENTITY_NOT_FOUND`；裸整数或别的源前缀返回 `INVALID_ARGUMENT`；
-    部分联赛（如 J2 League、K League 2）不提供单场 xG，xg/xga 为空。
-    缺了改用：先用 search_teams 拿到带前缀 ID；xG 缺失改用 get_team_recent_fixtures 与 get_h2h。
+    球小策开放平台球队详情接口不返回赛季 xG，xg/xga 恒为空。
+    缺了改用：先用 search_teams 拿到带前缀 ID；要取真实 xG 改用 get_match_pack(fixture_id)，否则用 get_team_recent_fixtures 与 get_h2h。
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
     what = "球队详情 data（team_id / name / name_zh / country / founded / venue_*）"
-    missing = "team_id 不存在返回 ENTITY_NOT_FOUND；部分联赛不提供单场 xG，xg/xga 为空"
-    alternative = "先用 search_teams 拿 ID；xG 缺失改用 get_team_recent_fixtures 与 get_h2h"
+    missing = "team_id 不存在返回 ENTITY_NOT_FOUND；开放平台球队详情接口不返回 xG，xg/xga 恒为空"
+    alternative = "先用 search_teams 拿 ID；要取真实 xG 改用 get_match_pack(fixture_id)，或改用 get_team_recent_fixtures 与 get_h2h"
     try:
         short = _strip(team_id, "球队")
     except _BadId as exc:
@@ -1544,9 +1544,9 @@ def get_team(team_id: str, force_refresh: bool = False) -> dict:
                      what, "参数不合法", alternative)
 
     def judge(payload: dict) -> tuple[str, str, str]:
-        """xG/xGA 为空时标 partial（开放平台部分联赛不提供单场 xG）。"""
+        """xG/xGA 为空时标 partial（开放平台球队详情不提供 xG，须走 get_match_pack）。"""
         if isinstance(payload, dict) and not payload.get("xg") and not payload.get("xga"):
-            return ("partial", "该队 xG/xGA 为空：开放平台部分联赛不提供单场 xG", "球队详情已返回")
+            return ("partial", "开放平台球队详情不返回 xg/xga；要取真实 xG 请改用 get_match_pack(fixture_id)", "球队详情已返回")
         return "full", "", ""
 
     return _cached_guard(
@@ -1608,7 +1608,7 @@ def list_fixtures(date: Optional[str] = None, league_id: Optional[str] = None,
     缺了改用：改用 get_team_recent_fixtures / get_h2h 看历史；禁止凭训练知识列出"今天应该有的比赛"。
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
-    cap = 200
+    cap = 500
     eff = max(1, min(int(limit or 20), cap))
     what = ("赛程 data[]（fixture_id / date / kickoff_ts / status / league_id / 双方 ID 与名称 / 比分）")
     missing = "该日期没有赛程时为空数组（正常空态）；源侧截断时标 partial；缺密钥返回 CLOUD_KEY_MISSING"

@@ -48,6 +48,7 @@ MANIFEST_SCHEMA = 1
 # 默认清单源（设置里可增删排序；环境变量 QXC_UPDATE_URLS 优先于设置，逗号分隔）
 DEFAULT_SOURCES = (
     "https://studio.qiuxiaoce.com/releases/manifest.json",
+    "https://raw.githubusercontent.com/ddzyx/qiuxiaoce-studio-public/main/releases/manifest.json",
     "https://gitee.com/ddzyx/qiuxiaoce-studio-public/raw/main/releases/manifest.json",
 )
 MAX_SOURCES = 6

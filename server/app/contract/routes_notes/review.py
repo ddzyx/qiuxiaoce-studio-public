@@ -8,8 +8,8 @@ NOTES = {
     ),
     "create_report": (
         "把一段研究结论存入复盘归档，data 是新建成果对象（含 id/session_id/title/content_md/evidence/"
-        "created_at）。session_id 必须是真实会话（GET /api/sessions 可取），title 1~200 字、content_md 非空，"
-        "否则返回 VALIDATION_FAILED。存完用 GET /api/review/reports 可在归档列表看到并导出。"
+        "created_at 及可选 predictions 数组）。session_id 必须是真实会话（GET /api/sessions 可取），"
+        "title 1~200 字、content_md 非空；若传入 predictions 数组则同批写入结构化预测记录。"
     ),
     "get_report": (
         "成果详情（data 含 content_md 正文与 evidence 证据 JSON）。成果不存在返回 NOT_FOUND——"
@@ -86,5 +86,37 @@ NOTES = {
     "dismiss_calibration_suggestion": (
         "忽略指定 card_id 的待确认校准建议（标记为 dismissed，不再出现在 suggestions 列表）。"
         "card_id 不存在返回 NOT_FOUND，当前生效卡不能直接按建议忽略（返回 BAD_REQUEST）。"
+    ),
+    "extract_predictions": (
+        "从单场或多场分析报告 Markdown 中提取标准化比赛预测清单，data 含 extractor 与 matches 数组"
+        "（每场含 fixture_id/match_code/league/home_team/away_team/kickoff_text 及 prediction 字典）。"
+        "提取不到比赛时 matches 可能为空数组，调用方可由用户补充或回落为纯文本归档。"
+    ),
+    "list_predictions": (
+        "结构化赛事预测台账与四维命中率统计，data 含 items 数组与 stats（total/pending_count/settled_count/"
+        "dimensions.{spf,rqspf,score,goals,bqc}）。dimensions 中未预测字段不计入分母；为空数组属正常。"
+    ),
+    "create_predictions": (
+        "批量保存用户确认后的结构化赛事预测，data 为新建预测记录数组。"
+        "每条至少需要 home_team 与 away_team，缺少则返回 PREDICTION_INVALID_PAYLOAD。"
+    ),
+    "delete_prediction": (
+        "删除指定 id 的结构化预测记录，成功返回 data=null。记录不存在返回 NOT_FOUND。删除不可恢复。"
+    ),
+    "settle_predictions_local": (
+        "零点数本地缓存复盘，只查 data/football.db 已完赛缓存；未命中缓存的场次直接跳过，不消耗任何云端点数。"
+        "data 含 checked/settled/skipped/settled_ids。"
+    ),
+    "settle_prediction_manual": (
+        "手录指定预测的实际全场比分（及可选半场比分）并即时判定四维命中状态，data 为更新后的预测记录。"
+        "比分格式必须为 '主-客'（如 2-1），否则返回 PREDICTION_INVALID_SCORE。"
+    ),
+    "settle_prediction_cloud": (
+        "由用户显式触发：调用足球数据源接口拉取指定场次半全场终场比分并复盘，data 为更新后的预测记录。"
+        "比赛未完赛返回 PREDICTION_MATCH_NOT_FINAL，找不到场次返回 PREDICTION_RESULT_NOT_FOUND。"
+    ),
+    "settle_prediction_web": (
+        "由用户显式触发：通过免费 web_search 检索赛果并由模型核对半全场比分及生成归因，data 为更新后的预测记录（0 数据点数）。"
+        "无法确证终场比分时返回 PREDICTION_RESULT_NOT_FOUND，不编造比分。"
     ),
 }

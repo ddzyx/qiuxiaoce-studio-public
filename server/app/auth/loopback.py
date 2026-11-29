@@ -4,13 +4,30 @@
 5 分钟超时自毁；state 在回调侧比对，不符即按失败处理并销毁服务。
 """
 import logging
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
 logger = logging.getLogger(__name__)
 
-PAGE_OK = "<html><body style='font-family:sans-serif;text-align:center;padding-top:80px'><h2>✓ 授权完成</h2><p>请返回球小策工作台，窗口可关闭。</p></body></html>"
+
+def _workbench_url() -> str:
+    """获取本机工作台入口 URL（供无法自动关窗时兜底跳转）。"""
+    raw = (os.environ.get("QXC_PORT") or "8620").strip()
+    try:
+        port = int(raw)
+        if not 1 <= port <= 65535:
+            port = 8620
+    except ValueError:
+        port = 8620
+    return f"http://127.0.0.1:{port}/"
+
+
+_PAGE_OK_TEMPLATE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>授权完成</title></head><body style="font-family:sans-serif;text-align:center;padding-top:80px"><h2>✓ 授权完成</h2><p id="qxc-auth-tip">正在返回球小策工作台…</p><p id="qxc-auth-back" hidden><a href="__WORKBENCH_URL__">立即返回球小策工作台</a></p><script>(function(){var home="__WORKBENCH_URL__";try{if(window.opener&&!window.opener.closed){window.opener.focus();}}catch(e){}try{window.opener=null;window.close();}catch(e){}setTimeout(function(){var tip=document.getElementById("qxc-auth-tip");if(tip){tip.textContent="授权已完成，当前窗口未能自动关闭，请手动关闭；即将跳转回球小策工作台…";}var back=document.getElementById("qxc-auth-back");if(back){back.hidden=false;}setTimeout(function(){window.location.replace(home);},1500);},500);})();</script></body></html>"""
+PAGE_OK = _PAGE_OK_TEMPLATE.replace("__WORKBENCH_URL__", _workbench_url())
+# 说明：浏览器只允许脚本关闭由 window.open 打开的窗口；登录入口保留 opener 以支持自动关窗。
+# 若浏览器仍阻止 window.close，500ms 后提示手动关闭并展示返回链接，1.5s 后自动跳转回工作台。
 PAGE_FAIL = "<html><body style='font-family:sans-serif;text-align:center;padding-top:80px'><h2>✗ 授权失败</h2><p>{msg}</p><p>请返回工作台重试。</p></body></html>"
 
 

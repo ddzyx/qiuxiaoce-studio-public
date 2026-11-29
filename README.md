@@ -8,15 +8,17 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v1.0.1-emerald" alt="Version: v1.0.1"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/Version-v1.0.2-emerald" alt="Version: v1.0.2"></a>
   <img src="https://img.shields.io/badge/Python-3.12%20%7C%203.13-blue" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/Node.js-20.19%2B%20%7C%2022.12%2B-brightgreen" alt="Node.js">
   <img src="https://img.shields.io/badge/%E7%95%8C%E9%9D%A2-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87-red" alt="界面：简体中文">
+  <a href="https://github.com/ddzyx/qiuxiaoce-studio-public"><img src="https://img.shields.io/badge/GitHub-qiuxiaoce--studio-181717?logo=github" alt="GitHub 仓库"></a>
   <a href="https://gitee.com/ddzyx/qiuxiaoce-studio-public"><img src="https://img.shields.io/badge/Gitee-qiuxiaoce--studio-orange" alt="Gitee 仓库"></a>
   <a href="https://studio.qiuxiaoce.com/demo/"><img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E6%BC%94%E7%A4%BA-studio.qiuxiaoce.com-16a34a" alt="在线演示"></a>
 </p>
 
 <p align="center">
+  <a href="#关于球小策与服务形态对比">🧭 球小策简介与服务对比</a> ·
   <a href="#零门槛安装与启动">🚀 零门槛安装</a> ·
   <a href="#遇到问题怎么解决四重兜底保障">🛠️ 排障与急救</a> ·
   <a href="#球小策官网与生态导航">🌐 球小策官网与栏目</a> ·
@@ -39,6 +41,31 @@
 
 ---
 
+## 关于球小策与服务形态对比
+
+**球小策**（[www.qiuxiaoce.com](https://www.qiuxiaoce.com/)）专注足球赛事结构化数据与 AI 赛前研判，坚持「**事实数据先行、赛前固化留痕、赛后真实复盘**」——让大模型基于多维赛前客观数据而非训练记忆做分析。
+
+面向不同的使用习惯与研究深度，球小策提供从「打开即看」到「本地深度自建」的**五种服务形态**：
+
+| 服务形态 | 核心内容与特点 | 与其他形态的关键区别 | 适合人群 | 入口 |
+|---|---|---|---|---|
+| 🌐 **官网会员订阅** | 覆盖每日**全部竞彩场次及绝大多数北单赛事**，开赛前自动产出标准化赛前研报并留存复盘归档 | **全盘覆盖、全程零操作**：无需挑场、无需配置任何软件或模型，打开网页直接看统一框架下的完整结论 | 想每天省心看全盘赛前结论、不想自己挑场折腾工具的用户 | [今日前瞻](https://www.qiuxiaoce.com/sai-shi-qian-zhan/) · [每日速览](https://www.qiuxiaoce.com/mei-ri-bao-gao-su-lan/) |
+| 🎯 **官网自助分析** | 在官网自选任意场次，实时调用官方分析服务独立生成**仅本人可见**的专属研报 | **赛前任意时刻随点随出、报告私密不公开**：临近开赛时也能重新触发，把**临场市场参考值异动、突发伤停、最新首发变动**等临场变数及时纳入，摆脱固定出稿时间的限制 | 有自己重点盯防的场次、格外看重**赛前临场最新数据变化**、希望独享分析报告的用户 | [比赛列表发起](https://www.qiuxiaoce.com/bi-sai-lie-biao/) |
+| 🤖 **WorkBuddy 专属应用**<br/>（球小策足球研报） | 上线于 WorkBuddy 的**独立定制应用界面**，内置「**赛前研究 / 数据解读 / 内容创作**」三大模式、15 个场景胶囊、多专家协同与官方 OAuth 数据连接器（一键授权直连，支持免费查赛程/积分/榜单及按需深度取数，也可直接粘贴或上传资料） | **比普通 Skill 更完整——开箱即用的专属图形界面**：点击链接直达球小策专属首页，选模式、点胶囊即可开研，直接复用 WorkBuddy 模型额度，零配置、免本地部署 | 正在使用（或愿意使用）WorkBuddy，希望**有专属可视化界面、点一点就能完成专业研究与创作、又不想本地折腾部署**的用户 | [打开 Buddy 应用](https://www.workbuddy.cn/share/asset/buddy?extra_from=pc&resource_type=link&shareCode=ca261129aWFj8JYPLl2Cae4DkrmGwu&share_way=link&sig=UHju927bj2ZaGgiu) · [使用引导](https://www.qiuxiaoce.com/buddy/start.html) |
+| 🧩 **通用 AI 技能版**<br/>（球小策 Skill） | 面向 **豆包、Cursor、Claude、Dify** 等常用 AI 工具的官方技能包，接入开放平台 Key 后在原生对话框中直接调用 200+ 维赛前数据 | **跨平台轻量外挂、不限客户端**：无独立应用界面，直接融入你手头常用的任意 AI 对话框里随手查数据、自由追问或辅助写作 | 日常习惯在豆包、Cursor、Claude 等各类 AI 工具里办公创作，不想换工具或另装软件的轻量与创作者用户 | [开放平台介绍](https://www.qiuxiaoce.com/data-intro/) · [接入教程](https://www.qiuxiaoce.com/creator-docs/) |
+| 💻 **球小策 Studio**<br/>（← **本开源项目**） | 部署在你自己电脑上的全功能 AI 足球研究工作台（MIT 开源，仅监听本地回环） | **数据、模型、方法全权自主**：不绑定球小策数据，支持导入自有表格/数据库与独有扩展指标；模型与分析模板/Skill/Agent 角色均可自由定制；内置赛前判断冻结与 0 Token 多维回测，还能随时让 AI 帮你二次开发扩展功能 | 不满足于只看统一口径的标准报告，**对数据深度、自主可控与个性化研究有更高要求**——想融入自有数据与独家指标、沉淀并回测个人分析体系、或喜欢动手定制功能的进阶玩家与深度研究者 | 本仓库（见下方安装） |
+
+**一句话快速选择：**
+- **省心看全盘结论** → 选**官网会员订阅**
+- **紧盯赛前临场变化、要私密单场报告** → 选**官网自助分析**
+- **想在 WorkBuddy 里用现成专属界面、点一点就开研** → 选**WorkBuddy 专属应用（球小策足球研报）**
+- **不想换工具、在豆包 / Cursor / Claude 等常用 AI 里随手查和聊** → 选**通用 AI 技能版（球小策 Skill）**
+- **要接自有数据、定制分析框架、长期回测或二次开发** → 选**本项目（球小策 Studio）**
+
+> 如果你只需要前四种服务，无需下载或安装本仓库，直接通过上方对应入口即可使用；准备在本地搭建专属研究工作台，请继续看下方「零门槛安装与启动」。
+
+---
+
 ## 零门槛安装与启动
 
 不用配环境、不用记命令。打开任意一款**桌面 AI 工具**（**WorkBuddy / Qoder / Trae / Codex / Cursor / Claude Code** 任选其一），把下面这段话直接发给它，它就会全程替你下载、部署、启动并带你跑通第一场比赛：
@@ -53,8 +80,8 @@
 
 【第 1 步 · 自动把项目下载到我电脑（不要让我自己敲 git）】
 - 先检查本机是否已安装 git：
-  - 若有 git：克隆 https://gitee.com/ddzyx/qiuxiaoce-studio-public.git 到纯英文、无空格目录（如 ~/qiuxiaoce-studio 或 D:\qiuxiaoce-studio）；
-  - 若没有 git：直接从 Gitee 公开仓下载源码压缩包（zip）并自动解压到上述纯英文目录，不要卡在让我学 Git。
+  - 若有 git：优先克隆 https://github.com/ddzyx/qiuxiaoce-studio-public.git（国内镜像备用：https://gitee.com/ddzyx/qiuxiaoce-studio-public.git ）到纯英文、无空格目录（如 ~/qiuxiaoce-studio 或 D:\qiuxiaoce-studio）；
+  - 若没有 git：直接从 GitHub 或 Gitee 公开仓下载源码压缩包（zip）并自动解压到上述纯英文目录，不要卡在让我学 Git。
 
 【第 2 步 · 自动识别系统环境，完成检查、安装与启动】
 - 通读项目内的 AGENTS.md 与 ai-docs/部署任务书--球小策Studio本地部署-写给编码AI-20261007.md；
@@ -91,7 +118,7 @@
 <summary>手动启动、发行版 ZIP 与无损升级（给熟悉终端的开发者）</summary>
 
 - **一键启动（仅监听 `127.0.0.1:8620`）**：克隆仓库后在根目录运行 `./start.sh`（Windows 双击或运行 `start.bat`），自动建立 `server/.venv`、安装依赖并按需构建前端页面。
-- **发行版 ZIP（免 Node.js）**：前往 Gitee 公开仓 Releases 页下载预构建版源码包，解压后直接运行 `./start.sh` 或 `start.bat`。
+- **发行版 ZIP（免 Node.js）**：前往 [GitHub Releases](https://github.com/ddzyx/qiuxiaoce-studio-public/releases) 或 [Gitee Releases](https://gitee.com/ddzyx/qiuxiaoce-studio-public/releases) 下载预构建版源码包，解压后直接运行 `./start.sh` 或 `start.bat`。
 - **一键无损升级**：已部署用户运行 `./update.sh`（Windows 运行 `update.bat`），全程隔离保护 `data/`、`server/.env*`、`judgments/*.db`、`ledger/*.db`。完整说明见 [版本升级指南（UPGRADING.md）](UPGRADING.md) 与 [更新日志（CHANGELOG.md）](CHANGELOG.md)。
 - **源码热更与二次开发**：参见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [本地部署任务书](ai-docs/部署任务书--球小策Studio本地部署-写给编码AI-20261007.md)。
 
@@ -140,7 +167,7 @@
 3. **第 3 层 · 零依赖「应急救援台」（http://127.0.0.1:8629）**：即便主程序因配置损坏打不开，独立监听 `8629` 端口的零依赖救援台仍可正常访问，支持查看崩溃报错、还原配置快照、升级/回滚，以及通过 `.qxcbackup` 离线备份文件恢复本地数据。
 4. **第 4 层 · 不依赖任何环境的纯静态「离线急救页」（[`rescue.html`](rescue.html)）**：**就算 Python 缺失、依赖损坏、前端白屏或任何服务都起不来，直接双击项目根目录的 `rescue.html` 照样秒开**（`start.bat` / `start.sh` 启动失败时也会自动弹出）。选好故障场景、粘入报错即可前端自动脱敏，一键复制完整求救指令粘贴给 **WorkBuddy、豆包工作台（桌面版）、千问工作台、Codex** 等外部桌面 AI 帮你彻底解决。
 
-> 其他常用入口：[版本升级指南（UPGRADING.md）](UPGRADING.md) · [更新日志（CHANGELOG.md）](CHANGELOG.md) · [常见运行症状速查](ai-docs/排障任务书--运行症状速查-写给编码AI-20261007.md) · [Gitee Issue 反馈](https://gitee.com/ddzyx/qiuxiaoce-studio-public/issues)
+> 其他常用入口：[版本升级指南（UPGRADING.md）](UPGRADING.md) · [更新日志（CHANGELOG.md）](CHANGELOG.md) · [常见运行症状速查](ai-docs/排障任务书--运行症状速查-写给编码AI-20261007.md) · [GitHub Issue](https://github.com/ddzyx/qiuxiaoce-studio-public/issues) · [Gitee Issue](https://gitee.com/ddzyx/qiuxiaoce-studio-public/issues)
 
 ---
 

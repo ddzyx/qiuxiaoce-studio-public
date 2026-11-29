@@ -19,13 +19,15 @@ NOTES = {
         "data.options 按 id 给出每个源的 name/kind/available/ready/reason/metered/restarts/prefix/tools。"
         "ready 为 false 时 data.options[id].reason 写清真实原因（缺密钥、插件被停用、目录缺失、运行故障）。"
         "data.cloud 是开放平台账号状态（api_key_mask 与 credits_remaining，不含密钥原文）；"
+        "data.metered_call_limit / metered_call_limit_effective / metered_call_limit_env_forced 给出单轮云端计费调用硬熔断上限（1-200，默认 20）；"
         "data.runtime_policy 给出当前自动匹配的 AI 取数策略预设（id/title/badge/summary/web_search_enabled），已同步注入会话 Prompt；"
         "data.env_forced 非空表示实际生效的源被环境变量 QXC_DATASOURCE 覆盖，界面配置此时不生效。"
         "当前赛季数据只有 builtin-qxc-cloud 能提供，演示包只含 2020/21～2025/26 赛季（比赛日期 2020-08～2026-05）。"
     ),
     "put_datasource": (
-        "提交 {sources:[{id, enabled}], strategy} 保存数据源设置（两个字段都可单独提交）；"
-        "顺序即路由顺序，第一个启用的是主源。data 是保存后的完整配置（结构同 GET，含更新后的 runtime_policy 预设摘要）。"
+        "提交 {sources:[{id, enabled}], strategy, metered_call_limit} 保存数据源设置（三个字段都可单独提交）；"
+        "顺序即路由顺序，第一个启用的是主源；metered_call_limit 范围 1-200（默认 20）。"
+        "data 是保存后的完整配置（结构同 GET，含更新后的 runtime_policy 预设摘要与单轮调用上限）。"
         "启用计费源 builtin-qxc-cloud 前要求本机已有账号数据密钥，缺密钥返回 "
         "SETTINGS_DATASOURCE_CLOUD_NOT_READY（409），不会偷偷回退演示数据；"
         "一个源都不启用返回 SETTINGS_DATASOURCE_EMPTY（400）。保存后无需重启，门面每次调用即时读取。"

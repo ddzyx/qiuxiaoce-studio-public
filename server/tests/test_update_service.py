@@ -255,7 +255,7 @@ def main() -> int:
     check("被环境变量覆盖时 status 标 env_override", update_service.status()["env_override"] is True)
     os.environ.pop("QXC_UPDATE_URLS", None)
     bad_env = update_service.stored_sources  # noqa: F841  （保证函数存在且可调用）
-    check("内置默认源是两个（官方站 + Gitee 公开仓）", len(update_service.DEFAULT_SOURCES) == 2)
+    check("内置默认源是三个（官方站 + GitHub + Gitee 公开仓）", len(update_service.DEFAULT_SOURCES) == 3)
 
     print("== 8. 原始清单格式（方案 8.2 字段齐全） ==")
     sample = manifest(latest="0.3.0")

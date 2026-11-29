@@ -25,6 +25,7 @@ import hashlib
 import io
 import json
 import os
+import secrets
 import shutil
 import socket
 import subprocess
@@ -275,7 +276,9 @@ def main() -> int:
     os.environ["QXC_DATA_DIR"] = str(client_data)
     os.environ["QXC_CLOUD_DATA_DIR"] = str(cloud_data)
     os.environ["QXC_CLOUD_SIGNING_KEY_FILE"] = str(key_file)
+    admin_secret = secrets.token_hex(24)
     os.environ["QXC_CLOUD_ADMIN_ACCOUNT_IDS"] = ACCOUNT_ADMIN
+    os.environ["QXC_CLOUD_ADMIN_SECRET"] = admin_secret
     os.environ["QXC_CLOUD_ENV_FILE"] = str(tmp / "absent.env")
     os.environ["QXC_CLOUD_AUTH_ISSUER"] = "https://issuer.invalid"
     os.environ["QXC_CLOUD_PUBLIC_BASE"] = "https://studio.invalid"
@@ -365,6 +368,8 @@ def main() -> int:
         import httpx
 
         headers = {"X-ABV2-Token": token} if token else {}
+        if token == TOKEN_ADMIN:
+            headers["X-QXC-Admin-Key"] = admin_secret
         resp = httpx.request(method, f"{CLOUD_BASE}{path}", headers=headers, timeout=30, **kwargs)
         try:
             return resp.status_code, resp.json()

@@ -484,6 +484,14 @@ def main() -> int:
     check("unwrap 旧结构原样返回", client.unwrap([{"team_id": 2}]) == [{"team_id": 2}], "")
     check("unwrap 文本原样返回", client.unwrap("原始文本") == "原始文本", "")
 
+    print("== 6. 大体量返回值多行格式化序列化（溢盘后 read/grep 可分段读取） ==")
+    small_txt = mcp_mod._serialize_tool_result({"data": [{"name": "阿森纳"}]})
+    big_txt = mcp_mod._serialize_tool_result({"data": [{"name": "阿森纳", "idx": i} for i in range(300)]})
+    check("小包体保持单行紧凑 JSON 且中文不转义", "\n" not in small_txt and "阿森纳" in small_txt, small_txt[:120])
+    check("大包体(>4KB)自动缩进换行且中文保留",
+          big_txt.count("\n") > 500 and "阿森纳" in big_txt,
+          f"lines={big_txt.count(chr(10))}")
+
     print(f"\nMCP 返回契约：通过 {passed}，失败 {failed}")
     return 1 if failed else 0
 

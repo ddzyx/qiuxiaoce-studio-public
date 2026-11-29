@@ -30,7 +30,7 @@
         <p v-if="frozenSub" class="done-sub tabular">{{ frozenSub }}</p>
         <p class="done-tip">冻结后不可覆盖，如需调整请在那里「修订」产生新版本。</p>
         <footer class="dlg-foot">
-          <RouterLink class="qxc-btn qxc-btn-primary" to="/review" @click="close">去复盘归档查看</RouterLink>
+          <RouterLink class="qxc-btn qxc-btn-primary" to="/review?tab=judgments" @click="close">去判断台账查看</RouterLink>
           <button type="button" class="qxc-btn qxc-btn-ghost" @click="close">关闭</button>
         </footer>
       </div>

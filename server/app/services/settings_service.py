@@ -94,15 +94,19 @@ STRATEGY_PRIMARY_ONLY = "primary_only"
 STRATEGY_FALLBACK = "fallback"
 DATASOURCE_STRATEGIES = (STRATEGY_PRIMARY_ONLY, STRATEGY_FALLBACK)
 # 默认配置：只启用内置演示源（显式列出 = 显式启用，演示源不作为任何回退兜底）
+DEFAULT_METERED_CALL_LIMIT = 20
+MIN_METERED_CALL_LIMIT = 1
+MAX_METERED_CALL_LIMIT = 200
 DEFAULT_DATASOURCE = {"sources": [{"id": "builtin-demo", "enabled": True}],
-                      "strategy": STRATEGY_PRIMARY_ONLY}
+                      "strategy": STRATEGY_PRIMARY_ONLY,
+                      "metered_call_limit": DEFAULT_METERED_CALL_LIMIT}
 DEMO_DB_FILE = ASSETS_DIR / "data-pack" / "football_demo.db"
 # 计费源（首次启用要让用户确认消费）
 METERED_SOURCE_IDS = ("builtin-qxc-cloud",)
 
 
 def _normalize_datasource(raw: object) -> dict:
-    """把任意输入规范成合法配置（未知策略回落 primary_only；去掉重复/空 id）。"""
+    """把任意输入规范成合法配置（未知策略回落 primary_only；去掉重复/空 id；上限夹在合法区间）。"""
     if not isinstance(raw, dict):
         return json.loads(json.dumps(DEFAULT_DATASOURCE))
     strategy = str(raw.get("strategy") or "").strip().lower()
@@ -120,7 +124,12 @@ def _normalize_datasource(raw: object) -> dict:
         sources.append({"id": pid, "enabled": bool(item.get("enabled"))})
     if not sources:
         sources = json.loads(json.dumps(DEFAULT_DATASOURCE["sources"]))
-    return {"sources": sources, "strategy": strategy}
+    raw_limit = raw.get("metered_call_limit")
+    if isinstance(raw_limit, int) and not isinstance(raw_limit, bool) and MIN_METERED_CALL_LIMIT <= raw_limit <= MAX_METERED_CALL_LIMIT:
+        limit_val = raw_limit
+    else:
+        limit_val = DEFAULT_METERED_CALL_LIMIT
+    return {"sources": sources, "strategy": strategy, "metered_call_limit": limit_val}
 
 
 # 内置/官方数据源插件在未启动过健康检查文件时的静态兜底元数据
@@ -243,6 +252,17 @@ def get_datasource() -> dict:
         }
     enabled = [item["id"] for item in cfg["sources"] if item["enabled"]]
     env_forced = (os.environ.get("QXC_DATASOURCE") or "").strip().lower()
+    env_limit_raw = (os.environ.get("QXC_METERED_CALL_LIMIT") or "").strip()
+    env_limit_val: int | None = None
+    if env_limit_raw:
+        try:
+            parsed_env = int(env_limit_raw)
+            if parsed_env >= 0:
+                env_limit_val = parsed_env
+        except ValueError:
+            pass
+    cfg_limit = int(cfg.get("metered_call_limit") or DEFAULT_METERED_CALL_LIMIT)
+    effective_limit = env_limit_val if env_limit_val is not None else cfg_limit
     for item in cfg["sources"]:
         options.setdefault(str(item["id"]), {
             "id": str(item["id"]), "name": str(item["id"]), "kind": None,
@@ -267,6 +287,12 @@ def get_datasource() -> dict:
         "primary": enabled[0] if enabled else None,
         "options": options,
         "env_forced": env_forced or None,
+        "metered_call_limit": cfg_limit,
+        "metered_call_limit_effective": effective_limit,
+        "metered_call_limit_default": DEFAULT_METERED_CALL_LIMIT,
+        "metered_call_limit_min": MIN_METERED_CALL_LIMIT,
+        "metered_call_limit_max": MAX_METERED_CALL_LIMIT,
+        "metered_call_limit_env_forced": env_limit_val,
         "dynamic": True,
         "qxc_cloud_ready": bool(cloud.get("configured")),
         "cloud": cloud_opts,
@@ -284,15 +310,17 @@ def get_datasource() -> dict:
 
 
 def set_datasource(sources: list[dict] | None = None,
-                   strategy: str | None = None) -> dict:
-    """写数据源配置（启用列表 + 顺序 + 策略），供门面即时按新配置路由。
+                   strategy: str | None = None,
+                   metered_call_limit: object = None) -> dict:
+    """写数据源配置（启用列表 + 顺序 + 策略 + 单轮计费熔断上限），供门面即时按新配置路由。
 
     Args:
         sources: [{id, enabled}]，顺序即路由顺序（第一个启用的是主源）；None 表示不改。
         strategy: primary_only / fallback；None 表示不改。
+        metered_call_limit: 单轮云端调用硬熔断上限（1~200 整数）；None 表示不改。
 
     Raises:
-        SettingsError: 未知数据源 id、未知策略、或一个源都没启用。
+        SettingsError: 未知数据源 id、未知策略、一个源都没启用、或上限不在合法整数范围。
     """
     from ..plugins import builtin as builtin_mod
 
@@ -322,7 +350,18 @@ def set_datasource(sources: list[dict] | None = None,
         if value not in DATASOURCE_STRATEGIES:
             raise SettingsError(f"未知回退策略：{value}（可选 {'、'.join(DATASOURCE_STRATEGIES)}）")
         cfg["strategy"] = value
+    if metered_call_limit is not None:
+        if isinstance(metered_call_limit, bool) or not isinstance(metered_call_limit, int):
+            raise SettingsError(
+                f"单轮云端调用上限必须是 {MIN_METERED_CALL_LIMIT}～{MAX_METERED_CALL_LIMIT} 的整数"
+            )
+        if not (MIN_METERED_CALL_LIMIT <= metered_call_limit <= MAX_METERED_CALL_LIMIT):
+            raise SettingsError(
+                f"单轮云端调用上限必须在 {MIN_METERED_CALL_LIMIT}～{MAX_METERED_CALL_LIMIT} 之间（默认 {DEFAULT_METERED_CALL_LIMIT}）"
+            )
+        cfg["metered_call_limit"] = metered_call_limit
     payload = {"sources": cfg["sources"], "strategy": cfg["strategy"],
+               "metered_call_limit": int(cfg.get("metered_call_limit") or DEFAULT_METERED_CALL_LIMIT),
                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())}
     DATASOURCE_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = DATASOURCE_FILE.with_name(DATASOURCE_FILE.name + ".tmp")

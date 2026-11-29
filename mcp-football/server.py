@@ -85,7 +85,15 @@ qxc_credentials.load_into_environ()
 import datasource_router as dsr  # noqa: E402  （与本文件同目录）
 import matchpack as mp  # noqa: E402  （标准数据包组装助手，与本文件同目录）
 
-mcp = FastMCP("football-data")
+def _serialize_tool_result(data: Any) -> str:
+    """序列化工具返回值：超过 4KB 改用双空格缩进换行且保留中文，便于引擎溢盘后 read/grep 分段读取。"""
+    compact = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
+    if len(compact) <= 4096:
+        return compact
+    return json.dumps(data, ensure_ascii=False, indent=2, default=str)
+
+
+mcp = FastMCP("football-data", tool_serializer=_serialize_tool_result)
 
 _HTTP_CTX_CACHE: dict[str, dict[str, Any]] = {}
 
@@ -473,9 +481,9 @@ def get_team(team_id: str) -> dict[str, Any]:
     venue_name / venue_city / venue_capacity、xg / xga、logo（字段随数据源；缺失的键不出现）。
     何时会缺：team_id 不存在返回 `ENTITY_NOT_FOUND`；裸整数返回 `INVALID_ARGUMENT`；
     前缀不属于任何已启用数据源返回 `DATASOURCE_SOURCE_UNKNOWN`；演示源不含内部高阶指标，
-    xg/xga 多为空；云端部分联赛（如 J2 League、K League 2）也不提供单场 xG。
-    缺了改用：先用 search_teams 拿到带前缀 team_id 再重试；xG 缺失改用
-    get_team_recent_fixtures（比分/近况）与 get_h2h 描述状态，并注明"该源无 xG"。
+    xg/xga 多为空；球小策云端球队详情接口也不返回 xg/xga（仅 get_match_pack 含赛季 xG）。
+    缺了改用：先用 search_teams 拿到带前缀 team_id 再重试；云端要取真实 xG 改用 get_match_pack，
+    或用 get_team_recent_fixtures（比分/近况）与 get_h2h 描述状态，并注明"该源无 xG"。
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
     return _route("get_team", {"team_id": team_id})
@@ -513,7 +521,7 @@ def list_fixtures(date: str, league_id: Optional[str] = None,
     空结果改用 get_team_recent_fixtures / get_h2h 看历史；禁止凭训练知识列出"今天应该有的比赛"。
     数据缺失时如实说明「暂无」，禁止凭训练知识补全。
     """
-    cap = 200
+    cap = 500
     eff = max(1, min(int(limit or 50), cap))
     args: dict[str, Any] = {"date": date, "league_id": league_id,
                             "limit": cap if team_id else eff}

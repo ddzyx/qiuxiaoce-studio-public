@@ -16,9 +16,9 @@ whenToUse: 用户随口问"XX vs XX 怎么样""简单说说这场""这场谁占�
 
 ## 二、真实 MCP 工具链与调用顺序
 
-1. `mcp__football__search_teams(keyword)` ×2 → 解析带源前缀的标准 `team_id`。
+1. `mcp__football__search_teams(keyword)` ×2 → 解析带源前缀的标准 `team_id`。（若用户只给竞彩/北单编号如「周日010」，先调 `list_fixtures(date, limit=500)` 核对 `cn_lottery_code`；未命中或被截断时**严禁分联赛盲扫耗尽计费熔断**，先用免费 `mcp__football__web_search` 反查编号对应的主客队名，再 `search_teams`。）
 2. `mcp__football__list_fixtures(date, team_id=...)`（`date` 为北京时间 `YYYY-MM-DD`）→ 锁定 `fixture_id` 与开球时间。
-3. `mcp__football__get_team(team_id)` ×2 + `mcp__football__get_h2h(team_id_a, team_id_b, limit=5)` + `mcp__football__get_team_recent_fixtures(team_id, limit=5)` ×2 → 构成近况与交锋骨架。
+3. `mcp__football__get_team(team_id)` ×2 + `mcp__football__get_h2h(team_id_a, team_id_b, limit=5)` + `mcp__football__get_team_recent_fixtures(team_id, limit=5)` ×2 → 构成近况与交锋骨架（注：云端 `get_team` 不返回 `xg/xga`，缺 xG 直接标「暂无」并转用近 5 场进失球，需要完整 xG 与指数改走 `get_match_pack`）。
 4. **轻量按需补位**（仅当用户追问或当前源免费/低成本可得时）：`get_team_injuries(team_id)`（注意 `matched=False` ≠ 无伤停）、`get_fixture_odds(fixture_id)`（注意 `count=0` ≠ 指数未动）、`get_standings(league_id)`。
 
 ## 三、关键口径与语义陷阱
@@ -38,7 +38,8 @@ whenToUse: 用户随口问"XX vs XX 怎么样""简单说说这场""这场谁占�
 ## 五、标准 Markdown 输出模板（会话内直出，总字数 ≤ 450 字）
 
 ```markdown
-**一句话结论**：{研判倾向} | 置信度：【低 / 中 / 高】（{最关键的 1–2 个依据}）
+**一句话结论**：{研判倾向（如 胜/平/负/主不败）} | 置信度：【低 / 中 / 高】（{最关键的 1–2 个依据}）
+- **参考维度（未推演项可略或标「暂无」）**：比分 `{如 1-1 / 2-1}` ｜ 进球数 `{如 2-3 球}` ｜ 半全场 `{如 平-胜}`
 
 **双方近况与交锋**
 - {主队}：{1–2 行：近 5 场战绩与攻防走势，缺 xG 标「暂无」并写进失球}

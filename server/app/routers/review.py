@@ -16,7 +16,13 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from ..contract import QxcError, QxcRoute, ok
-from ..services import calibration_service, chat_direct_service, report_service, scheduler_service
+from ..services import (
+    calibration_service,
+    chat_direct_service,
+    prediction_archive_service,
+    report_service,
+    scheduler_service,
+)
 from .data import ToolEnvelope, _call, mcp_error, source_banner
 
 router = APIRouter(prefix="/api/review", tags=["review"], route_class=QxcRoute)
@@ -48,12 +54,14 @@ def _reply(result: ToolEnvelope, reject_code: str | None = None, **reject_ctx) -
 # ---------------------------------------------------------------------------
 
 class ReportCreate(BaseModel):
-    """成果入库请求。"""
+    """成果入库请求（支持同批附带结构化单场/多场预测入库）。"""
 
     session_id: int
     title: str = Field(..., min_length=1, max_length=200)
     content_md: str = Field(..., min_length=1)
     evidence: Optional[list | dict] = None
+    message_id: Optional[int] = None
+    predictions: Optional[list[dict[str, Any]]] = None
 
 
 @router.get("/reports")
@@ -64,9 +72,24 @@ def list_reports(limit: int = Query(100, le=500)):
 
 @router.post("/reports", status_code=201)
 def create_report(body: ReportCreate):
-    """存入成果归档。"""
+    """存入成果归档；若附带 predictions 则同批入库结构化赛事预测卡片。"""
     report = report_service.save_report(body.session_id, body.title, body.content_md, body.evidence)
-    return ok(report, msg=f"已归档成果 {report['id']}")
+    saved_preds: list[dict[str, Any]] = []
+    if body.predictions:
+        saved_preds = prediction_archive_service.save_predictions_batch(
+            session_id=body.session_id,
+            report_id=report["id"],
+            message_id=body.message_id,
+            items=body.predictions,
+        )
+    out = dict(report)
+    out["predictions"] = saved_preds
+    msg = (
+        f"已归档成果 {report['id']}（含 {len(saved_preds)} 场结构化预测）"
+        if saved_preds
+        else f"已归档成果 {report['id']}"
+    )
+    return ok(out, msg=msg)
 
 
 @router.get("/reports/{rid}")
@@ -250,3 +273,110 @@ def dismiss_calibration_suggestion(card_id: int):
     """忽略一条待确认校准建议。"""
     card = calibration_service.dismiss_suggestion(card_id)
     return ok(card, msg=f"已忽略校准建议 #{card_id}")
+
+
+# ---------------------------------------------------------------------------
+# 结构化赛事预测归档与四维复盘台账（胜平负/比分/进球数/半全场）
+# ---------------------------------------------------------------------------
+
+class PredictionExtractBody(BaseModel):
+    """从报告正文抽取单场或多场结构化预测的请求体。"""
+
+    content_md: str = Field(..., min_length=1)
+    session_id: Optional[int] = None
+    use_llm: bool = True
+
+
+class PredictionBatchCreateBody(BaseModel):
+    """批量保存结构化预测卡片的请求体。"""
+
+    session_id: int
+    report_id: Optional[int] = None
+    message_id: Optional[int] = None
+    items: list[dict[str, Any]] = Field(..., min_length=1)
+
+
+class PredictionManualSettleBody(BaseModel):
+    """手录比分完成四维复盘的请求体。"""
+
+    ft_score: str = Field(..., min_length=3, max_length=16)
+    ht_score: Optional[str] = Field(None, max_length=16)
+    review_note: str = Field("", max_length=500)
+
+
+@router.post("/predictions/extract")
+async def extract_predictions(body: PredictionExtractBody):
+    """从单场或多场分析正文中提取标准化比赛预测卡片供确认入库。"""
+    return await prediction_archive_service.extract_predictions_from_content(
+        body.content_md,
+        session_id=body.session_id,
+        use_llm=body.use_llm,
+    )
+
+
+@router.get("/predictions")
+def list_predictions(
+    status: Optional[str] = Query(None),
+    session_id: Optional[int] = Query(None),
+    report_id: Optional[int] = Query(None),
+    limit: int = Query(200, ge=1, le=500),
+):
+    """列出结构化赛事预测台账及四维命中率统计。"""
+    return prediction_archive_service.list_predictions(
+        status=status,
+        session_id=session_id,
+        report_id=report_id,
+        limit=limit,
+    )
+
+
+@router.post("/predictions", status_code=201)
+def create_predictions(body: PredictionBatchCreateBody):
+    """批量保存用户确认后的结构化预测卡片。"""
+    saved = prediction_archive_service.save_predictions_batch(
+        session_id=body.session_id,
+        report_id=body.report_id,
+        message_id=body.message_id,
+        items=body.items,
+    )
+    return ok(saved, msg=f"已入库 {len(saved)} 场结构化预测")
+
+
+@router.delete("/predictions/{prediction_id}")
+def delete_prediction(prediction_id: int):
+    """删除单条结构化预测记录。"""
+    prediction_archive_service.delete_prediction(prediction_id)
+    return ok(None, msg=f"已删除预测记录 #{prediction_id}")
+
+
+@router.post("/predictions/settle-local")
+def settle_predictions_local(limit: int = Query(50, ge=1, le=200)):
+    """零点数自动复盘：只读取本地缓存已完赛赛果并跳过未缓存场次。"""
+    res = prediction_archive_service.settle_from_local_cache(limit=limit)
+    return ok(res, msg=f"本地缓存核验完成：复盘 {res['settled']} 场，跳过未缓存 {res['skipped']} 场（0 点数）")
+
+
+@router.post("/predictions/{prediction_id}/settle-manual")
+def settle_prediction_manual(prediction_id: int, body: PredictionManualSettleBody):
+    """手录半全场/全场比分并即时完成四维判定。"""
+    item = prediction_archive_service.settle_manual(
+        prediction_id,
+        ft_score=body.ft_score,
+        ht_score=body.ht_score,
+        review_note=body.review_note,
+    )
+    return ok(item, msg=f"已手录比分并完成四维复盘：{item['actual_ft_score']}")
+
+
+@router.post("/predictions/{prediction_id}/settle-cloud")
+async def settle_prediction_cloud(prediction_id: int):
+    """用户显式触发：从足球数据源接口拉取赛果并完成四维复盘。"""
+    item = await prediction_archive_service.settle_via_cloud_api(prediction_id)
+    return ok(item, msg=f"已从数据源拉取赛果并完成复盘：{item['actual_ft_score']}")
+
+
+@router.post("/predictions/{prediction_id}/settle-web")
+async def settle_prediction_web(prediction_id: int):
+    """用户显式触发：AI 联网检索赛果并完成四维复盘（0 数据点数）。"""
+    item = await prediction_archive_service.settle_via_ai_web_search(prediction_id)
+    return ok(item, msg=f"AI 联网复盘完成：{item['actual_ft_score']}")

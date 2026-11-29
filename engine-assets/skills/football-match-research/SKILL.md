@@ -20,14 +20,14 @@ whenToUse: 用户要求深度分析或研究某场比赛（如"深度分析 XX v
 若工作区已存在 `materials/{date}/{match}.md`，优先读取核对；若不存在，按以下最小充分路径取数（也可先调 `football-material-prep` 落盘）：
 
 1. **实体与赛程锁定**（必走）：
-   - `mcp__football__search_teams(keyword, limit=10)` ×2 → 获取标准带前缀 `team_id`（严禁凭队名直猜）。
-   - `mcp__football__list_fixtures(date, league_id?, team_id?)`（`date` 一律北京时间 `YYYY-MM-DD`）→ 锁定 `fixture_id` 与开球时间。
+   - 已知球队名时：`mcp__football__search_teams(keyword, limit=10)` ×2 → 获取标准带前缀 `team_id`（严禁凭队名直猜），再调 `mcp__football__list_fixtures(date, team_id=...)` 锁定 `fixture_id`。
+   - **只给出竞彩/北单编号时（如「周日010」「周六005」）**：先调 `mcp__football__list_fixtures(date, limit=500)` 核对 `cn_lottery_code`；若仍未命中或结果截断，**严禁按联赛逐个穷举耗尽云端计费熔断额度**——立即改用免费的 `mcp__football__web_search("竞彩 周日010 YYYY-MM-DD")` 反查真实主客队名，再 `search_teams` → `list_fixtures(date, team_id=...)` 精确锁定 `fixture_id`（不可仅凭开球时段自行猜测归属）。
 2. **全景数据包优先**（推荐单场一步到位）：
-   - `mcp__football__build_match_pack(fixture_id)` → 组装标准赛前数据包 `qxc.matchpack.v1`（含近期战绩、交锋、赛季统计、伤停、阵容、积分榜、天气、休整间隔、市场参考值）；检查 `pack_meta.missing` 确认缺失块。
+   - `mcp__football__build_match_pack(fixture_id)` → 组装标准赛前数据包 `qxc.matchpack.v1`（含 xG、近期战绩、交锋、赛季统计、伤停、阵容、积分榜、天气、休整间隔、市场参考值）；检查 `pack_meta.missing` 确认缺失块。
    - 若数据源直供完整包，也可用 `mcp__football__get_match_pack(fixture_id, force_refresh=False)`（不支持时自动改用 `build_match_pack`）。
 3. **细粒度交叉核对与补全**（按缺口调用）：
    - `mcp__football__get_fixture(fixture_id)` → 核实场馆、`referee`（主裁判）、`weather_json` 与竞彩编号 `cn_lottery_code`。
-   - `mcp__football__get_team(team_id)`、`mcp__football__get_team_recent_fixtures(team_id, limit=10)`、`mcp__football__get_h2h(team_id_a, team_id_b, limit=10)` → 核验主客拆分与交锋细节。
+   - `mcp__football__get_team(team_id)`、`mcp__football__get_team_recent_fixtures(team_id, limit=10)`、`mcp__football__get_h2h(team_id_a, team_id_b, limit=10)` → 核验主客拆分与交锋细节（注：云端 `get_team` 的 `xg/xga` 恒为空，真实 xG 必须通过 `get_match_pack` 获取；若包内仍缺或已熔断，可通过 `web_search` 定向检索白名单数据站 FBref / Understat / FotMob / SofaScore 公开 xG，仍无则如实标「暂无」）。
    - `mcp__football__get_team_injuries(team_id)` + `mcp__football__get_team_squad(team_id)` → 伤停快照与当前大名单。
    - `mcp__football__get_standings(league_id)` / `mcp__football__get_league_topscorers(league_id)` / `mcp__football__get_league_topassists(league_id)` → 联赛积分格局与锋线/组织核心产出（若返回 `CAPABILITY_UNSUPPORTED`，标「暂无积分榜」并改用近况战绩）。
    - `mcp__football__get_fixture_odds(fixture_id, market?)` + `mcp__football__get_odds_movements(fixture_id, market_type?)` → 多机构即时快照与变动轨迹（`1x2` / `AH` / `OU` / `BTTS`）。
@@ -80,7 +80,8 @@ whenToUse: 用户要求深度分析或研究某场比赛（如"深度分析 XX v
 > 赛事：{联赛} | 开球时间：{YYYY-MM-DD HH:mm}（北京时间） | 数据来源：{数据源与快照截止时间}
 
 ## 核心研判（结论先行）
-- **研判倾向**：{方向倾向} | **置信度**：【低 / 中 / 高】（若触发熔断标注：【⚠️ 高危熔断预警，建议观望】）
+- **研判倾向**：{主胜 / 平局 / 客胜 / 主队不败 / 客队不败 / 让步方向} | **置信度**：【低 / 中 / 高】（若触发熔断标注：【⚠️ 高危熔断预警，建议观望】）
+- **四维参考结构（用于归档复盘，未深入推演的维度标「暂无」不编造）**：胜平负方向 `{胜/平/负/胜平/平负}` ｜ 比分参考 `{如 1-1 / 2-1}` ｜ 总进球数 `{如 2 / 3 球}` ｜ 半全场参考 `{如 平-胜 / 胜-胜}`
 - **三句话总览**：{1. 矛盾主线；2. 三维证据结论；3. 最致命变量}
 
 ## 一、实力基线与进阶体检（Logic A-D）

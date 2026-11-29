@@ -11,6 +11,23 @@ import { sanitizeAuthRedirectUrl } from '../utils/safeUrl'
 const API = '/api/auth'
 const POLL_INTERVAL = 1000
 const LOGIN_TIMEOUT = 5 * 60 * 1000
+const LOGIN_NOTICE_KEY = 'qxc_login_notice_accepted'
+
+function readLoginNoticeAccepted() {
+  try {
+    return localStorage.getItem(LOGIN_NOTICE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeLoginNoticeAccepted() {
+  try {
+    localStorage.setItem(LOGIN_NOTICE_KEY, '1')
+  } catch {
+    // 忽略禁用本地存储场景
+  }
+}
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({
@@ -22,6 +39,10 @@ export const useAuthStore = defineStore('auth', {
     error: '',
     /** 最近一次错误的完整信息（ApiError），供 ErrorNotice 展示 msg + fix */
     errorDetail: null,
+    /** 首次点击登录前的「非必须登录 + 协议确认」引导弹窗开关 */
+    loginGuideOpen: false,
+    /** 是否已确认过首次登录引导与使用隐私协议（仅首登出现一次） */
+    loginNoticeAccepted: readLoginNoticeAccepted(),
     _pollTimer: null,
     _pollDeadline: 0,
     /** 轮询世代：停止/重启轮询时轮换，迟到的响应据此丢弃 */
@@ -53,8 +74,30 @@ export const useAuthStore = defineStore('auth', {
       return d
     },
 
-    /** 发起登录：走本机 loopback 回调 + 轮询。可随时重试。 */
+    /** 发起登录：首次点击先弹出「非必须登录 + 协议确认」引导，确认过则直接授权。 */
     async login() {
+      if (!this.loginNoticeAccepted) {
+        this.loginGuideOpen = true
+        return
+      }
+      await this._performLogin()
+    },
+
+    /** 关闭首次登录引导（不记录已确认，下次点登录仍提示）。 */
+    cancelLoginGuide() {
+      this.loginGuideOpen = false
+    },
+
+    /** 完成首次登录引导与协议确认：持久化标记后立即发起登录，后续不再重复提醒。 */
+    async confirmLoginGuide() {
+      writeLoginNoticeAccepted()
+      this.loginNoticeAccepted = true
+      this.loginGuideOpen = false
+      await this._performLogin()
+    },
+
+    /** 实际发起登录：走本机 loopback 回调 + 轮询。 */
+    async _performLogin() {
       this.error = ''
       this.errorDetail = null
       try {
@@ -68,7 +111,9 @@ export const useAuthStore = defineStore('auth', {
           }
           return
         }
-        window.open(safeUrl, '_blank', 'noopener,noreferrer')
+        // 授权窗口需要保留 opener：主站扫码回跳与本机成功页据此通知并自动关闭。
+        // 后端已生成同源隔离的授权地址，且回调页不读取 opener DOM；不要用 noopener 切断这条闭环。
+        window.open(safeUrl, '_blank')
       } catch (e) {
         this.error = e?.msg || '登录发起失败，请检查后端服务'
         this.errorDetail = e?.type ? e : null

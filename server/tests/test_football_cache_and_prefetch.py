@@ -219,6 +219,30 @@ def test_router_cache_hit_exempt_from_budget() -> None:
         check("连续 2 次命中缓存未触发 limit=1 熔断，且外壳已剥离 _cache",
               not r1.get("error") and not r2.get("error") and "_cache" not in r1,
               f"r1={r1}, r2={r2}")
+
+        dsr.reset_metered_budget()
+        fake_proc.call_tool.side_effect = [
+            {
+                "data": [{"fixture_id": "qxc:10"}],
+                "source": "qxc_cloud",
+                "coverage": {"status": "full", "reason": ""},
+                "ai_note": "ok",
+                "_billing": {"billing_rule": "free_endpoint", "credits_charged": 0},
+            },
+            {
+                "data": {"fixture_id": "qxc:10"},
+                "source": "qxc_cloud",
+                "coverage": {"status": "full", "reason": ""},
+                "ai_note": "ok",
+                "_billing": {"billing_rule": "standard_price", "credits_charged": 2},
+            },
+        ]
+        with mock.patch.object(dsr._SET, "_write_health"):
+            rf1 = dsr._invoke(fake_proc, "list_fixtures", {"date": "2026-11-29", "limit": 50})
+            rf2 = dsr._invoke(fake_proc, "get_fixture", {"fixture_id": "qxc:10"})
+        check("free_endpoint 免费接口不占用 limit=1 计费熔断名额",
+              not rf1.get("error") and not rf2.get("error"),
+              f"rf1={rf1}, rf2={rf2}")
     finally:
         dsr.reset_metered_budget()
         if old_limit is None:

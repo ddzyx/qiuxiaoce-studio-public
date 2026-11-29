@@ -335,7 +335,7 @@ try:
 finally:
     os.environ.pop("QXC_MODE", None)
 
-# 构造一个假的 metered StdioMcpProcess，验证单轮调用达到 QXC_METERED_CALL_LIMIT（默认 12 / 测试设 3）硬熔断
+# 构造一个假的 metered StdioMcpProcess，验证单轮调用达到 QXC_METERED_CALL_LIMIT（默认 20 / 测试设 3）硬熔断
 os.environ["QXC_METERED_CALL_LIMIT"] = "3"
 dsr.reset_metered_budget()
 
@@ -378,6 +378,7 @@ r4 = dsr._invoke(fake_proc, "get_team", {"team_id": "fm:4"})  # type: ignore[arg
 check("metered 源在上限 3 次内正常放行、第 4 次硬熔断返回 METERED_BUDGET_EXCEEDED",
       not r1.get("error") and not r2.get("error") and not r3.get("error")
       and (r4.get("error") or {}).get("type") == "METERED_BUDGET_EXCEEDED"
+      and "系统设置" in ((r4.get("error") or {}).get("fix") or "")
       and r4.get("data") is None,
       str(r4)[:220])
 r_free = dsr._invoke(fake_proc, "get_standings", {"league_id": "fm:39"})  # type: ignore[arg-type]
@@ -388,7 +389,7 @@ dsr.reset_metered_budget()
 r5 = dsr._invoke(fake_proc, "get_team", {"team_id": "fm:5"})  # type: ignore[arg-type]
 check("reset_metered_budget() 重置后可继续调用", not r5.get("error"), str(r5)[:160])
 os.environ.pop("QXC_METERED_CALL_LIMIT", None)
-check("QXC_METERED_CALL_LIMIT 默认值为 12", dsr.metered_call_limit() == 12, str(dsr.metered_call_limit()))
+check("QXC_METERED_CALL_LIMIT 默认值为 20", dsr.metered_call_limit() == 20, str(dsr.metered_call_limit()))
 
 mcp_server_src = (ROOT_DIR / "mcp-football" / "server.py").read_text(encoding="utf-8")
 check(

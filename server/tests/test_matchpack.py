@@ -90,11 +90,74 @@ def drop_processes():
 
 
 def sample_keys() -> list[str]:
-    """主项目数据包样本的顶层键（本机样本不入库，缺文件时用文档里登记的字段表兜底）。"""
-    path = ROOT / "docs" / "reference" / "主项目数据包样本-结构参考.json"
-    if path.is_file():
-        return list(json.loads(path.read_text(encoding="utf-8")).keys())
+    """标准数据包的顶层键（赛前字段，排除后置的 postmatch）。"""
     return [key for key in mp.PACK_FIELDS if key != "postmatch"]
+
+
+def _synthetic_cloud_sample_pack() -> dict:
+    """构造完全自包含的虚构云端全景包桩，不依赖任何不入库的本地参考文件。"""
+    pack: dict[str, object] = {key: {} for key in sample_keys()}
+    pack.update({
+        "title": "赛前分析：苍穹蓝鹰 vs 赤焰猛虎",
+        "fixture_id": 1556111,
+        "league_id": 98,
+        "season_year": 2026,
+        "kickoff": "2026-10-25 14:00:00",
+        "venue_name": "Starlight Arena",
+        "round": "Regular Season - 12",
+        "home_team_id": 291,
+        "away_team_id": 301,
+        "home_name": "苍穹蓝鹰",
+        "away_name": "赤焰猛虎",
+        "league_name": "星辰超级联赛",
+        "lottery_id": "测试_1556111",
+        "data_source_type": "other_matches",
+        "source_meta": "来源：stub-cloud 更新时间：2026-10-25 12:15",
+        "home_xg": 11.7,
+        "home_xga": 18.7,
+        "away_xg": 11.5,
+        "away_xga": 16.5,
+        "home_xg_per_game": 1.06,
+        "home_xga_per_game": 1.7,
+        "away_xg_per_game": 1.05,
+        "away_xga_per_game": 1.5,
+        "home_xg_matches_played": 11,
+        "away_xg_matches_played": 11,
+        "season_fallback_warning": None,
+        "xg_status": {"applied": True, "league_id": 98, "season": 2026, "fallback": False, "reason": None},
+        "home_form": [
+            {"fixture_id": 1556105, "opponent_id": 288, "league_id": 98, "is_home": False,
+             "goals_for": 1, "goals_against": 1, "result": "D", "timestamp": 1792576800}
+        ],
+        "away_form": [
+            {"fixture_id": 1556108, "opponent_id": 287, "league_id": 98, "is_home": False,
+             "goals_for": 2, "goals_against": 3, "result": "L", "timestamp": 1792578600}
+        ],
+        "h2h_ext_note": "",
+        "h2h_lastn_list": [
+            {"fixture_id": 1555901, "opponent_id": 301, "league_id": 98, "timestamp": 1780000000}
+        ],
+        "h2h_lastn_list_norm": [],
+        "odds_opening_list": [],
+        "home_injuries": [],
+        "away_injuries": [],
+        "home_future": [
+            {"fixture_id": 1556199, "opponent_id": 299, "league_id": 98, "timestamp": 1793200000}
+        ],
+        "away_future": [
+            {"fixture_id": 1556200, "opponent_id": 295, "league_id": 98, "timestamp": 1793280000}
+        ],
+        "home_standings": {"rank": 4, "points": 22},
+        "away_standings": {"rank": 7, "points": 17},
+        "referee": None,
+        "home_team_squad": {"player_count": 23, "future_fixtures": [{"fixture_id": 1556199, "opponent_id": 299, "league_id": 98}]},
+        "away_team_squad": {"player_count": 22, "future_fixtures": [{"fixture_id": 1556200, "opponent_id": 295, "league_id": 98}]},
+        "home_lineup": "",
+        "away_lineup": "",
+        "home_injury_priority_checks": [],
+        "away_injury_priority_checks": [],
+    })
+    return pack
 
 
 def walk_ids(pack: dict) -> list[tuple[str, object]]:
@@ -273,13 +336,12 @@ cloud_spec = importlib.util.spec_from_file_location("qxc_cloud_pack_stub", CLOUD
 cloud = importlib.util.module_from_spec(cloud_spec)
 cloud_spec.loader.exec_module(cloud)
 
-SAMPLE_PATH = ROOT / "docs" / "reference" / "主项目数据包样本-结构参考.json"
-sample_pack = json.loads(SAMPLE_PATH.read_text(encoding="utf-8"))
+sample_pack = _synthetic_cloud_sample_pack()
 stub_payload = {"fixture_id": 1556111,
                 "meta": {"is_full_pack": True, "source": "cloud", "generated_at": "2026-10-25 12:15"},
                 "pack": sample_pack}
 cloud._get = lambda path: stub_payload          # 桩：不发任何网络请求、不扣点数
-cloud._get_fixture = lambda fid: {"league_name": "日职联"}
+cloud._get_fixture = lambda fid: {"league_name": "星辰超级联赛"}
 cloud_result = cloud.get_match_pack.fn("qxc:1556111")
 cloud_pack = cloud_result.get("data") or {}
 check("云端桩：组装成功", not cloud_result.get("error"), str(cloud_result.get("error")))

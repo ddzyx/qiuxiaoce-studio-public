@@ -105,5 +105,6 @@ ENDPOINTS_FILE = DATA_DIR / "config" / "endpoints.json"
 # Studio 云服务默认地址：清单下发 endpoints.cloud 后由端点表接管，这里只是最后兜底。
 CLOUD_API_BASE_DEFAULT = "https://studio.qiuxiaoce.com/cloud/v1"
 
-# 仓库公开地址（离线指南与关于页展示用）
-REPO_URL = "https://gitee.com/ddzyx/qiuxiaoce-studio-public.git"
+# 仓库公开地址（离线指南与关于页展示用；GitHub 主仓 + Gitee 国内镜像）
+REPO_URL = "https://github.com/ddzyx/qiuxiaoce-studio-public.git"
+REPO_MIRROR_URL = "https://gitee.com/ddzyx/qiuxiaoce-studio-public.git"

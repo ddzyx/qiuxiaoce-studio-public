@@ -314,6 +314,46 @@ def test_league_and_team_filter_bypass_public_limit() -> None:
     )
 
 
+def test_over_200_fixtures_paging_up_to_500() -> None:
+    print("== 8. 周末 365 场大日请求 limit=500 → 自动翻 8 页拉全（不再在 200 场截断） ==")
+    mod = _load_mod()
+    calls: list[dict] = []
+
+    def fake_get(path: str, **query):
+        calls.append({"path": path, **query})
+        if path == "public/today-fixtures":
+            rows = [{"fixture_id": 5000 + i, "date": "2026-11-29T00:00:00Z", "status": "NS"} for i in range(60)]
+            return {"data": rows, "total": 365}
+        cur = query.get("cursor")
+        page = int(cur.split("_")[1]) if cur else 0
+        start = page * 50
+        end = min(start + int(query.get("limit") or 50), 365)
+        rows = [
+            {
+                "fixture_id": 5000 + i,
+                "date": "2026-11-29T14:00:00Z",
+                "status": "NS",
+                "lottery_code": "20261129010" if i == 320 else None,
+            }
+            for i in range(start, end)
+        ]
+        next_cur = f"p_{page + 1}" if end < 365 else ""
+        return {"data": rows, "total": 365, "next_cursor": next_cur}
+
+    with mock.patch.object(mod, "_get", side_effect=fake_get):
+        res = _fn(mod.list_fixtures)(date="2026-11-29", limit=500)
+    fixture_calls = [c for c in calls if c["path"] == "fixtures"]
+    lot_hits = [r for r in (res.get("data") or []) if r.get("cn_lottery_code") == "20261129010"]
+    check(
+        "365 场日翻 8 页拉全、coverage=full 且保留第 320 场的竞彩编号 20261129010",
+        len(fixture_calls) == 8
+        and len(res.get("data") or []) == 365
+        and (res.get("coverage") or {}).get("status") == "full"
+        and len(lot_hits) == 1,
+        f"pages={len(fixture_calls)}, total={len(res.get('data') or [])}, cov={res.get('coverage')}",
+    )
+
+
 def main() -> int:
     test_single_day_free_public_endpoint()
     test_limit_under_60_stays_free_even_when_total_over_60()
@@ -322,6 +362,7 @@ def main() -> int:
     test_free_standings_and_top_players()
     test_capabilities_declares_free_and_optional_tools()
     test_league_and_team_filter_bypass_public_limit()
+    test_over_200_fixtures_paging_up_to_500()
     print(f"\n结果：{passed} 通过，{failed} 失败")
     return 1 if failed else 0
 

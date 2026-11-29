@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -495,7 +496,11 @@ def test_cloud_review_and_cli_for_asset_pack() -> None:
         )
         check("qxc_plugin pack asset-pack exits 0 and writes zip", pack_proc.returncode == 0 and out_zip.is_file(), pack_proc.stdout + pack_proc.stderr)
 
-        # 4b. 使用子进程运行 cloud/app/review_pipeline.review_package（避免与 server/app 包名冲突）
+        # 4b. 使用子进程运行 cloud/app/review_pipeline.review_package（公开仓不含 cloud/，缺失时显式跳过）
+        if not (ROOT / "cloud" / "app" / "review_pipeline.py").is_file():
+            print("  [SKIP] cloud/ 目录不在公开仓中，跳过 cloud review_pipeline 子进程校验")
+            return
+
         script = """
 import json, sys, zipfile, io
 from pathlib import Path
@@ -546,6 +551,7 @@ print(json.dumps({
         env["QXC_CLOUD_DATA_DIR"] = str(tmp_dir / "cloud-data")
         env["QXC_CLOUD_SIGNING_KEY_FILE"] = str(tmp_dir / "signing.pem")
         env["QXC_CLOUD_ADMIN_ACCOUNT_IDS"] = "1001"
+        env["QXC_CLOUD_ADMIN_SECRET"] = secrets.token_hex(24)
         env["QXC_CLOUD_ENV_FILE"] = str(tmp_dir / "absent.env")
         env["QXC_CLOUD_AUTH_ISSUER"] = "https://issuer.invalid"
         env["QXC_CLOUD_PUBLIC_BASE"] = "https://studio.invalid"

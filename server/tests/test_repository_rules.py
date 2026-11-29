@@ -65,6 +65,7 @@ def main():
         pre_push("origin", "git@gitee.com:ddzyx/qiuxiaoce-studio.git", True)
         pre_push("public", "git@gitee.com:ddzyx/qiuxiaoce-studio-public.git", False)
         pre_push("upstream", "https://gitee.com/ddzyx/qiuxiaoce-studio-public.git", False)
+        pre_push("github", "https://github.com/ddzyx/qiuxiaoce-studio-public.git", False)
         print("通过：开发仓直接推公开仓被 pre-push 拦截，推私有 origin 放行")
 
     public = (ROOT / "AGENTS.md").read_text(encoding="utf-8")

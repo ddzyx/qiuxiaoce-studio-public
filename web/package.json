@@ -1,7 +1,7 @@
 {
   "name": "qiuxiaoce-studio-web",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "球小策 Studio 前端工作台（Vue3 + Vite + Pinia）",
   "type": "module",
   "scripts": {
