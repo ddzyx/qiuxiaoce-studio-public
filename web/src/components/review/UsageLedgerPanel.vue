@@ -37,7 +37,7 @@
             <span class="kpi-label">账号点数余额</span>
           </div>
           <b class="kpi-val gold tabular">
-            {{ auth.linked && auth.profile.points_balance != null ? auth.profile.points_balance : '暂无' }}
+            {{ auth.linked && auth.profile.creator_credits != null ? auth.profile.creator_credits : (cloudInfo?.credits_remaining ?? '暂无') }}
           </b>
         </div>
 

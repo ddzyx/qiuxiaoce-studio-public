@@ -569,7 +569,7 @@ DEMO_HTML = """<!DOCTYPE html>
       <div class="brand-area">
         <img src="../logo.svg" width="26" height="26" alt="" style="border-radius:7px;display:block;" />
         <strong>球小策 Studio</strong>
-        <span class="version-tag">v1.0.3 静态交互沙盒</span>
+        <span class="version-tag">v1.0.4 静态交互沙盒</span>
       </div>
       <nav class="main-nav" id="main-nav" aria-label="五大工作区">
         <button type="button" class="nav-tab active" data-ws="chat">1. 推演台</button>
@@ -907,7 +907,7 @@ DEMO_JS = """(function () {
     return [
       '<div class="grid-2">',
       '  <div class="card">',
-      '    <h2>推演台配置（v1.0.3 直挂材料 + 校准卡 + 自定义字段）</h2>',
+      '    <h2>推演台配置（v1.0.4 直挂材料 + 校准卡 + 自定义字段）</h2>',
       '    <label class="muted">1. 选择虚构赛程（' + D.fixtures.length + ' 场可选，展示前 12 场）：</label>',
       '    <select id="chat-fixture-select" style="margin:6px 0 12px;">' + fixtureOptions + '</select>',
       '    <div class="chip-row">',
@@ -1064,7 +1064,7 @@ DEMO_JS = """(function () {
           '</span></td><td>' + esc(j.note) + '</td></tr>';
       }).join('');
       body = '<div class="card"><h3>四维结构化预测归档与赛前冻结台账（胜平负 / 比分 / 总进球 / 半全场）</h3>' +
-        '<p class="muted" style="margin:0 0 10px;">v1.0.3 支持从报告正文抽取单/多场结构化预测（未预测维度保持 null），命中本地 football.db 完赛缓存实现 0 点数即时复盘。</p>' +
+        '<p class="muted" style="margin:0 0 10px;">v1.0.4 支持从报告正文抽取单/多场结构化预测（未预测维度保持 null），命中本地 football.db 完赛缓存实现 0 点数即时复盘。</p>' +
         '<div class="chip-row">' + fBtns + '</div>' +
         '<table class="data-table"><thead><tr><th>场次</th><th>对阵</th><th>方向</th><th>把握度</th><th>比分</th><th>结果</th><th>冻结理由</th></tr></thead><tbody>' + jRows + '</tbody></table></div>';
     } else if (state.reviewTab === 'calibration') {

@@ -268,7 +268,8 @@ def check() -> dict:
             if target.exists():
                 info["exists"] = True
                 info["mode"] = oct(stat.S_IMODE(target.stat().st_mode))
-                if stat.S_IMODE(target.stat().st_mode) & 0o077:
+                # Windows(NTFS)无 Unix 权限位，st_mode 恒为 0o666，检查必然误报，故仅在 POSIX 系统检查
+                if os.name == "posix" and stat.S_IMODE(target.stat().st_mode) & 0o077:
                     issues.append({"file": str(path), "problem": "文件权限过宽（其他用户可读）",
                                    "fix": f"执行 chmod 600 {target}"})
                 for name, value in read_file(path).items():
