@@ -112,4 +112,17 @@ CODES = {
         "原子落位阶段发生文件系统错误，系统已自动回滚到恢复前的文件状态。",
         "检查数据目录磁盘空间与文件占用（关闭外部打开的数据库工具）后重试 POST /api/sync/backup/restore。",
         True),
+    "SYNC_PASSPHRASE_REQUIRED": e(
+        422, "{detail}",
+        "该云端快照启用了客户端端到端加密（AES-256-GCM），加密口令只存本机 B 类凭据文件，云端与账号均不保存口令。"
+        "当前本机未填写加密口令，因此无法解密预览或恢复这份快照。",
+        "先在「系统设置 → 备份与同步」填写同一端到端加密口令（或调 PUT /api/sync/passphrase），再重新 preview / pull。"),
+    "SYNC_PASSPHRASE_INVALID": e(
+        422, "{detail}",
+        "本机当前设置的端到端加密口令与这份云端快照加密时使用的口令不一致，AES-GCM 认证标签校验失败。",
+        "在「系统设置 → 备份与同步」核对并填入加密时使用的原口令（PUT /api/sync/passphrase）后重试。"),
+    "SYNC_PASSPHRASE_WEAK": e(
+        422, "{detail}",
+        "端到端加密口令用于派生 AES-256-GCM 密钥，非空时至少需要 6 位字符；传空串表示清除口令并关闭加密。",
+        "传入至少 6 位的口令后重发 PUT /api/sync/passphrase，或传空串关闭端到端加密。"),
 }

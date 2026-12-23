@@ -168,12 +168,48 @@
       <ul class="kv-list">
         <li><span>同步开关</span><code>{{ sync.enabled ? '已开启' : '已关闭（请在上方「隐私开关」打开）' }}</code></li>
         <li><span>账号状态</span><code>{{ sync.linked ? '已绑定球小策账号' : '未绑定（需先在「数据源与账号」登录）' }}</code></li>
+        <li><span>端到端加密</span><code>{{ sync.e2ee_enabled ? '已开启（仅本机持有加密口令）' : '未开启（可选）' }}</code></li>
         <li><span>设备标识</span><code>{{ sync.device_id || '暂无' }}</code></li>
         <li><span>本机数据</span><code>{{ countsText }}</code></li>
         <li><span>云端版本</span><code>{{ sync.remote_seen ? `第 ${sync.remote_seen} 版` : '暂无' }}</code></li>
         <li><span>上次上传</span><code>{{ fmtTs(sync.last_push_at) }}</code></li>
         <li><span>上次恢复</span><code>{{ fmtTs(sync.last_pull_at) }}</code></li>
       </ul>
+
+      <div class="e2ee-box">
+        <div class="set-row">
+          <label class="row-lbl" for="sync-e2ee">加密口令</label>
+          <input
+            id="sync-e2ee"
+            v-model="e2eePassphrase"
+            class="qxc-input e2ee-input"
+            type="password"
+            autocomplete="new-password"
+            :placeholder="sync.e2ee_enabled ? '输入新口令可更换（至少 6 位）' : '可选，至少 6 位字符'"
+            :disabled="!!syncBusy || app.readonly"
+          />
+          <button
+            class="qxc-btn qxc-btn-sm"
+            type="button"
+            :disabled="!!syncBusy || app.readonly || !e2eePassphrase.trim()"
+            @click="savePassphrase(e2eePassphrase)"
+          >
+            {{ syncBusy === 'e2ee' ? '保存中…' : (sync.e2ee_enabled ? '更换口令' : '开启加密') }}
+          </button>
+          <button
+            v-if="sync.e2ee_enabled"
+            class="qxc-btn qxc-btn-ghost qxc-btn-sm"
+            type="button"
+            :disabled="!!syncBusy || app.readonly"
+            @click="clearPassphrase"
+          >
+            关闭加密
+          </button>
+        </div>
+        <p class="hint">
+          开启后，上传到云端的备份内容会先在本机加密，跨设备恢复时需输入同一口令；口令仅保存在当前设备，请妥善保管，忘记口令将无法恢复历史加密备份。
+        </p>
+      </div>
 
       <div class="set-row">
         <label class="row-lbl" for="sync-auto">自动上传</label>
@@ -474,6 +510,7 @@ const autoInterval = ref(0)
 const autoSavedInterval = ref(0)
 const autoChoices = ref([{ value: 0, label: AUTO_LABELS[0] }])
 const auto = ref({})
+const e2eePassphrase = ref('')
 const syncSnapshots = ref([])
 const snapshotsHint = ref('暂无云端历史快照')
 const syncMissing = ref([])
@@ -528,6 +565,31 @@ async function saveAuto() {
     syncOk.value = false
     syncErrorDetail.value = e
   }
+}
+
+async function savePassphrase(value) {
+  if (app.readonly) return
+  syncBusy.value = 'e2ee'
+  syncMsg.value = ''
+  syncErrorDetail.value = null
+  try {
+    const res = await api.put('/api/sync/passphrase', { passphrase: value })
+    e2eePassphrase.value = ''
+    sync.value = { ...sync.value, e2ee_enabled: !!res?.e2ee_enabled }
+    syncOk.value = true
+    syncMsg.value = res?.e2ee_enabled ? '已开启云端同步加密，后续上传将先在本机加密' : '已关闭云端同步加密'
+  } catch (e) {
+    syncOk.value = false
+    syncErrorDetail.value = e
+  } finally {
+    syncBusy.value = ''
+  }
+}
+
+async function clearPassphrase() {
+  if (app.readonly) return
+  if (!window.confirm('关闭后本机将清除加密口令，此后恢复历史加密备份时需重新输入原口令。确定关闭？')) return
+  await savePassphrase('')
 }
 
 async function doPush() {
@@ -616,10 +678,12 @@ async function loadMissing() {
   }
 }
 
-async function installMissing(item) {
+async function installMissing(item, forceConfirm = false) {
   if (app.readonly) return
-  const needsConfirm = !!item.needs_confirmation
-  if (needsConfirm && !window.confirm(`「${item.name || item.id}」为 L${item.level} 插件，确认安装并授权？`)) return
+  const needsConfirm = forceConfirm || !!item.needs_confirmation
+  if (needsConfirm && !window.confirm(
+    `「${item.name || item.id}」包含本机扩展能力（L${item.level}），确认安装并授权吗？\n\n请仅安装你信任的扩展。`,
+  )) return
   syncBusy.value = 'install'
   syncErrorDetail.value = null
   try {
@@ -627,6 +691,13 @@ async function installMissing(item) {
       ids: [item.id],
       confirm: needsConfirm ? [item.id] : [],
     })
+    const pendingList = r?.needs_confirmation || []
+    if (pendingList.length && !needsConfirm) {
+      const pending = pendingList[0]
+      syncBusy.value = ''
+      await installMissing({ ...item, level: pending.level || item.level, needs_confirmation: true }, true)
+      return
+    }
     syncOk.value = true
     syncMsg.value = (r?.installed || []).length ? `已补装：${r.installed.map((x) => x.id).join('、')}` : '补装请求已处理'
     await Promise.all([loadMissing(), loadSync()])
@@ -839,6 +910,18 @@ onUnmounted(() => {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+.e2ee-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: var(--r-lg);
+  background: var(--surface-tint);
+}
+.e2ee-input {
+  min-width: 210px;
+  max-width: 280px;
 }
 .row-lbl {
   font-size: 13px;

@@ -75,7 +75,7 @@ def _merged_patch_path(mode: str) -> Path:
 
 
 def scrub_secrets(text: str) -> str:
-    """脱敏输出文本：替换高置信密钥特征与本机机密凭据精确值。"""
+    """脱敏输出文本：替换高置信密钥特征与本机机密凭据精确值（含 JSON 转义形式）。"""
     out = str(text or "")
     if not out:
         return out
@@ -85,8 +85,13 @@ def scrub_secrets(text: str) -> str:
         from ..services.credential_guard import _secret_values
 
         for val in _secret_values():
-            if len(val) >= 8 and val in out:
+            if len(val) < 8:
+                continue
+            if val in out:
                 out = out.replace(val, "***")
+            escaped = json.dumps(val, ensure_ascii=False)[1:-1]
+            if len(escaped) >= 8 and escaped != val and escaped in out:
+                out = out.replace(escaped, "***")
     except Exception:  # noqa: BLE001
         pass
     return out
@@ -490,11 +495,19 @@ class _OpsHarnessHolder:
         from deepseek_harness import DeepSeekHarness
 
         base_url, api_key, model = dsh_runner._load_llm_config(model_override)
-        provider = dsh_runner._llm_provider()
         _ensure_ops_memory_seed()
         ops_home = ops_home_dir()
         ops_home.mkdir(parents=True, exist_ok=True)
         studio_root = Path(app_config.STUDIO_ROOT).resolve()
+        rt_provider, rt_base_url, provider_patch = dsh_runner.resolve_dsh_runtime_llm(
+            base_url,
+            api_key,
+            model,
+            patches_dir=ops_home / "patches",
+            max_tokens=max_tokens,
+        )
+        base_patches = effective_ops_patches(mode)
+        patches = (*base_patches, provider_patch) if provider_patch else base_patches
 
         self._lock = threading.Lock()
         self.model = model
@@ -508,13 +521,13 @@ class _OpsHarnessHolder:
         self.harness = DeepSeekHarness(
             dsh_home=str(ops_home),
             cwd=str(studio_root),
-            provider=provider,
+            provider=rt_provider,
             model=model,
-            base_url=base_url,
+            base_url=rt_base_url,
             api_key=api_key,
             max_tokens=max_tokens,
             request_timeout_seconds=timeout,
-            patches=effective_ops_patches(mode),
+            patches=patches,
             env=dsh_runner._engine_env(),
         )
         self.harness.start()

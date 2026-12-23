@@ -164,7 +164,7 @@ async def send_message(session_id: str, body: OpsMessageBody, request: Request):
     loop = asyncio.get_running_loop()
 
     def _on_event(ev):
-        loop.call_soon_threadsafe(queue.put_nowait, {"type": ev.type, "data": ev.data})
+        loop.call_soon_threadsafe(queue.put_nowait, {"type": ev.type, "data": ops_dsh_runner.scrub_obj(ev.data)})
 
     async def _runner():
         try:
@@ -185,7 +185,7 @@ async def send_message(session_id: str, body: OpsMessageBody, request: Request):
                 })
                 hist_msgs = (ops_dsh_runner.get_ops_session(session_id).get("messages") or [])[-8:-1]
                 recap = "\n".join(
-                    f"- {m.get('role')}: {str(m.get('content') or '')[:300]}"
+                    f"- {m.get('role')}: {ops_dsh_runner.scrub_secrets(str(m.get('content') or ''))[:300]}"
                     for m in hist_msgs if m.get("content")
                 )
                 retry_prompt = (

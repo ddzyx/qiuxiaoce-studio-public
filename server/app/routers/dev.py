@@ -386,7 +386,7 @@ async def send_dev_message(session_id: str, body: DevMessageBody, request: Reque
         replay, queue = handle.subscribe(0)
 
         def _on_event(ev: EngineEvent) -> None:
-            loop.call_soon_threadsafe(handle.publish, ev.to_dict())
+            loop.call_soon_threadsafe(handle.publish, ops_dsh_runner.scrub_obj(ev.to_dict()))
 
         async def _run_with_compensation():
             try:

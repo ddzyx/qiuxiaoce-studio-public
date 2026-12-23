@@ -515,7 +515,8 @@ def _is_protected_builtin(plugin_id: str, entry: dict | None = None) -> bool:
 
 
 def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: str = "",
-                       expect_id: str | None = None, dev: bool | None = None) -> dict:
+                       expect_id: str | None = None, dev: bool | None = None,
+                       max_unconfirmed_level: int | None = None) -> dict:
     """校验并安装一个插件包；返回落库后的登记项。
 
     Args:
@@ -524,6 +525,8 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
         expect_sha256: 云端下发的摘要（非空时必须与包体一致）。
         expect_id: 更新场景下必须等于包内 id（防「更新 A 却装了 B」）。
         dev: 开发者模式状态；None 时现读（测试可显式传值）。
+        max_unconfirmed_level: 允许免确认安装的最高等级；验签并推导真实等级后若超出，
+            直接拒绝并抛 kind="needs_confirmation"（防快照自报等级伪造）。
     Returns:
         登记项副本（不含任何密钥值）。
     Raises:
@@ -568,6 +571,12 @@ def install_from_bytes(zip_bytes: bytes, source: str = "local", expect_sha256: s
         )
     signed = _check_signature(files, level, dev, source=source, manifest_path=manifest_path)
     _scan_secrets(files)
+    if max_unconfirmed_level is not None and level > max_unconfirmed_level:
+        raise PluginError(
+            f"插件 {plugin_id} 验签后的真实等级为 L{level}，需要用户逐个确认权限后才可安装",
+            kind="needs_confirmation",
+            level=level,
+        )
 
     plugin_root = registry.plugin_root(plugin_id)
     plugin_root.mkdir(parents=True, exist_ok=True)

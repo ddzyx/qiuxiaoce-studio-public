@@ -37,6 +37,11 @@ import uuid
 import zlib
 from pathlib import Path
 
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
 from ..auth import TokenError, ensure_access
 from ..config import (AUTH_CLIENT_ID, DATA_DIR, USER_ASSETS_DIR, WORKSPACE_DIR)
 from ..db import db
@@ -50,6 +55,12 @@ _SUPPORTED_VERSIONS = (1, 2)
 # 原始 JSON 上限与编码（base64+gzip）后上限：远端插件按 8MB 收，留出余量
 MAX_JSON_BYTES = 6 * 1024 * 1024
 MAX_ENCODED_BYTES = 8 * 1024 * 1024
+# 可选客户端端到端加密（AES-256-GCM + PBKDF2-SHA256）：纯二进制魔数封装后整体 base64，兼容外层纯 base64 校验
+_E2EE_MAGIC = b"QXCE2EE1"
+_E2EE_SALT_LEN = 16
+_E2EE_NONCE_LEN = 12
+_E2EE_PBKDF2_ITER = 200_000
+_E2EE_MIN_LEN = 6
 # 记忆文件单篇/合计上限（超限跳过并在结果里计数，不截断内容）
 MEMORY_MAX_FILE = 256 * 1024
 MEMORY_MAX_TOTAL = 1024 * 1024
@@ -309,12 +320,50 @@ def local_signature() -> str:
     )
 
 
+def _get_sync_passphrase() -> str:
+    """读取本机云同步端到端加密口令（未设置返回空串，绝不上传或打印）。"""
+    from qxc_credentials import get_credential
+
+    return (get_credential("QXC_SYNC_PASSPHRASE") or "").strip()
+
+
+def _derive_e2ee_key(passphrase: str, salt: bytes) -> bytes:
+    """用 PBKDF2-SHA256 从用户口令派生 256-bit AES-GCM 密钥。"""
+    kdf = PBKDF2HMAC(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        iterations=_E2EE_PBKDF2_ITER,
+    )
+    return kdf.derive(passphrase.encode("utf-8"))
+
+
+def set_sync_passphrase(passphrase: str) -> dict:
+    """设置或清除本机云同步端到端加密口令（存 B 类 credentials.env）。
+
+    Args:
+        passphrase: 新口令；传空串表示清除口令并关闭后续快照加密。
+    Returns:
+        {"e2ee_enabled": bool}（绝不回传口令原文）。
+    Raises:
+        SyncError: 口令过短（passphrase_weak）。
+    """
+    from qxc_credentials import write_credentials
+
+    clean = str(passphrase or "").strip()
+    if clean and len(clean) < _E2EE_MIN_LEN:
+        raise SyncError(f"加密口令至少需要 {_E2EE_MIN_LEN} 位字符", kind="passphrase_weak")
+    write_credentials({"QXC_SYNC_PASSPHRASE": clean})
+    return {"e2ee_enabled": bool(clean)}
+
+
 def status() -> dict:
     """云同步状态（纯本地读取，不触碰网络；远端信息来自上次上传/恢复的记录）。"""
     keys = _status_keys()
     return {
         "linked": linked(),
         "enabled": sync_enabled(),
+        "e2ee_enabled": bool(_get_sync_passphrase()),
         "device_id": device_id(),
         "issuer": endpoints.get("auth"),
         "remote_endpoint": remote_base(),
@@ -776,13 +825,22 @@ def _export_origins(sessions: list, messages: list, reports: list, prompts: list
 
 
 def _encode(payload: dict) -> dict:
-    """载荷编码：JSON → gzip → base64（远端按文本入库，避免二进制编码歧义）。
+    """载荷编码：JSON → gzip → （可选 AES-256-GCM 加密）→ base64（远端按文本入库）。
 
     Raises:
         SyncError: 编码后超过体积上限。
     """
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    packed = base64.b64encode(gzip.compress(raw, 6)).decode("ascii")
+    gz = gzip.compress(raw, 6)
+    passphrase = _get_sync_passphrase()
+    if passphrase:
+        salt = os.urandom(_E2EE_SALT_LEN)
+        nonce = os.urandom(_E2EE_NONCE_LEN)
+        key = _derive_e2ee_key(passphrase, salt)
+        ct = AESGCM(key).encrypt(nonce, gz, _E2EE_MAGIC)
+        packed = base64.b64encode(_E2EE_MAGIC + salt + nonce + ct).decode("ascii")
+    else:
+        packed = base64.b64encode(gz).decode("ascii")
     if len(packed) > MAX_ENCODED_BYTES:
         raise SyncError(f"编码后超过上限（{len(packed) // 1024 // 1024}MB）", kind="too_large")
     return {
@@ -804,13 +862,13 @@ def _encode(payload: dict) -> dict:
 
 
 def _decode(envelope: dict) -> dict:
-    """解码远端快照，校验 sha256（防传输截断/串包）。
+    """解码远端快照（兼容明文 gzip 与客户端 E2EE 密文），校验 sha256（防传输截断/串包）。
 
     体积防线（2026-10-05 复验补齐）：编码长度、解压输出均设上限——
     高压缩比载荷（gzip 炸弹）此前可被无界解压。
 
     Raises:
-        SyncError: 结构不合法、解码失败、校验和不符或超限。
+        SyncError: 结构不合法、缺少或错误加密口令、解码失败、校验和不符或超限。
     """
     packed = envelope.get("payload")
     if not isinstance(packed, str) or not packed:
@@ -821,6 +879,26 @@ def _decode(envelope: dict) -> dict:
         blob = base64.b64decode(packed, validate=True)
     except Exception as e:  # noqa: BLE001
         raise SyncError(f"远端快照解码失败：{type(e).__name__}", kind="snapshot_invalid") from e
+    if blob.startswith(_E2EE_MAGIC):
+        min_len = len(_E2EE_MAGIC) + _E2EE_SALT_LEN + _E2EE_NONCE_LEN + 16
+        if len(blob) < min_len:
+            raise SyncError("远端加密快照结构不完整", kind="snapshot_invalid")
+        passphrase = _get_sync_passphrase()
+        if not passphrase:
+            raise SyncError(
+                "该云端快照已启用端到端加密，请先在本机填写加密口令后再预览或恢复",
+                kind="passphrase_required",
+            )
+        offset = len(_E2EE_MAGIC)
+        salt = blob[offset:offset + _E2EE_SALT_LEN]
+        offset += _E2EE_SALT_LEN
+        nonce = blob[offset:offset + _E2EE_NONCE_LEN]
+        ct = blob[offset + _E2EE_NONCE_LEN:]
+        key = _derive_e2ee_key(passphrase, salt)
+        try:
+            blob = AESGCM(key).decrypt(nonce, ct, _E2EE_MAGIC)
+        except InvalidTag as e:
+            raise SyncError("端到端加密口令不正确，无法解密该云端快照", kind="passphrase_invalid") from e
     # gzip 流式解压，输出超限立即中止（上限与构建侧原始 JSON 上限严格一致——
     # 此前留余量导致 6MiB+1 载荷漏网，复验反例9）
     cap = MAX_JSON_BYTES
@@ -2295,6 +2373,7 @@ async def install_missing(ids: list[str] | None = None, confirm: list[str] | Non
     Returns:
         {"installed": [...], "needs_confirmation": [...], "failed": [...]}。
     """
+    from ..plugins.errors import PluginError
     from . import store_service
 
     _guard()
@@ -2306,12 +2385,30 @@ async def install_missing(ids: list[str] | None = None, confirm: list[str] | Non
     pending: list[dict] = []
     failed: list[dict] = []
     for item in candidates:
-        if item["needs_confirmation"] and item["id"] not in confirmed:
+        is_confirmed = item["id"] in confirmed
+        if item["needs_confirmation"] and not is_confirmed:
             pending.append({"id": item["id"], "level": item["level"],
                             "reason": "L2/L3 插件需要用户逐个确认权限后才安装"})
             continue
         try:
-            entry = await store_service.install_from_cloud(item["id"], item["version"])
+            # 即使快照自报 level=1，未在 confirm 里显式确认的包一律限制最高免确认等级为 L1，
+            # 必须由安装器在验签并解出清单后按真实 level 二次判定。
+            entry = await store_service.install_from_cloud(
+                item["id"],
+                item["version"],
+                max_unconfirmed_level=None if is_confirmed else 1,
+            )
+        except PluginError as e:
+            if e.kind == "needs_confirmation":
+                real_level = getattr(e, "level", None) or item["level"]
+                pending.append({
+                    "id": item["id"],
+                    "level": real_level,
+                    "reason": f"验签后实际为 L{real_level} 插件，需要用户逐个确认权限后才安装",
+                })
+                continue
+            failed.append({"id": item["id"], "reason": f"{type(e).__name__}: {e}"[:200]})
+            continue
         except Exception as e:  # noqa: BLE001  单个失败不影响其它插件
             failed.append({"id": item["id"], "reason": f"{type(e).__name__}: {e}"[:200]})
             continue

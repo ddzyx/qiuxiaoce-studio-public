@@ -34,6 +34,9 @@ _KIND_CODES = {
     "restore_aborted": "SYNC_RESTORE_ABORTED",  # 写前预检失败，整体放弃
     "restore_partial": "SYNC_RESTORE_PARTIAL",  # 库已提交、暂存文件替换中断（启动自愈续完）
     "auto_interval": "SYNC_AUTO_INTERVAL_INVALID",  # 自动上传间隔不在候选值内
+    "passphrase_required": "SYNC_PASSPHRASE_REQUIRED",  # 加密快照缺口令
+    "passphrase_invalid": "SYNC_PASSPHRASE_INVALID",    # 加密口令不匹配
+    "passphrase_weak": "SYNC_PASSPHRASE_WEAK",          # 口令过短
 }
 
 
@@ -140,6 +143,23 @@ class AutoBody(BaseModel):
     """自动上传间隔设置（分钟；0 = 关闭，仅接受候选值）。"""
 
     interval_minutes: int
+
+
+class PassphraseBody(BaseModel):
+    """客户端端到端加密口令设置（传空串表示清除并关闭加密）。"""
+
+    passphrase: str = ""
+
+
+@router.put("/passphrase")
+def put_passphrase(body: PassphraseBody):
+    """设置或清除云同步端到端加密口令（只存本机凭据文件，绝不上传或回传口令）。"""
+    try:
+        res = sync_service.set_sync_passphrase(body.passphrase)
+    except SyncError as e:
+        raise _fail(e) from e
+    msg = "已开启云同步端到端加密" if res["e2ee_enabled"] else "已清除端到端加密口令"
+    return ok(res, msg=msg)
 
 
 @router.get("/auto")

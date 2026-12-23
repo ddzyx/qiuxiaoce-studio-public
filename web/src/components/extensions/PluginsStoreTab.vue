@@ -700,6 +700,10 @@ async function installLocal(ev) {
   const file = ev.target.files?.[0]
   ev.target.value = ''
   if (!file || app.readonly) return
+  if (devMode.value && !window.confirm(
+    `当前已开启开发者模式，确定安装本地插件包「${file.name}」吗？\n\n` +
+      '若包含本地扩展组件，插件将拥有与本软件相同的本机运行权限，请仅安装来自可信来源的包。',
+  )) return
   riskHint.value = ''
   const data = await run(async () => {
     const form = new FormData()

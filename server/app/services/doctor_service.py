@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
+from .. import config as app_config
 from . import mcp_client, scheduler_service, settings_service, sync_service
 
 # 未读已读位点（内部键）：记录用户「上次点开提醒」的时间
@@ -156,7 +158,19 @@ def _check_credentials() -> dict:
             "detail": f"{first.get('key') or first.get('file')}：{first['problem']}（{first['fix']}）",
             "action": "settings",
         }
-    return {"key": "credentials", "level": "ok", "title": "凭据配置", "detail": "存放位置、权限与类别均正常"}
+    try:
+        data_dir = Path(app_config.DATA_DIR).resolve()
+        studio_root = Path(app_config.STUDIO_ROOT).resolve()
+        in_repo = data_dir.is_relative_to(studio_root)
+    except OSError:
+        in_repo = False
+    isolation_hint = (
+        "（提示：当前数据目录位于项目根内，使用 AI 管家或二开功能时建议通过 QXC_DATA_DIR 外置隔离）"
+        if in_repo
+        else "（数据目录已外置隔离）"
+    )
+    return {"key": "credentials", "level": "ok", "title": "凭据配置",
+            "detail": f"存放位置、权限与类别均正常{isolation_hint}"}
 
 
 async def _check_mcp() -> dict:

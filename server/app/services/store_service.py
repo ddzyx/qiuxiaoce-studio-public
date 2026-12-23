@@ -351,12 +351,18 @@ async def _latest_version(slug: str) -> str:
     return _validate_version(version)
 
 
-async def install_from_cloud(slug: str, version: str = "") -> dict:
+async def install_from_cloud(
+    slug: str,
+    version: str = "",
+    *,
+    max_unconfirmed_level: int | None = None,
+) -> dict:
     """下载已签名包并交给插件安装器（摘要、签名、解包安全由安装器统一负责）。
 
     Args:
         slug: 云端插件 id。
         version: 目标版本；留空取云端 latest_version（只取已上架版本）。
+        max_unconfirmed_level: 透传给安装器，限制免确认安装的最高真实等级。
     Returns:
         安装后的登记项（installer.install_from_bytes 的返回值）。
     Raises:
@@ -373,7 +379,12 @@ async def install_from_cloud(slug: str, version: str = "") -> dict:
         raise StoreError("云服务返回的包体为空（下载可能被截断，请重试）", kind="remote")
     expect = (resp.headers.get("x-qxc-sha256") or "").strip().lower()
     return plugin_installer.install_from_bytes(
-        raw, source="store", expect_sha256=expect, expect_id=clean_slug)
+        raw,
+        source="store",
+        expect_sha256=expect,
+        expect_id=clean_slug,
+        max_unconfirmed_level=max_unconfirmed_level,
+    )
 
 
 async def submit(dir_path: str, category: str = "other", summary: str = "") -> dict:

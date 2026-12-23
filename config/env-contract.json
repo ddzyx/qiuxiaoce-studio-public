@@ -362,6 +362,16 @@
       "ai_note": "开放平台数据密钥，登录后在「系统设置 → 数据源与账号」领取时自动写入。缺失时云端数据源报错，不会回退演示数据；重新领取即可。"
     },
     {
+      "key": "QXC_SYNC_PASSPHRASE",
+      "class": "B",
+      "secret": true,
+      "readers": [
+        "server/app/services/sync_service.py"
+      ],
+      "writer": "server/app/services/sync_service.py",
+      "ai_note": "云同步可选端到端加密口令，仅存本机 credentials.env，绝不上传云端。设置后上传的云端快照自动以 AES-256-GCM 加密，其他设备需填写相同口令才可预览或恢复；忘记口令无法解密历史加密快照。"
+    },
+    {
       "key": "QXC_MOCK_PROD_SECRET",
       "class": "D",
       "secret": true,

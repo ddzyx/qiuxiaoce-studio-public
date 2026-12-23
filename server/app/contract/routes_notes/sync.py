@@ -2,7 +2,7 @@
 
 NOTES = {
     "get_status": (
-        "返回 data：云同步状态（enabled 隐私开关、linked 登录态、device_id、本机条目数 counts、"
+        "返回 data：云同步状态（enabled 隐私开关、e2ee_enabled 是否已设置端到端加密口令、linked 登录态、device_id、本机条目数 counts、"
         "remote_endpoint 云端地址、上次上传/恢复时间与上次错误、自动上传间隔）。"
         "同步范围（scope）：会话、消息、成果、Prompt（不含内置）、工作台设置（仅 default_model）、记忆主题、"
         "工作区文本材料包、用户自建资产（data/user-assets 下文本）、已装插件清单（不含包体与密钥）。"
@@ -66,6 +66,11 @@ NOTES = {
         "返回 data：调度状态 + 生效的 interval_minutes（写入后 ≤30 秒生效，无需重启后端）。"
         "只接受候选值 0 / 30 / 60 / 180 / 360 / 720 / 1440 分钟，其它值返回 SYNC_AUTO_INTERVAL_INVALID；传 0 即关闭自动上传。"
         "开启后每次自动上传仍会做前置检查与凭据扫描：未开启同步、未登录或载荷含凭据都会失败并记进 last_error，不会静默成功。"
+    ),
+    "put_passphrase": (
+        "返回 data：{e2ee_enabled}（只返回布尔开关状态，绝不回传或记录口令原文）。"
+        "设置非空口令（≥6 位）后后续云端上传自动使用 AES-256-GCM 加密，其他设备恢复需填同一口令；传空串可清除并关闭加密。"
+        "口令只写本机 B 类凭据文件且不上云，若忘记口令将无法解密历史加密快照。"
     ),
     "run_auto": (
         "返回 data：{ok, skipped, revision, error}——立即执行一次自动上传流程（忽略数据指纹比对，用于验证配置是否可用）。"

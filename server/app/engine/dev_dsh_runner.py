@@ -113,11 +113,24 @@ class _DevHarnessHolder:
         from deepseek_harness import DeepSeekHarness
 
         base_url, api_key, model = dsh_runner._load_llm_config(model_override)
-        provider = dsh_runner._llm_provider()
         _ensure_dev_memory_seed()
         dev_home = dev_home_dir()
         dev_home.mkdir(parents=True, exist_ok=True)
         studio_root = Path(app_config.STUDIO_ROOT).resolve()
+        rt_provider, rt_base_url, provider_patch = dsh_runner.resolve_dsh_runtime_llm(
+            base_url,
+            api_key,
+            model,
+            patches_dir=dev_home / "patches",
+            max_tokens=max_tokens,
+        )
+        base_patches = effective_dev_patches(
+            mode=mode,
+            role_preset_id=role_preset_id,
+            rule_pack_ids=rule_pack_ids,
+            custom_rule_ids=custom_rule_ids,
+        )
+        patches = (*base_patches, provider_patch) if provider_patch else base_patches
 
         self._lock = threading.Lock()
         self.model = model
@@ -131,18 +144,13 @@ class _DevHarnessHolder:
         self.harness = DeepSeekHarness(
             dsh_home=str(dev_home),
             cwd=str(studio_root),
-            provider=provider,
+            provider=rt_provider,
             model=model,
-            base_url=base_url,
+            base_url=rt_base_url,
             api_key=api_key,
             max_tokens=max_tokens,
             request_timeout_seconds=timeout,
-            patches=effective_dev_patches(
-                mode=mode,
-                role_preset_id=role_preset_id,
-                rule_pack_ids=rule_pack_ids,
-                custom_rule_ids=custom_rule_ids,
-            ),
+            patches=patches,
             env=dsh_runner._engine_env(),
         )
         self.harness.start()

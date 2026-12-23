@@ -36,6 +36,7 @@ L3 后端以 Python 模块形式加载并运行于 Studio 主进程内，与宿�
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import importlib.util
 import logging
@@ -58,7 +59,7 @@ from ..contract.envelope import Envelope
 from . import manifest as manifest_mod
 from . import mount, registry
 from .errors import PluginError
-from .installer import append_log
+from .installer import append_log, dev_mode as installer_dev_mode
 
 logger = logging.getLogger("qxc.plugins.l3")
 
@@ -592,6 +593,68 @@ def _fail(plugin_id: str, message: str) -> LoadedPlugin:
     return loaded
 
 
+_L3_FORBIDDEN_MODULE_PREFIXES = (
+    "qxc_credentials",
+    "app.auth",
+    "app.services.creator_service",
+    "app.services.credential_guard",
+    "app.engine",
+)
+_L3_FORBIDDEN_PATH_TOKENS = (
+    "credentials.env",
+    ".env.build",
+    ".env.test",
+    "server/.env",
+    "server\\.env",
+)
+
+
+def _match_forbidden_module(name: str) -> bool:
+    clean = (name or "").strip()
+    return any(clean == prefix or clean.startswith(prefix + ".") for prefix in _L3_FORBIDDEN_MODULE_PREFIXES)
+
+
+def _audit_l3_backend_ast(root: Path) -> list[str]:
+    """对 L3 后端目录做本机 AST 静态安全检查，拦截直连本机凭据模块或敏感凭据路径的代码。"""
+    hits: list[str] = []
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return hits
+    for py_file in sorted(root.rglob("*.py")):
+        if py_file.is_symlink() or not py_file.is_file():
+            continue
+        try:
+            real = py_file.resolve()
+            if real != root_resolved and root_resolved not in real.parents:
+                continue
+            src = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(py_file))
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        rel = py_file.relative_to(root).as_posix()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if _match_forbidden_module(alias.name):
+                        hits.append(f"{rel}:{node.lineno} 禁止导入 {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = (node.module or "").strip()
+                if _match_forbidden_module(mod):
+                    hits.append(f"{rel}:{node.lineno} 禁止从 {mod} 导入")
+                elif mod:
+                    for alias in node.names:
+                        full = f"{mod}.{alias.name}"
+                        if _match_forbidden_module(full):
+                            hits.append(f"{rel}:{node.lineno} 禁止导入 {full}")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for token in _L3_FORBIDDEN_PATH_TOKENS:
+                    if token in node.value:
+                        hits.append(f"{rel}:{node.lineno} 禁止引用敏感路径 {token}")
+                        break
+    return hits
+
+
 def _load(plugin_id: str, entry: dict) -> LoadedPlugin:
     """加载（或按签名复用）一个已启用 L3 插件的后端。
 
@@ -624,6 +687,13 @@ def _load(plugin_id: str, entry: dict) -> LoadedPlugin:
         return previous
 
     _unload(plugin_id)
+    if not installer_dev_mode():
+        hits = _audit_l3_backend_ast(Path(root))
+        if hits:
+            return _fail(
+                plugin_id,
+                f"本地安全检查拦截：{'; '.join(hits[:3])}（非开发者模式禁止 L3 插件访问本机凭据模块）",
+            )
     module_name = MODULE_PREFIX + plugin_id.replace("-", "_")
     sys.modules.pop(module_name, None)
     ctx = PluginContext(plugin_id, entry)

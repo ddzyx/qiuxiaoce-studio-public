@@ -9,10 +9,14 @@
 """
 
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import threading
 import time
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from ..config import ASSETS_DIR, DATA_DIR, USER_AGENTS_DIR
 from .adapter import EngineAdapter, EngineResult, EventCallback
@@ -280,18 +284,185 @@ class EngineSessionConflict(RuntimeError):
 DEFAULT_LLM_BASE_URL = ""
 DEFAULT_LLM_MODEL = ""
 DEFAULT_LLM_PROVIDER = "deepseek-official"
+OPENAI_COMPAT_PROVIDER = "qxc-openai"
+_CREDENTIAL_HEADER_NAMES = frozenset({"authorization", "x-api-key", "api-key", "proxy-authorization"})
+
+
+def _is_deepseek_official_host(base_url: str) -> bool:
+    """判断网关地址主机名是否属于 DeepSeek 官方域名。"""
+    raw = (base_url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urlsplit(raw).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "api.deepseek.com" or host.endswith(".deepseek.com")
+
+
+def normalize_deepseek_dsh_base_url(base_url: str) -> str:
+    """将 DeepSeek 官方 OpenAI 路径归一化为 dsh 0.2.1+ 所需的 Anthropic Messages 根路径。
+
+    Args:
+        base_url: 用户或预设配置的网关地址（如 https://api.deepseek.com/v1）。
+
+    Returns:
+        对于 DeepSeek 官方域名且路径为空或 /v1 时返回 {scheme}://{netloc}/anthropic；
+        其余路径（如已显式配置 /anthropic 或 /anthropic/v1）及非官方域名原样返回。
+    """
+    raw = (base_url or "").strip().rstrip("/")
+    if not raw:
+        return "https://api.deepseek.com/anthropic"
+    if not _is_deepseek_official_host(raw):
+        return raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    path = (parts.path or "").rstrip("/")
+    if path in ("", "/v1") and parts.scheme and parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}/anthropic"
+    return raw
+
+
+def _write_openai_compat_provider_patch(
+    patches_dir: Path,
+    *,
+    base_url: str,
+    model: str,
+    max_tokens: int,
+    extra_headers: dict[str, str],
+) -> Path:
+    """幂等生成基于 dsh-llm-pi-ai 的动态 OpenAI 兼容网关补丁（绝不含密钥原文）。
+
+    Args:
+        patches_dir: 补丁输出目录（各 Runner 使用各自的 dsh_home/patches）。
+        base_url: OpenAI 兼容网关根地址（如 https://api.siliconflow.cn/v1）。
+        model: 目标模型标识（必须非空）。
+        max_tokens: 单次最大输出 token 数。
+        extra_headers: 非凭据扩展请求头字典（会过滤鉴权类请求头）。
+
+    Returns:
+        生成的补丁文件路径。
+
+    Raises:
+        EngineConfigError: 网关地址或模型标识为空时抛出。
+    """
+    clean_url = (base_url or "").strip().rstrip("/")
+    clean_model = (model or "").strip()
+    if not clean_url:
+        raise EngineConfigError("LLM 网关未配置：请在「系统设置 → 模型网关」填写网关地址")
+    if not clean_model:
+        raise EngineConfigError("模型标识未配置：请在「系统设置 → 模型网关」选择或填写默认模型")
+    eff_max = max(int(max_tokens or 32768), 32768)
+    sorted_headers = sorted(
+        (str(k).strip(), str(v).strip())
+        for k, v in (extra_headers or {}).items()
+        if str(k).strip()
+        and str(v).strip()
+        and str(k).strip().lower() not in _CREDENTIAL_HEADER_NAMES
+    )
+    fingerprint_src = json.dumps(
+        {
+            "base_url": clean_url,
+            "model": clean_model,
+            "max_tokens": eff_max,
+            "headers": sorted_headers,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    digest = hashlib.sha256(fingerprint_src.encode("utf-8")).hexdigest()[:12]
+    patches_dir.mkdir(parents=True, exist_ok=True)
+    target = patches_dir / f"qxc-llm-provider-{digest}.patch.yml"
+
+    # 所有字符串值经 json.dumps 转义为合法双引号 YAML 标量，防止特殊字符破坏语法或注入
+    lines = [
+        "# 动态 OpenAI 兼容网关路由（供 dsh 0.2.1+ 走 openai-completions 协议，绝不含密钥原文）",
+        "- id: llm-pi-ai",
+        "  name: '@deepseek-ai/dsh-llm-pi-ai'",
+        "  config:",
+        "    providers:",
+        f"      {OPENAI_COMPAT_PROVIDER}:",
+        f'        displayName: {json.dumps("OpenAI 兼容网关", ensure_ascii=False)}',
+        f'        apiKeyEnv: {json.dumps("DEEPSEEK_API_KEY", ensure_ascii=False)}',
+        f'        api: {json.dumps("openai-completions", ensure_ascii=False)}',
+        f"        baseURL: {json.dumps(clean_url, ensure_ascii=False)}",
+    ]
+    if sorted_headers:
+        lines.append("        headers:")
+        for k, v in sorted_headers:
+            lines.append(
+                f"          {json.dumps(k, ensure_ascii=False)}: {json.dumps(v, ensure_ascii=False)}"
+            )
+    lines.extend([
+        "        models:",
+        f"          - id: {json.dumps(clean_model, ensure_ascii=False)}",
+        "            contextWindow: 262144",
+        f"            maxTokens: {eff_max}",
+    ])
+    content = "\n".join(lines) + "\n"
+    if not target.is_file() or target.read_text(encoding="utf-8") != content:
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(content, encoding="utf-8")
+        os.replace(tmp, target)
+    return target
+
+
+def resolve_dsh_runtime_llm(
+    base_url: str,
+    api_key: str,
+    model: str,
+    *,
+    patches_dir: Path,
+    max_tokens: int = 32768,
+) -> tuple[str, str | None, str | None]:
+    """解析传给 DeepSeekHarness 的实际 (provider, base_url, extra_patch_path)。
+
+    dsh 0.2.1+ 中 deepseek-official 强制走 Anthropic Messages 协议（默认 https://api.deepseek.com/anthropic）：
+    - 显式指定非默认 provider（如 opencode / custom）时原样透传；
+    - DeepSeek 官方域名继续走 deepseek-official，并将 /v1 或根路径归一化为 /anthropic；
+    - 其余 OpenAI 兼容网关动态写入 llm-pi-ai 补丁注册 qxc-openai（openai-completions），
+      base_url 置 None 避免污染 DEEPSEEK_BASE_URL，密钥仍由 SDK 自动注入子进程 DEEPSEEK_API_KEY。
+    """
+    _ = api_key  # 密钥仅由调用方传给 DeepSeekHarness 注入子进程环境，严禁写入补丁文件
+    provider = _llm_provider()
+    if provider != DEFAULT_LLM_PROVIDER:
+        return provider, base_url, None
+    if _is_deepseek_official_host(base_url):
+        return DEFAULT_LLM_PROVIDER, normalize_deepseek_dsh_base_url(base_url), None
+    from . import direct_llm
+
+    file_cfg = _llm_file_config()
+    custom_headers = (
+        file_cfg.get("extra_headers")
+        if isinstance(file_cfg.get("extra_headers"), dict)
+        else None
+    )
+    extra_headers = direct_llm.provider_extra_headers(
+        base_url,
+        provider="",
+        custom_headers=custom_headers,
+    )
+    patch_path = _write_openai_compat_provider_patch(
+        patches_dir,
+        base_url=base_url,
+        model=model,
+        max_tokens=max_tokens,
+        extra_headers=extra_headers,
+    )
+    return OPENAI_COMPAT_PROVIDER, None, str(patch_path)
 
 
 def _llm_provider() -> str:
-    """引擎 provider 名（E3 多供应商）。
+    """引擎基础 provider 名（E3 多供应商）。
 
-    默认 deepseek-official（base_url/api_key 覆盖到任意 OpenAI 兼容端点）；
+    默认返回 deepseek-official（后续由 resolve_dsh_runtime_llm 按目标域名分流：
+    DeepSeek 官方走 Anthropic Messages /anthropic，其余 OpenAI 兼容网关动态切 qxc-openai）；
     若用户在 llm.json 配了自定义网关（hostname 非 opencode.ai）且未显式指定
     provider，不再回退环境变量 QXC_LLM_PROVIDER=opencode，避免把第三方兼容网关
     锁死在 opencode profile 的内置模型清单里。
     """
-    from urllib.parse import urlsplit
-
     file_cfg = _llm_file_config()
     explicit = str(file_cfg.get("provider") or "").strip()
     if explicit:
@@ -335,8 +506,9 @@ def _load_llm_config(model_override: str | None = None) -> tuple[str, str, str]:
     """读取 LLM 接入配置（base_url, api_key, model）。
 
     优先级：llm.json（界面保存）→ 环境变量（开发期 .env / 测试注入）→ 未配置则明确报错。
-    默认 provider（deepseek-official）走 OpenAI 兼容协议，需要用户提供网关地址；
-    其它 provider 的 baseURL/headers 由其 profile 提供（见 patch 的 llm-pi-ai providers）。
+    实际传给 dsh 的协议路由由 resolve_dsh_runtime_llm 决定：DeepSeek 官方走 Anthropic
+    Messages（/anthropic），其他 OpenAI 兼容网关动态注册 qxc-openai（openai-completions）；
+    显式指定的其它 provider（如 opencode）由其 profile 提供配置（见 patch 的 llm-pi-ai providers）。
 
     key 口径：QXC_LLM_API_KEY（引擎专用）优先于 CPA_API_KEY（与本机生图脚本共用）；
     两者分开是因为生图脚本与引擎可能使用不同网关，切引擎网关时不能把生图那份 key 一起换掉。
@@ -345,7 +517,12 @@ def _load_llm_config(model_override: str | None = None) -> tuple[str, str, str]:
     base_url = file_cfg.get("base_url") or os.environ.get("QXC_LLM_BASE_URL") or DEFAULT_LLM_BASE_URL
     # 密钥只经 qxc_credentials.get_credential 读取（文件优先、环境变量兜底），不直读进程环境
     api_key = file_cfg.get("api_key") or ""
-    model = (model_override or "").strip() or os.environ.get("QXC_LLM_MODEL_MAIN") or DEFAULT_LLM_MODEL
+    model = (
+        (model_override or "").strip()
+        or (os.environ.get("QXC_LLM_MODEL_MAIN") or "").strip()
+        or str(file_cfg.get("model") or "").strip()
+        or DEFAULT_LLM_MODEL
+    )
     if not base_url and _llm_provider() == DEFAULT_LLM_PROVIDER:
         raise EngineConfigError("LLM 网关未配置：请在「系统设置 → 模型网关」填写网关地址")
     if not api_key:
@@ -595,7 +772,19 @@ class _HarnessHolder:
         from deepseek_harness import DeepSeekHarness
 
         base_url, api_key, model = _load_llm_config(model_override)
-        provider = _llm_provider()
+        rt_provider, rt_base_url, provider_patch = resolve_dsh_runtime_llm(
+            base_url,
+            api_key,
+            model,
+            patches_dir=DSH_HOME / "patches",
+            max_tokens=max_tokens,
+        )
+        base_patches = (
+            effective_patches_for_session(wb_session_id)
+            if wb_session_id
+            else effective_patches()
+        )
+        patches = (*base_patches, provider_patch) if provider_patch else base_patches
         _ensure_asset_links()
         WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -614,13 +803,13 @@ class _HarnessHolder:
         self.harness = DeepSeekHarness(
             dsh_home=str(DSH_HOME),
             cwd=str(WORKSPACE_ROOT),
-            provider=provider,
+            provider=rt_provider,
             model=model,
-            base_url=base_url,
+            base_url=rt_base_url,
             api_key=api_key,
             max_tokens=max_tokens,
             request_timeout_seconds=timeout,
-            patches=effective_patches_for_session(wb_session_id) if wb_session_id else effective_patches(),
+            patches=patches,
             env=_engine_env(),
         )
         self.harness.start()
